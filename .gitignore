@@ -1,0 +1,8 @@
+data/
+dicom_export/
+to_refactor/
+archive/
+__pycache__/
+.claude
+.git
+.DS_Store
