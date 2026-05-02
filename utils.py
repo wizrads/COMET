@@ -1,8 +1,10 @@
 import datetime
+import json
 import math
 import os
 import tempfile
 import uuid
+from pathlib import Path
 
 import numpy as np
 import pydicom
@@ -10,6 +12,88 @@ from pydicom.dataset import Dataset, FileDataset
 from pydicom.sequence import Sequence
 from pydicom.uid import ExplicitVRLittleEndian
 import vtk
+
+# ---------------------------------------------------------------------------
+# Recent files manager
+# ---------------------------------------------------------------------------
+
+
+class RecentFilesManager:
+    """JSON-backed recent files tracker used by the FLASH TPS home page."""
+
+    CATEGORIES = ("ct", "dose", "rtstruct")
+
+    def __init__(self, max_items=5):
+        self.max_items = max_items
+        self._storage = Path.home() / ".ct_viewer" / "recent_files.json"
+        self.data: dict[str, list[str]] = {c: [] for c in self.CATEGORIES}
+        self._load()
+
+    def _load(self):
+        try:
+            payload = json.loads(self._storage.read_text())
+            for c in self.CATEGORIES:
+                vals = payload.get(c, [])
+                if isinstance(vals, list):
+                    self.data[c] = [str(v) for v in vals if v]
+        except Exception:
+            pass
+
+    def _save(self):
+        try:
+            self._storage.parent.mkdir(parents=True, exist_ok=True)
+            self._storage.write_text(json.dumps(self.data, indent=2))
+        except OSError:
+            pass
+
+    def add(self, category, path):
+        if category not in self.data or not path:
+            return
+        path = str(path)
+        entries = self.data[category]
+        if path in entries:
+            entries.remove(path)
+        entries.insert(0, path)
+        del entries[self.max_items:]
+        self._save()
+
+    def get(self, category):
+        return list(self.data.get(category, []))
+
+
+# ---------------------------------------------------------------------------
+# Small VTK helpers
+# ---------------------------------------------------------------------------
+
+
+def make_lut(lo, hi):
+    lut = vtk.vtkLookupTable()
+    lut.SetRange(lo, hi)
+    lut.SetValueRange(0.0, 1.0)
+    lut.SetSaturationRange(0.0, 0.0)
+    lut.SetRampToLinear()
+    lut.Build()
+    return lut
+
+
+def dot(a, b):
+    return sum(x * y for x, y in zip(a, b))
+
+
+def make_ruler_axis(color=(0.5, 1.0, 0.5)):
+    axis = vtk.vtkAxisActor2D()
+    axis.GetPoint1Coordinate().SetCoordinateSystemToWorld()
+    axis.GetPoint2Coordinate().SetCoordinateSystemToWorld()
+    axis.GetProperty().SetColor(*color)
+    axis.GetLabelTextProperty().SetColor(*color)
+    axis.GetTitleTextProperty().SetColor(*color)
+    axis.SetTitle("mm")
+    axis.SetLabelFormat("%.0f")
+    axis.RulerModeOff()
+    axis.SetTickLength(5)
+    axis.SetFontFactor(0.6)
+    axis.AdjustLabelsOff()
+    return axis
 
 # ---------------------------------------------------------------------------
 # Orientation helpers

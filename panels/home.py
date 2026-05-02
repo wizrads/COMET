@@ -1,4 +1,4 @@
-"""Home panel — landing page with workspace status, recent files, and quick actions."""
+"""Home panel — FLASH TPS landing page (workspace status, recent files, quick actions)."""
 
 from pathlib import Path
 
@@ -22,85 +22,107 @@ class HomePanel(BasePanel):
 
     def _build(self):
         root = QVBoxLayout(self)
-        root.setContentsMargins(48, 36, 48, 36)
-        root.setSpacing(24)
+        root.setContentsMargins(32, 24, 32, 24)
+        root.setSpacing(18)
 
-        # ── Header ──────────────────────────────────────────────────────────
-        title = QLabel("CT Viewer")
+        title = QLabel("FLASH TPS")
         title.setAlignment(Qt.AlignCenter)
         f = title.font()
-        f.setPointSize(32)
+        f.setPointSize(28)
         f.setBold(True)
         title.setFont(f)
         root.addWidget(title)
 
-        subtitle = QLabel("Medical Imaging — DICOM · NIfTI · RTStruct · RTDose")
-        subtitle.setAlignment(Qt.AlignCenter)
-        root.addWidget(subtitle)
-
-        # ── Middle row: status | recent files ───────────────────────────────
         mid = QHBoxLayout()
-        mid.setSpacing(20)
+        mid.setSpacing(16)
 
-        # Workspace status
-        status_box = QGroupBox("Workspace")
+        status_box = QGroupBox("Workspace Status")
         sg = QGridLayout(status_box)
-        sg.setSpacing(8)
+        sg.setHorizontalSpacing(12)
+        sg.setVerticalSpacing(8)
 
-        for row, caption in enumerate(("CT Volume:", "Structures:")):
-            sg.addWidget(QLabel(caption), row, 0)
-
-        self._ct_status = QLabel("Not loaded")
-        self._struct_status = QLabel("0 structures")
-        sg.addWidget(self._ct_status, 0, 1)
-        sg.addWidget(self._struct_status, 1, 1)
-        sg.setRowStretch(2, 1)
-
+        rows = (
+            ("CT Volume:",  "_ct_status",     "Not loaded"),
+            ("Dose:",       "_dose_status",   "Not loaded"),
+            ("Structures:", "_struct_status", "Not loaded"),
+            ("AI Model:",   "_ai_status",     "No model"),
+        )
+        for r, (caption, attr, default_text) in enumerate(rows):
+            cap = QLabel(caption)
+            cf = cap.font()
+            cf.setBold(True)
+            cap.setFont(cf)
+            sg.addWidget(cap, r, 0)
+            value = QLabel(default_text)
+            setattr(self, attr, value)
+            sg.addWidget(value, r, 1)
+        sg.setColumnStretch(1, 1)
+        sg.setRowStretch(len(rows), 1)
         mid.addWidget(status_box, 1)
 
-        # Recent files
         recent_box = QGroupBox("Recent Files")
-        rg = QVBoxLayout(recent_box)
-        rg.setSpacing(4)
+        rh = QHBoxLayout(recent_box)
+        rh.setSpacing(16)
 
         self._recent_btn_lists = {}
-        for category, label in (("ct", "CT / NIfTI"), ("seg", "Segmentation")):
+        recent_columns = (
+            ("ct",       "CT Data"),
+            ("dose",     "Dose Files"),
+            ("rtstruct", "RT Structs"),
+        )
+        for category, label in recent_columns:
+            col = QVBoxLayout()
+            col.setSpacing(2)
             hdr = QLabel(label)
             hf = hdr.font()
             hf.setBold(True)
             hdr.setFont(hf)
-            rg.addWidget(hdr)
+            col.addWidget(hdr)
             btns = []
             for _ in range(self.app.recents.max_items):
                 b = QPushButton()
                 b.setFlat(True)
-                b.setStyleSheet("QPushButton { text-align: left; }")
+                b.setStyleSheet(
+                    "QPushButton { text-align: left; color: palette(link); }"
+                    "QPushButton:hover { text-decoration: underline; }"
+                )
                 b.setVisible(False)
                 b.clicked.connect(self._make_recent_handler(category, b))
-                rg.addWidget(b)
+                col.addWidget(b)
                 btns.append(b)
+            col.addStretch()
             self._recent_btn_lists[category] = btns
-            rg.addSpacing(6)
+            rh.addLayout(col, 1)
 
         mid.addWidget(recent_box, 2)
         root.addLayout(mid)
 
-        # ── Action buttons ───────────────────────────────────────────────────
-        actions = QHBoxLayout()
-        actions.setSpacing(12)
+        actions_box = QGroupBox("Quick Actions")
+        ag = QGridLayout(actions_box)
+        ag.setHorizontalSpacing(12)
+        ag.setVerticalSpacing(8)
 
-        def _btn(text, slot, default=False):
+        def _go(key):
+            return lambda: self.app.navigate_to(key)
+
+        action_buttons = (
+            (0, 0, "Load Recent Session", self._load_recent_session),
+            (0, 1, "Load CT…",            self._load_ct),
+            (1, 0, "Load Dose…",          self._load_dose),
+            (1, 1, "Load RTSTRUCT…",      self._load_rtstruct),
+            (2, 0, "Open CT Viewer",      _go("ct")),
+            (2, 1, "Open Collimator",     _go("cc")),
+            (3, 0, "Open Monte Carlo",    _go("mc")),
+            (3, 1, "Open AI Panel",       _go("ai")),
+        )
+        for r, c, text, slot in action_buttons:
             b = QPushButton(text)
-            b.setDefault(default)
             b.clicked.connect(slot)
-            actions.addWidget(b)
+            ag.addWidget(b, r, c)
+        ag.setColumnStretch(0, 1)
+        ag.setColumnStretch(1, 1)
 
-        _btn("Load CT…", self._load_ct, default=True)
-        _btn("Load NIfTI Seg…", self._load_nifti_seg)
-        _btn("Load RTStruct…", self._load_rtstruct)
-        _btn("Open CT Viewer →", lambda: self.app.navigate_to(1), default=True)
-
-        root.addLayout(actions)
+        root.addWidget(actions_box)
         root.addStretch()
 
         self.refresh_status()
@@ -108,22 +130,41 @@ class HomePanel(BasePanel):
     # ── Status / recents ────────────────────────────────────────────────
 
     def refresh_status(self):
-        """Update workspace status labels and recent-file buttons."""
+        """Re-read state from the CT panel and recents store, repaint labels."""
         ct = self.app.ct_panel
+        loaded_style = "color: green;"
+        empty_style = "color: gray;"
+
         if ct.image:
             d = ct.image.GetDimensions()
             sp = ct.image.GetSpacing()
-            self._ct_status.setText(f"{d[0]}×{d[1]}×{d[2]} vox  |  {sp[0]:.3f} mm")
-            self._ct_status.setStyleSheet("color: green;")
+            self._ct_status.setText(
+                f"{d[0]}×{d[1]}×{d[2]} vox  |  {sp[0]:.3f} mm"
+            )
+            self._ct_status.setStyleSheet(loaded_style)
         else:
             self._ct_status.setText("Not loaded")
-            self._ct_status.setStyleSheet("color: gray;")
+            self._ct_status.setStyleSheet(empty_style)
+
+        if ct.dose_image:
+            self._dose_status.setText(f"loaded (max {ct._max_dose:.2f} Gy)")
+            self._dose_status.setStyleSheet(loaded_style)
+        else:
+            self._dose_status.setText("Not loaded")
+            self._dose_status.setStyleSheet(empty_style)
 
         n = len(ct.structures)
-        self._struct_status.setText(
-            f"{n} structure{'s' if n != 1 else ''} loaded" if n else "0 structures"
-        )
-        self._struct_status.setStyleSheet("color: green;" if n else "color: gray;")
+        if n:
+            self._struct_status.setText(
+                f"{n} structure{'s' if n != 1 else ''} loaded"
+            )
+            self._struct_status.setStyleSheet(loaded_style)
+        else:
+            self._struct_status.setText("Not loaded")
+            self._struct_status.setStyleSheet(empty_style)
+
+        self._ai_status.setText("No model")
+        self._ai_status.setStyleSheet(empty_style)
 
         for category, btns in self._recent_btn_lists.items():
             entries = self.app.recents.get(category)
@@ -145,16 +186,31 @@ class HomePanel(BasePanel):
             ct = self.app.ct_panel
             if category == "ct":
                 ct._load_path(path)
-                self.app.navigate_to(1)
-            else:
-                self.app.navigate_to(1)
+                self.app.navigate_to("ct")
+                return
+            if not ct.image:
+                QMessageBox.warning(self, "No CT", "Load a CT scan first.")
+                return
+            self.app.navigate_to("ct")
+            if category == "rtstruct":
                 if path.endswith((".nii", ".nii.gz")):
                     ct._on_load_nifti_seg_path(path)
                 else:
                     ct._on_load_rtstruct_path(path)
+            elif category == "dose":
+                ct._on_load_rtdose_path(path)
         return _handler
 
-    # ── Action button slots ─────────────────────────────────────────────
+    # ── Quick action slots ──────────────────────────────────────────────
+
+    def _load_recent_session(self):
+        entries = self.app.recents.get("ct")
+        if not entries:
+            QMessageBox.information(self, "No recent session", "No recent CT files found.")
+            return
+        path = entries[0]
+        self.app.ct_panel._load_path(path)
+        self.app.navigate_to("ct")
 
     def _load_ct(self):
         self.app.activateWindow()
@@ -175,20 +231,10 @@ class HomePanel(BasePanel):
         if path:
             self.app.recents.add("ct", path)
             self.app.ct_panel._load_path(path)
-            self.app.navigate_to(1)
+            self.app.navigate_to("ct")
 
-    def _load_nifti_seg(self):
-        self.app.activateWindow()
-        if not self.app.ct_panel.image:
-            QMessageBox.warning(self, "No CT", "Load a CT scan first.")
-            return
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Open NIfTI Segmentation", "", "NIfTI (*.nii *.nii.gz);;All files (*)"
-        )
-        if path:
-            self.app.recents.add("seg", path)
-            self.app.ct_panel._on_load_nifti_seg_path(path)
-            self.app.navigate_to(1)
+    def _load_dose(self):
+        self.app.ct_panel._on_load_rtdose()
 
     def _load_rtstruct(self):
         self.app.activateWindow()
@@ -199,6 +245,6 @@ class HomePanel(BasePanel):
             self, "Open RTStruct DICOM", "", "DICOM (*.dcm *.DCM);;All files (*)"
         )
         if path:
-            self.app.recents.add("seg", path)
+            self.app.recents.add("rtstruct", path)
             self.app.ct_panel._on_load_rtstruct_path(path)
-            self.app.navigate_to(1)
+            self.app.navigate_to("ct")

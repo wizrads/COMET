@@ -35,7 +35,7 @@ from panels.base import BasePanel
 class MonteCarloPanel(BasePanel):
     """Run TOPAS simulations and stream stdout to a console widget."""
 
-    title = "Monte Carlo"
+    title = "MC"
 
     _console_sig = Signal(str)
     _sim_done_sig = Signal(int)  # process exit code

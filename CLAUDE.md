@@ -1,9 +1,14 @@
-# CT Viewer Project
+# FLASH TPS Project
 
 ## What this is
 
-A PySide6 + VTK 2×2 CT viewer (`gui_pyside.py`) with an interactive sidebar.
-A minimal pure-VTK version also exists (`ct_viewer.py`) with no GUI framework.
+A PySide6 + VTK treatment-planning shell with a centered six-tab navigation
+(Home, CT, CC, MC, DVH, AI). The CT tab is a 2×2 MPR + 3D viewer with an
+interactive sidebar; the other tabs are placeholders or partial ports
+pending integration.
+
+A minimal pure-VTK fallback (`archive/vtk_ct_view.py`) is invoked via the
+`--vtk` flag and bypasses Qt entirely.
 
 ## Test data
 
@@ -12,12 +17,69 @@ A minimal pure-VTK version also exists (`ct_viewer.py`) with no GUI framework.
 ## Run
 
 ```bash
-python gui_pyside.py MousePhantomCT    # DICOM folder
-python gui_pyside.py scan.nii.gz       # NIfTI file
-python ct_viewer.py MousePhantomCT     # pure VTK fallback
+python main.py MousePhantomCT          # DICOM folder
+python main.py scan.nii.gz             # NIfTI file
+python main.py MousePhantomCT --vtk    # pure VTK fallback (no Qt)
 ```
 
-## Layout
+## File layout
+
+```
+main.py                  Entry point — QApplication, MainWindow, optional CT preload
+main_window.py           MainWindow shell — tabs, menubar, recents, navigate_to,
+                         CenteredTabs, macOS helpers, Qt message filter
+utils.py                 Orientation helpers, save_nifti, save_dicom,
+                         RecentFilesManager, small VTK helpers (make_lut, dot,
+                         make_ruler_axis)
+panels/
+  base.py                BasePanel — _build(), _collapsible_section, _separator,
+                         _make_slider, _labeled_slider
+  home.py                HomePanel — FLASH TPS landing page
+  ct_viewer.py           CTViewerPanel — VTK 2x2 MPR + 3D + RT overlays + sidebar
+  collimator.py          CollimatorPanel — placeholder
+  monte_carlo.py         MonteCarloPanel — TOPAS run controller + console
+  dvh.py                 DVHPanel — placeholder
+  ai.py                  AIPanel — placeholder
+to_refactor/             Legacy wxPython source for the panels still to port
+archive/                 Old gui.py and pure-VTK reference implementations
+```
+
+Panels register themselves at startup in `MainWindow._build_ui()`. To add a
+panel, subclass `BasePanel`, give it a `title`, implement `_build()`, then
+import it in `panels/__init__.py` and add it to `MainWindow._TAB_ORDER` /
+`_NAV_LABELS`.
+
+## Tab order
+
+Centered native tab bar above the content frame. `Ctrl+1`…`Ctrl+6` jump to
+the corresponding tab via `MainWindow.navigate_to(key)`.
+
+| Key   | Title         | Panel              |
+| ----- | ------------- | ------------------ |
+| home  | Home          | HomePanel          |
+| ct    | CT            | CTViewerPanel      |
+| cc    | CC            | CollimatorPanel    |
+| mc    | MC            | MonteCarloPanel    |
+| dvh   | DVH           | DVHPanel           |
+| ai    | AI            | AIPanel            |
+
+## Home panel layout
+
+- Title: **FLASH TPS** (centered, 28pt bold)
+- **Workspace Status** group: 4 rows — CT Volume, Dose, Structures, AI Model
+- **Recent Files** group: 3 columns — CT Data, Dose Files, RT Structs
+  (categories `ct`, `dose`, `rtstruct` in `RecentFilesManager`)
+- **Quick Actions** group: 4×2 grid
+  - Load Recent Session, Load CT…
+  - Load Dose…, Load RTSTRUCT…
+  - Open CT Viewer, Open Collimator
+  - Open Monte Carlo, Open AI Panel
+
+Status labels and recent-file buttons refresh via
+`HomePanel.refresh_status()`. CT/RT/dose loaders call this after every state
+change so the home page stays in sync.
+
+## CT viewer layout
 
 | Panel | Viewport (normalized) |
 | --- | --- |
@@ -47,41 +109,50 @@ Sidebar is on the right, scrollable (`QScrollArea`, 300 px wide).
 - **2D panels**: scroll = change slice, left-drag = pan, right-drag = zoom
 - **3D panel**: scroll = zoom, left-drag = rotate, right-drag = zoom
 
-## Sidebar sections
+## CT sidebar sections
 
 All sections are collapsible (`QToolButton` toggle, `▶`/`▼`).
 
-- **View Controls** (collapsible)
-  - Windowing: Window/Level sliders + Reset button
-  - Slice: Axial / Coronal / Sagittal index sliders (enabled after load)
-  - 3D Surface: ISO (HU) slider + 3D Opacity % slider
-  - Toggle Rulers button
-- **Flip / Rotate** (collapsible): Flip X/Y/Z + Rot X/Y/Z buttons, orientation label
+- **View Controls** (collapsible): Window/Level sliders + Reset, Slice
+  index sliders (Axial/Coronal/Sagittal), 3D Surface ISO + opacity sliders,
+  Toggle Rulers
+- **Flip / Rotate** (collapsible): Flip X/Y/Z + Rot X/Y/Z, orientation label
 - **Export**: Save NIfTI, Save DICOM
+- **RT Overlays** (collapsible): Load RTStruct / NIfTI Seg / RTDose,
+  structure list, opacity, fill toggle, dose overlay toggle + opacity,
+  isodose toggle
 
-## Architecture (`gui_pyside.py`)
+## CTViewerPanel architecture
 
-### Class `CTViewerWindow(QMainWindow)`
+- `_build()` — builds sidebar + VTK widget; initializes state attributes
+- `_load_path(path)` — auto-detects DICOM / NIfTI; sets up MPR views, 3D
+  volume, 3D surface, crosshairs, slice sliders
+- `_setup_mpr(...)` — builds `vtkImageReslice → vtkImageMapToColors → vtkImageActor`
+  per 2D view; stores state in `self.views` dict
+- `_update_mpr_orientations()` — recomputes direction cosines, output
+  spacing, origin clamping, slider ranges, ResetCamera for all 3 MPR views
+  after flip/rotate
+- `_setup_3d(...)` — builds `vtkSmartVolumeMapper` with composite blend +
+  HU transfer functions
+- `_setup_3d_surface()` — builds `vtkFlyingEdges3D` (fallback
+  `vtkMarchingCubes`) isosurface actor in the 3D renderer
+- `_step_slice(...)` — moves `SetResliceAxesOrigin` along slice axis by one
+  voxel, clamped to bounds; syncs sidebar slider and crosshairs
+- `_apply_preset(level, window)` — applies `SetLevel/SetWindow` to all three
+  reslicers; syncs W/L sliders
+- `_init_crosshairs()` / `_update_crosshairs()` — H+V `vtkLineSource` actors
+  per MPR renderer
+- `_on_load_rtstruct_path` / `_on_load_nifti_seg_path` / `_on_load_rtdose_path`
+  — public path-based loaders the home panel and recents-replay can call
+  without re-prompting
 
-- `_build_ui()` — builds sidebar + VTK widget layout; uses `_collapsible_section()` for expandable groups
-- `_load_path(path)` — auto-detects DICOM / NIfTI; sets up MPR views, 3D volume, 3D surface, crosshairs, slice sliders
-- `_setup_mpr(renderer, label, ...)` — builds `vtkImageReslice → vtkImageMapToWindowLevelColors → vtkImageActor` per 2D view; stores state in `self.views` dict
-- `_update_mpr_orientations()` — recomputes direction cosines, output spacing, origin clamping, slider ranges, ViewUp, and ResetCamera for all 3 MPR views after flip/rotate
-- `_setup_3d(renderer, lo, hi)` — builds `vtkSmartVolumeMapper` with composite blend + HU transfer functions
-- `_setup_3d_surface()` — builds `vtkFlyingEdges3D` (fallback `vtkMarchingCubes`) isosurface actor in the 3D renderer
-- `_step_slice(renderer, delta)` — moves `SetResliceAxesOrigin` along slice axis by one voxel, clamped to bounds; syncs sidebar slider and crosshairs
-- `_apply_preset(level, window)` — applies `SetLevel/SetWindow` to all three `vtkImageMapToWindowLevelColors`; syncs W/L sliders
-- `_init_crosshairs()` — adds two `vtkLineSource` actors (H+V) per MPR renderer for crosshair lines
-- `_update_crosshairs()` — repositions crosshair lines based on current slice indices and image actor bounds
-- `_on_scroll_*` / `_handle_scroll()` — uses `FindPokedRenderer(x,y)` to dispatch scroll to slice step or 3D dolly
-- `_on_flip(axis)` / `_on_rotate(axis)` — updates F/G/N vectors, calls `_update_mpr_orientations()`
-- `_collapsible_section(title, parent_layout)` — returns `(body_widget, body_layout)`; toggle button shows/hides body
+### Public surface (consumed by other panels)
 
-### Key state
-
-- `self.views[name]` — dict per MPR view: `reslice`, `image_actor`, `color_map`, `lut`, `slice_actor`, `edge_actors`, `renderer`, `bottom_axis`, `left_axis`, `outline_source`, `crosshair_h`, `crosshair_v`, `axis`, `dc`, `n_img`, `bounds_min`, `bounds_max`, `spacing`, `total`
-- `self.F, self.G, self.N` — current patient orientation vectors (flipped/rotated by buttons)
-- `self.slice_axial/coronal/sagittal` — `QSlider` widgets for per-view slice index
+- `image`, `dose_image`, `structures`, `_max_dose`, `dicom_series_path`
+- `_load_path(path)`, `_on_load_rtstruct_path(path)`,
+  `_on_load_nifti_seg_path(path)`, `_on_load_rtdose_path(path)`
+- `_on_load_rtdose()` — opens file dialog (used by HomePanel "Load Dose…")
+- `cleanup()` — disables slice planes, finalizes VTK widget
 
 ## MPR direction cosines
 
@@ -93,10 +164,19 @@ All sections are collapsible (`QToolButton` toggle, `▶`/`▼`).
 
 ## Known gotchas
 
-- `vtkImageReslice.SetOutputSpacing(sp_r, sp_u, 1.0)` must be set explicitly after changing direction cosines — otherwise a flip can collapse output extent to zero in one dimension.
-- `cam.SetViewUp(*u_img)` must be called **before** `ResetCamera()` in `_update_mpr_orientations()` — otherwise an antiparallel ViewUp collapses the parallel projection to a line.
-- Crosshair actors must be hidden (`VisibilityOff`) before `ResetCamera()` and restored after — stale world-space line coordinates inflate `ComputeVisiblePropBounds()` and cause wrong camera scale.
-- Clicking the VTK viewport steals Qt focus; call `vtk_widget.clearFocus()` + `activateWindow()` before opening file dialogs.
+- `vtkImageReslice.SetOutputSpacing(sp_r, sp_u, 1.0)` must be set explicitly
+  after changing direction cosines — otherwise a flip can collapse output
+  extent to zero in one dimension.
+- `cam.SetViewUp(*u_img)` must be called **before** `ResetCamera()` in
+  `_update_mpr_orientations()` — otherwise an antiparallel ViewUp collapses
+  the parallel projection to a line.
+- Crosshair actors must be hidden (`VisibilityOff`) before `ResetCamera()`
+  and restored after — stale world-space line coordinates inflate
+  `ComputeVisiblePropBounds()` and cause wrong camera scale.
+- Clicking the VTK viewport steals Qt focus; call `vtk_widget.clearFocus()`
+  + `app.activateWindow()` before opening file dialogs.
+- The home page must be constructed **after** the CT panel — HomePanel's
+  `refresh_status()` reads `self.app.ct_panel.image / dose_image / structures`.
 
 ## 3D transfer function (HU)
 
@@ -108,4 +188,7 @@ Gradient opacity on (surface enhancement), shading on.
 
 - `vtk` (tested with VTK 9+)
 - `PySide6`
-- `utils.py` — `get_mpr_params`, `extract_orientation`, `edge_labels`, `update_rulers`, `save_nifti`, `save_dicom`
+- `numpy`, `pydicom`, `rt-utils`
+- `utils.py` — `extract_orientation`, `get_mpr_params`, `edge_labels`,
+  `update_rulers`, `save_nifti`, `save_dicom`, `RecentFilesManager`,
+  `make_lut`, `dot`, `make_ruler_axis`
