@@ -10,6 +10,22 @@ pending integration.
 A minimal pure-VTK fallback (`archive/vtk_ct_view.py`) is invoked via the
 `--vtk` flag and bypasses Qt entirely.
 
+## Install
+
+Pick one:
+
+```bash
+# pip / venv
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+
+# conda
+conda env create -f environment.yml
+conda activate flash-tps
+```
+
+Python 3.10–3.12 supported. On macOS, PySide6 ships its own Qt — no Homebrew Qt needed.
+
 ## Test data
 
 `MousePhantomCT/` — 222 DICOM slices, 512×512, spacing 0.129×0.129×0.600 mm, HU range [-1000, 866].

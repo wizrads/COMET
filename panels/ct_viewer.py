@@ -88,6 +88,7 @@ class CTViewerPanel(BasePanel):
         self.show_rulers = True
 
         self.structures = {}
+        self.rtstruct_path = None
         self.dose_image = None
         self.dose_reslices = {}
         self.dose_actors = {}
@@ -1080,6 +1081,7 @@ class CTViewerPanel(BasePanel):
                         if ov.get(key):
                             ren.RemoveActor(ov[key])
         self.structures.clear()
+        self.rtstruct_path = None
         for view_name, actor in self.dose_actors.items():
             ren = self._ren_map.get(view_name)
             if ren:
@@ -1155,6 +1157,7 @@ class CTViewerPanel(BasePanel):
             return
 
         self._add_structures_to_list(new_structures)
+        self.rtstruct_path = path
         self.render_window.Render()
         self.app.home_panel.refresh_status()
         self.app.statusBar().showMessage(f"Loaded {len(new_structures)} structures from {path}")

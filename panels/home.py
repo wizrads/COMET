@@ -204,12 +204,24 @@ class HomePanel(BasePanel):
     # ── Quick action slots ──────────────────────────────────────────────
 
     def _load_recent_session(self):
-        entries = self.app.recents.get("ct")
-        if not entries:
+        ct_entries = self.app.recents.get("ct")
+        if not ct_entries:
             QMessageBox.information(self, "No recent session", "No recent CT files found.")
             return
-        path = entries[0]
-        self.app.ct_panel._load_path(path)
+        ct = self.app.ct_panel
+        ct._load_path(ct_entries[0])
+
+        for path in self.app.recents.get("rtstruct"):
+            if path.endswith((".nii", ".nii.gz")):
+                ct._on_load_nifti_seg_path(path)
+            else:
+                ct._on_load_rtstruct_path(path)
+            break
+
+        for path in self.app.recents.get("dose"):
+            ct._on_load_rtdose_path(path)
+            break
+
         self.app.navigate_to("ct")
 
     def _load_ct(self):

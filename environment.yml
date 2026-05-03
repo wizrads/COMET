@@ -1,0 +1,21 @@
+# FLASH TPS — conda environment
+# Create with:  conda env create -f environment.yml
+# Activate:     conda activate flash-tps
+
+name: flash-tps
+channels:
+  - conda-forge
+dependencies:
+  - python>=3.10,<3.13
+  - numpy>=1.24
+  - pydicom>=2.4
+  - vtk>=9.2
+  # Optional — used by the Collimator (CC) panel for polygon post-processing.
+  # Safe to remove if you don't need convex hull / RDP / Visvalingam-Whyatt.
+  - scipy>=1.10
+  - pip
+  - pip:
+      - PySide6>=6.5
+      - rt-utils>=1.2
+      - rdp>=0.8
+      - simplification>=0.7

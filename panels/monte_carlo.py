@@ -18,7 +18,6 @@ from pathlib import Path
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QFileDialog,
-    QGroupBox,
     QHBoxLayout,
     QLabel,
     QMessageBox,
@@ -76,76 +75,73 @@ class MonteCarloPanel(BasePanel):
     # ── UI ────────────────────────────────────────────────────────────────
 
     def _build(self):
-        root = QHBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
+        main_layout = QHBoxLayout(self)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(0)
 
-        # Left: console output (stretchy)
-        left = QWidget()
-        lv = QVBoxLayout(left)
-        lv.setContentsMargins(8, 8, 8, 8)
-
-        console_box = QGroupBox("TOPAS Console Output")
-        cb = QVBoxLayout(console_box)
+        # ---- Console (left, stretchy) ----
         self.console_output = QPlainTextEdit()
         self.console_output.setReadOnly(True)
         f = self.console_output.font()
         f.setFamily("Menlo")
         f.setPointSize(9)
         self.console_output.setFont(f)
-        cb.addWidget(self.console_output)
-        lv.addWidget(console_box)
 
-        root.addWidget(left, 1)
+        # ---- Sidebar ----
+        sidebar_inner = QWidget()
+        sb = QVBoxLayout(sidebar_inner)
+        sb.setContentsMargins(8, 8, 8, 8)
 
-        # Right: scrollable controls
-        right_inner = QWidget()
-        rv = QVBoxLayout(right_inner)
-        rv.setContentsMargins(8, 8, 8, 8)
-        rv.setSpacing(6)
-
-        ctrl_box = QGroupBox("TOPAS Controls")
-        cv = QVBoxLayout(ctrl_box)
-
-        self._btn_topas = QPushButton("Select TOPAS Executable…")
+        sb.addWidget(QLabel("TOPAS"))
+        self._btn_topas = QPushButton("Select Executable…")
+        self._btn_topas.clicked.connect(self._on_select_topas)
+        sb.addWidget(self._btn_topas)
         self._lbl_topas = QLabel("None selected")
         self._lbl_topas.setWordWrap(True)
-        self._btn_param = QPushButton("Select Parameter File…")
+        sb.addWidget(self._lbl_topas)
+        sb.addWidget(self._separator())
+
+        sb.addWidget(QLabel("Parameter File"))
+        self._btn_param = QPushButton("Select…")
+        self._btn_param.clicked.connect(self._on_select_param)
+        sb.addWidget(self._btn_param)
         self._lbl_param = QLabel("None selected")
         self._lbl_param.setWordWrap(True)
+        sb.addWidget(self._lbl_param)
         self._btn_edit_param = QPushButton("Edit Parameter File")
         self._btn_edit_param.setEnabled(False)
-        self._btn_load_ec = QPushButton("Load Electron Collimator…")
+        self._btn_edit_param.clicked.connect(self._on_edit_param)
+        sb.addWidget(self._btn_edit_param)
+        sb.addWidget(self._separator())
+
+        sb.addWidget(QLabel("Aperture"))
+        self._btn_load_ec = QPushButton("Load .ap…")
+        self._btn_load_ec.clicked.connect(self._on_load_ec)
+        sb.addWidget(self._btn_load_ec)
         self._lbl_aperture = QLabel("No aperture loaded")
         self._lbl_aperture.setWordWrap(True)
-        self._btn_run = QPushButton("Run TOPAS Simulation")
-        self._btn_stop = QPushButton("Stop Simulation")
-        self._btn_stop.setEnabled(False)
+        sb.addWidget(self._lbl_aperture)
+        sb.addWidget(self._separator())
 
-        for w in (
-            self._btn_topas, self._lbl_topas,
-            self._btn_param, self._lbl_param, self._btn_edit_param,
-            self._btn_load_ec, self._lbl_aperture,
-            self._btn_run, self._btn_stop,
-        ):
-            cv.addWidget(w)
-        cv.addStretch()
-        rv.addWidget(ctrl_box)
-        rv.addStretch()
+        sb.addWidget(QLabel("Simulation"))
+        self._btn_run = QPushButton("Run TOPAS")
+        self._btn_run.clicked.connect(self._on_run_mc)
+        sb.addWidget(self._btn_run)
+        self._btn_stop = QPushButton("Stop")
+        self._btn_stop.setEnabled(False)
+        self._btn_stop.clicked.connect(self._on_stop_mc)
+        sb.addWidget(self._btn_stop)
+
+        sb.addStretch()
 
         scroll = QScrollArea()
+        scroll.setWidget(sidebar_inner)
         scroll.setWidgetResizable(True)
+        scroll.setFixedWidth(300)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setFixedWidth(260)
-        scroll.setWidget(right_inner)
 
-        root.addWidget(scroll)
-
-        self._btn_topas.clicked.connect(self._on_select_topas)
-        self._btn_param.clicked.connect(self._on_select_param)
-        self._btn_edit_param.clicked.connect(self._on_edit_param)
-        self._btn_load_ec.clicked.connect(self._on_load_ec)
-        self._btn_run.clicked.connect(self._on_run_mc)
-        self._btn_stop.clicked.connect(self._on_stop_mc)
+        main_layout.addWidget(self.console_output, 1)
+        main_layout.addWidget(scroll)
 
     def _update_labels(self):
         self._lbl_topas.setText(
@@ -206,11 +202,19 @@ class MonteCarloPanel(BasePanel):
             "TOPAS aperture files (*.ap);;Text files (*.txt);;All files (*)",
         )
         if path:
-            self.aperture_file = path
-            self._cfg["aperture_file"] = path
-            self._save_cfg()
-            self._update_labels()
-            self._apply_aperture(path)
+            self.set_aperture_file(path)
+
+    def set_aperture_file(self, path, cax_offset_cm=None):
+        """Public entry point: register a .ap path, persist it, inject into TOPAS.
+
+        ``cax_offset_cm`` (optional): (TransX, TransY) in cm to write into the
+        slit's TOPAS block. ``None`` keeps the existing values (typically 0).
+        """
+        self.aperture_file = path
+        self._cfg["aperture_file"] = path
+        self._save_cfg()
+        self._update_labels()
+        self._apply_aperture(path, cax_offset_cm=cax_offset_cm)
 
     # ── Simulation ────────────────────────────────────────────────────────
 
@@ -290,7 +294,7 @@ class MonteCarloPanel(BasePanel):
 
     # ── Aperture injection ────────────────────────────────────────────────
 
-    def _apply_aperture(self, aperture_path):
+    def _apply_aperture(self, aperture_path, cax_offset_cm=None):
         if not os.path.exists(aperture_path):
             QMessageBox.warning(self, "Invalid Aperture", "Aperture file not found.")
             return
@@ -312,7 +316,7 @@ class MonteCarloPanel(BasePanel):
             return
         self.aperture_radius_cm = radius_cm
         try:
-            self._inject_aperture(aperture_path)
+            self._inject_aperture(aperture_path, cax_offset_cm=cax_offset_cm)
         except RuntimeError as exc:
             QMessageBox.critical(self, "Insertion Failed", str(exc))
             return
@@ -370,7 +374,7 @@ class MonteCarloPanel(BasePanel):
         self._save_cfg()
         self._update_labels()
 
-    def _inject_aperture(self, aperture_path):
+    def _inject_aperture(self, aperture_path, cax_offset_cm=None):
         with open(self.parameter_file, encoding="utf-8") as f:
             lines = f.read().splitlines()
         marker = next(
@@ -386,6 +390,10 @@ class MonteCarloPanel(BasePanel):
             s = ln.strip()
             if s and not s.startswith("#") and "=" in s:
                 existing[s.split("=", 1)[0].strip()] = ln
+        if cax_offset_cm is not None:
+            dx, dy = cax_offset_cm
+            existing["d:Ge/Slit/TransX"] = f"d:Ge/Slit/TransX   = {dx:.4f} cm"
+            existing["d:Ge/Slit/TransY"] = f"d:Ge/Slit/TransY   = {dy:.4f} cm"
         ap_line = self._format_ap_line(aperture_path)
         block = self._build_ap_block(existing, ap_line)
         lines[marker + 1:end] = block

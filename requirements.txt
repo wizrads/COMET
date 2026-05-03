@@ -1,0 +1,15 @@
+# FLASH TPS — runtime dependencies
+# Install with:  pip install -r requirements.txt
+
+PySide6>=6.5
+vtk>=9.2
+numpy>=1.24
+pydicom>=2.4
+rt-utils>=1.2
+
+# Optional — used by the Collimator (CC) panel for polygon post-processing.
+# The panel works without these; missing options are simply unavailable
+# (you'll see a warning in the summary line).
+scipy>=1.10            # convex hull
+rdp>=0.8               # Ramer–Douglas–Peucker simplification
+simplification>=0.7    # Visvalingam–Whyatt simplification
