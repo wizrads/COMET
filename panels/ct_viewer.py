@@ -159,21 +159,13 @@ class CTViewerPanel(BasePanel):
 
         sb.addWidget(self._separator())
 
-        _, flip_layout = self._collapsible_section("Flip / Rotate", sb)
+        _, flip_layout = self._collapsible_section("Flip", sb)
         flip_row = QHBoxLayout()
         for axis in ("X", "Y", "Z"):
             btn = QPushButton(f"Flip {axis}")
             btn.clicked.connect(lambda checked=False, a=axis: self._on_flip(a))
             flip_row.addWidget(btn)
         flip_layout.addLayout(flip_row)
-
-        rot_row = QHBoxLayout()
-        for axis in ("X", "Y", "Z"):
-            btn = QPushButton(f"Rot {axis}")
-            btn.clicked.connect(lambda checked=False, a=axis: self._on_rotate(a))
-            rot_row.addWidget(btn)
-        flip_layout.addLayout(rot_row)
-
         self.orient_label = QLabel("F=  G=  N=")
         self.orient_label.setFont(QFont("Menlo", 9))
         flip_layout.addWidget(self.orient_label)
@@ -222,6 +214,19 @@ class CTViewerPanel(BasePanel):
         self.dose_opacity_slider = self._make_slider(0, 100, 40)
         self.dose_opacity_slider.valueChanged.connect(self._on_dose_opacity_changed)
         rt.addLayout(self._labeled_slider("Dose Opacity:", self.dose_opacity_slider))
+
+        from PySide6.QtWidgets import QDoubleSpinBox
+        scale_row = QHBoxLayout()
+        scale_row.addWidget(QLabel("Dose Scale:"))
+        self.dose_scale_spin = QDoubleSpinBox()
+        self.dose_scale_spin.setRange(0.001, 10000.0)
+        self.dose_scale_spin.setDecimals(3)
+        self.dose_scale_spin.setSingleStep(0.1)
+        self.dose_scale_spin.setValue(1.0)
+        self.dose_scale_spin.valueChanged.connect(self._on_dose_scale_changed)
+        scale_row.addWidget(self.dose_scale_spin)
+        rt.addLayout(scale_row)
+
         self.isodose_cb = QCheckBox("Show Isodose Lines")
         self.isodose_cb.setChecked(False)
         self.isodose_cb.toggled.connect(self._on_isodose_toggled)
@@ -518,7 +523,8 @@ class CTViewerPanel(BasePanel):
 
             proj = utils.dot(origin, params["n_img"])
             span = params["bounds_max"] - params["bounds_min"]
-            total = max(1, round(span / params["spacing_n"])) + 1
+            spacing_n = max(params["spacing_n"], 1e-6)
+            total = max(1, round(span / spacing_n)) + 1
 
             if proj < params["bounds_min"] or proj > params["bounds_max"]:
                 center = self.image.GetCenter()
@@ -919,9 +925,12 @@ class CTViewerPanel(BasePanel):
             )
 
     def _update_orient_label(self):
-        f = [round(v, 2) for v in self.F]
-        g = [round(v, 2) for v in self.G]
-        n = [round(v, 2) for v in self.N]
+        def fmt(v):
+            r = round(v, 1)
+            return 0.0 if r == 0.0 else r   # strip -0.0
+        f = [fmt(v) for v in self.F]
+        g = [fmt(v) for v in self.G]
+        n = [fmt(v) for v in self.N]
         self.orient_label.setText(f"F={f}\nG={g}\nN={n}")
 
     # ------------------------------------------------------------------
@@ -1415,10 +1424,10 @@ class CTViewerPanel(BasePanel):
 
         try:
             scaling = float(ds.DoseGridScaling)
-            raw = ds.pixel_array.astype(np.float32) * scaling
+            # raw shape: (n_frames, n_rows, n_cols) = (Z, Y, X) — VTK order, no transpose needed.
+            self._dose_raw = ds.pixel_array.astype(np.float32) * scaling
 
-            n_frames, n_rows, n_cols = raw.shape
-            self._max_dose = float(raw.max()) if raw.max() > 0 else 1.0
+            n_frames, n_rows, n_cols = self._dose_raw.shape
 
             dose_origin = np.array([float(v) for v in ds.ImagePositionPatient])
             iop = [float(v) for v in ds.ImageOrientationPatient]
@@ -1433,26 +1442,46 @@ class CTViewerPanel(BasePanel):
             offsets = [float(v) for v in ds.GridFrameOffsetVector]
             spacing_z = (offsets[-1] - offsets[0]) / max(len(offsets) - 1, 1)
 
-            arr = np.ascontiguousarray(np.transpose(raw, (2, 1, 0)))
-
-            dose_vtk = vtk.vtkImageData()
-            dose_vtk.SetDimensions(n_cols, n_rows, n_frames)
-            dose_vtk.SetSpacing(row_spacing, col_spacing, abs(spacing_z))
-            dose_vtk.SetOrigin(*dose_origin)
-            vtk_arr = numpy_to_vtk(arr.ravel(), deep=True, array_type=vtk.VTK_FLOAT)
-            dose_vtk.GetPointData().SetScalars(vtk_arr)
-            self.dose_image = dose_vtk
-
             self._dose_iop = (row_dir, col_dir, normal_dir, dose_origin, spacing_z)
+            self._dose_dims = (n_cols, n_rows, n_frames)
+            self._dose_spacing = (row_spacing, col_spacing, abs(spacing_z))
+            self._dose_origin_lps = dose_origin
+
+            self._rebuild_dose_vtk()
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to parse RTDose:\n{e}")
             return
 
+        self.dose_scale_spin.blockSignals(True)
+        self.dose_scale_spin.setValue(1.0)
+        self.dose_scale_spin.blockSignals(False)
         self._setup_dose_overlays()
         self.dose_overlay_cb.setChecked(True)
         self.render_window.Render()
         self.app.home_panel.refresh_status()
         self.app.statusBar().showMessage(f"RTDose loaded: max {self._max_dose:.3f} Gy — {path}")
+
+    def _rebuild_dose_vtk(self):
+        """Build self.dose_image from self._dose_raw * dose_scale_spin."""
+        scale = self.dose_scale_spin.value() if hasattr(self, "dose_scale_spin") else 1.0
+        scaled = self._dose_raw * scale
+        self._max_dose = float(scaled.max()) if scaled.max() > 0 else 1.0
+        arr = np.ascontiguousarray(scaled)
+        vtk_arr = numpy_to_vtk(arr.ravel(), deep=True, array_type=vtk.VTK_FLOAT)
+        dose_vtk = vtk.vtkImageData()
+        dose_vtk.SetDimensions(*self._dose_dims)
+        dose_vtk.SetSpacing(*self._dose_spacing)
+        dose_vtk.SetOrigin(*self._dose_origin_lps)
+        dose_vtk.GetPointData().SetScalars(vtk_arr)
+        self.dose_image = dose_vtk
+
+    def _on_dose_scale_changed(self, _value):
+        if not hasattr(self, "_dose_raw"):
+            return
+        self._rebuild_dose_vtk()
+        self._setup_dose_overlays()
+        self.render_window.Render()
+        self.app.statusBar().showMessage(f"Dose scale ×{_value:.3f} — max {self._max_dose:.3f} Gy")
 
     def _make_dose_lut(self):
         lut = vtk.vtkLookupTable()
@@ -1478,53 +1507,6 @@ class CTViewerPanel(BasePanel):
         lut.Build()
         return lut
 
-    def _make_dose_reslice_matrix(self, view_name):
-        d = self.views[view_name]
-        ct_reslice = d["reslice"]
-        origin = ct_reslice.GetResliceAxesOrigin()
-
-        dc = d["dc"]
-        F, G, N = self.F, self.G, self.N
-
-        def to_patient(v_img):
-            return [
-                v_img[0] * F[0] + v_img[1] * G[0] + v_img[2] * N[0],
-                v_img[0] * F[1] + v_img[1] * G[1] + v_img[2] * N[1],
-                v_img[0] * F[2] + v_img[1] * G[2] + v_img[2] * N[2],
-            ]
-
-        r_pat = to_patient(dc[0:3])
-        u_pat = to_patient(dc[3:6])
-        n_pat = to_patient(dc[6:9])
-
-        if hasattr(self, "_dose_iop"):
-            row_dir, col_dir, nrm_dir, dose_origin, _ = self._dose_iop
-            M_dose = np.column_stack((row_dir, col_dir, nrm_dir))
-            try:
-                M_dose_inv = np.linalg.inv(M_dose)
-            except np.linalg.LinAlgError:
-                M_dose_inv = M_dose.T
-            r_dose = M_dose_inv @ np.array(r_pat)
-            u_dose = M_dose_inv @ np.array(u_pat)
-            n_dose = M_dose_inv @ np.array(n_pat)
-            origin_local = M_dose_inv @ (np.array(origin) - dose_origin) + dose_origin
-        else:
-            r_dose, u_dose, n_dose = r_pat, u_pat, n_pat
-            origin_local = origin
-
-        mat = vtk.vtkMatrix4x4()
-        for i, v in enumerate(r_dose):
-            mat.SetElement(i, 0, v)
-        for i, v in enumerate(u_dose):
-            mat.SetElement(i, 1, v)
-        for i, v in enumerate(n_dose):
-            mat.SetElement(i, 2, v)
-        mat.SetElement(0, 3, origin_local[0])
-        mat.SetElement(1, 3, origin_local[1])
-        mat.SetElement(2, 3, origin_local[2])
-        mat.SetElement(3, 3, 1.0)
-        return mat
-
     def _setup_dose_overlays(self):
         if not self.dose_image or not self.views:
             return
@@ -1538,13 +1520,15 @@ class CTViewerPanel(BasePanel):
             if old:
                 ren_map[view_name].RemoveActor(old)
 
+            ct_reslice = d["reslice"]
+
             reslice = vtk.vtkImageReslice()
             reslice.SetInputData(self.dose_image)
             reslice.SetOutputDimensionality(2)
             reslice.SetInterpolationModeToLinear()
             reslice.SetBackgroundLevel(0)
-            reslice.SetResliceAxes(self._make_dose_reslice_matrix(view_name))
-            ct_reslice = d["reslice"]
+            # Copy CT reslice axes directly — both images are in LPS world space.
+            reslice.SetResliceAxes(ct_reslice.GetResliceAxes())
             reslice.SetOutputSpacing(*ct_reslice.GetOutputSpacing())
             reslice.Update()
 
@@ -1590,8 +1574,10 @@ class CTViewerPanel(BasePanel):
     def _update_dose_overlay(self, view_name):
         if view_name not in self.dose_reslices or view_name not in self.views:
             return
+        ct_reslice = self.views[view_name]["reslice"]
         reslice = self.dose_reslices[view_name]
-        reslice.SetResliceAxes(self._make_dose_reslice_matrix(view_name))
+        reslice.SetResliceAxes(ct_reslice.GetResliceAxes())
+        reslice.SetOutputSpacing(*ct_reslice.GetOutputSpacing())
         reslice.Update()
 
     def _update_isodose_overlay(self, view_name):

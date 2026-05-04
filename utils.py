@@ -2,15 +2,10 @@ import datetime
 import json
 import math
 import os
-import tempfile
-import uuid
 from pathlib import Path
 
 import numpy as np
 import pydicom
-from pydicom.dataset import Dataset, FileDataset
-from pydicom.sequence import Sequence
-from pydicom.uid import ExplicitVRLittleEndian
 import vtk
 
 # ---------------------------------------------------------------------------
@@ -347,153 +342,85 @@ def save_nifti(image, F, G, N, output_path):
 
 
 def save_dicom(image, F, G, N, output_dir, source_reader=None):
-    """Save VTK image data as a DICOM CT series in LPS convention.
+    """Save VTK image data as a DICOM CT series reoriented to standard LPS axial.
 
-    Writes one .dcm file per axial slice with correct DICOM tags for
-    import into TPS (Eclipse, RayStation) and Monte Carlo (TOPAS).
-
-    Parameters
-    ----------
-    image : vtkImageData
-    F, G, N : list[float]
-        Patient orientation vectors in LPS space.
-    output_dir : str
-        Directory to write .dcm files into (created if needed).
-    source_reader : vtk reader, optional
-        Original reader — if vtkDICOMImageReader, tags are copied where possible.
+    Uses SimpleITK DICOMOrientImageFilter to physically reorder voxels so the
+    saved series always has identity IOP [1,0,0,0,1,0], compatible with
+    Eclipse, RayStation, and TOPAS.
     """
+    import SimpleITK as sitk
+
+    os.makedirs(output_dir, exist_ok=True)
     print(f"Saving DICOM series to {output_dir}/...")
 
-    dims = image.GetDimensions()       # (cols, rows, slices)
-    spacing = image.GetSpacing()       # (col_sp, row_sp, slice_sp)
-    origin = image.GetOrigin()         # LPS origin of voxel (0,0,0)
+    dims = image.GetDimensions()    # (cols, rows, slices)
+    spacing = image.GetSpacing()    # (col_sp, row_sp, slice_sp)
+    origin = image.GetOrigin()      # LPS origin of voxel (0,0,0)
 
-    n_cols, n_rows, n_slices = dims
-    col_sp, row_sp, slice_sp = spacing
+    vtk_array = image.GetPointData().GetScalars()
+    np_vol = np.frombuffer(
+        memoryview(vtk_array), dtype=_vtk_to_numpy_dtype(vtk_array.GetDataType())
+    ).reshape(dims[2], dims[1], dims[0]).astype(np.int16)
 
-    # IOP: row direction (F) then column direction (G) — already LPS
-    iop = [float(v) for v in F[:3]] + [float(v) for v in G[:3]]
+    sitk_img = sitk.GetImageFromArray(np_vol)
+    sitk_img.SetSpacing(tuple(float(s) for s in spacing))
+    sitk_img.SetOrigin(tuple(float(v) for v in origin))
+    # Direction (row-major 3x3): each column is the patient-space direction for that voxel axis.
+    # VTK X->F, Y->G, Z->N
+    sitk_img.SetDirection((
+        float(F[0]), float(G[0]), float(N[0]),
+        float(F[1]), float(G[1]), float(N[1]),
+        float(F[2]), float(G[2]), float(N[2]),
+    ))
 
-    # Generate UIDs — one Study, one Series, one Frame of Reference
-    study_uid = pydicom.uid.generate_uid()
-    series_uid = pydicom.uid.generate_uid()
-    frame_of_ref_uid = pydicom.uid.generate_uid()
-    sop_class_uid = "1.2.840.10008.5.1.4.1.1.2"  # CT Image Storage
+    print(f"  F={[round(v,3) for v in F]}  G={[round(v,3) for v in G]}  N={[round(v,3) for v in N]}")
+    print(f"  Input orientation:  {sitk.DICOMOrientImageFilter.GetOrientationFromDirectionCosines(sitk_img.GetDirection())}")
+
+    reoriented = sitk.DICOMOrient(sitk_img, "LPS")
+
+    print(f"  Output orientation: {sitk.DICOMOrientImageFilter.GetOrientationFromDirectionCosines(reoriented.GetDirection())}")
+
+    n_slices = reoriented.GetSize()[2]
+    sp = reoriented.GetSpacing()
 
     now = datetime.datetime.now()
     date_str = now.strftime("%Y%m%d")
     time_str = now.strftime("%H%M%S.%f")
+    study_uid = pydicom.uid.generate_uid()
+    series_uid = pydicom.uid.generate_uid()
+    frame_uid = pydicom.uid.generate_uid()
 
-    os.makedirs(output_dir, exist_ok=True)
-
-    # Extract the full numpy array from VTK (Z, Y, X) after reshaping
-    vtk_array = image.GetPointData().GetScalars()
-    np_array = np.frombuffer(
-        memoryview(vtk_array), dtype=_vtk_to_numpy_dtype(vtk_array.GetDataType())
-    ).reshape(n_slices, n_rows, n_cols)
-
-    print(f"  Dimensions : {n_cols} x {n_rows} x {n_slices}")
-    print(f"  Spacing    : col={col_sp:.4f}  row={row_sp:.4f}  slice={slice_sp:.4f} mm")
-    print(f"  IOP        : {iop}")
-    print(f"  Origin LPS : ({origin[0]:.4f}, {origin[1]:.4f}, {origin[2]:.4f})")
+    writer = sitk.ImageFileWriter()
+    writer.KeepOriginalImageUIDOn()
 
     for k in range(n_slices):
-        # Image Position Patient — LPS coordinate of the first voxel in this slice
-        ipp = [
-            origin[0] + k * N[0] * slice_sp,
-            origin[1] + k * N[1] * slice_sp,
-            origin[2] + k * N[2] * slice_sp,
-        ]
+        sl = reoriented[:, :, k]
+        ipp = reoriented.TransformIndexToPhysicalPoint((0, 0, k))
 
-        sop_uid = pydicom.uid.generate_uid()
+        sl.SetMetaData("0008|0060", "CT")
+        sl.SetMetaData("0008|0020", date_str)
+        sl.SetMetaData("0008|0030", time_str)
+        sl.SetMetaData("0008|103e", "Exported from CT Viewer")
+        sl.SetMetaData("0010|0010", "Anonymous")
+        sl.SetMetaData("0010|0020", "ANON001")
+        sl.SetMetaData("0020|000d", study_uid)
+        sl.SetMetaData("0020|000e", series_uid)
+        sl.SetMetaData("0020|0052", frame_uid)
+        sl.SetMetaData("0020|0013", str(k + 1))
+        sl.SetMetaData("0020|0032", f"{ipp[0]}\\{ipp[1]}\\{ipp[2]}")
+        sl.SetMetaData("0020|0037", "1\\0\\0\\0\\1\\0")
+        sl.SetMetaData("0020|1041", str(ipp[2]))
+        sl.SetMetaData("0018|0050", str(sp[2]))
+        sl.SetMetaData("0028|0030", f"{sp[1]}\\{sp[0]}")
+        sl.SetMetaData("0028|1052", "0.0")
+        sl.SetMetaData("0028|1053", "1.0")
+        sl.SetMetaData("0028|1054", "HU")
 
-        # Create the FileDataset
-        filename = os.path.join(output_dir, f"CT.{k:04d}.dcm")
-        file_meta = pydicom.dataset.FileMetaDataset()
-        file_meta.MediaStorageSOPClassUID = sop_class_uid
-        file_meta.MediaStorageSOPInstanceUID = sop_uid
-        file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+        writer.SetFileName(os.path.join(output_dir, f"CT.{k:04d}.dcm"))
+        writer.Execute(sl)
 
-        ds = FileDataset(filename, {}, file_meta=file_meta, preamble=b"\x00" * 128)
-
-        # --- Patient Module ---
-        ds.PatientName = "Anonymous"
-        ds.PatientID = "ANON001"
-
-        # --- General Study Module ---
-        ds.StudyInstanceUID = study_uid
-        ds.StudyDate = date_str
-        ds.StudyTime = time_str
-        ds.AccessionNumber = ""
-        ds.ReferringPhysicianName = ""
-        ds.StudyID = "1"
-
-        # --- General Series Module ---
-        ds.SeriesInstanceUID = series_uid
-        ds.SeriesNumber = 1
-        ds.Modality = "CT"
-        ds.SeriesDescription = "Exported from CT Viewer"
-
-        # --- Frame of Reference Module ---
-        ds.FrameOfReferenceUID = frame_of_ref_uid
-        ds.PositionReferenceIndicator = ""
-
-        # --- General Equipment Module ---
-        ds.Manufacturer = "CT Viewer Export"
-
-        # --- General Image Module ---
-        ds.InstanceNumber = k + 1
-        ds.SOPClassUID = sop_class_uid
-        ds.SOPInstanceUID = sop_uid
-
-        # --- Image Plane Module ---
-        ds.ImageOrientationPatient = iop
-        ds.ImagePositionPatient = [float(v) for v in ipp]
-        ds.PixelSpacing = [float(row_sp), float(col_sp)]
-        ds.SliceThickness = float(slice_sp)
-        ds.SliceLocation = float(
-            ipp[0] * N[0] + ipp[1] * N[1] + ipp[2] * N[2]
-        )
-        ds.PatientPosition = "HFS"
-
-        # --- Image Pixel Module ---
-        slice_data = np_array[k, :, :]
-
-        # CT images are stored as int16 with RescaleSlope/Intercept
-        # If source data is already in HU (common from VTK DICOM reader),
-        # store with intercept=0, slope=1 if values fit int16,
-        # otherwise use standard CT convention (intercept=-1024)
-        ds.SamplesPerPixel = 1
-        ds.PhotometricInterpretation = "MONOCHROME2"
-        ds.Rows = n_rows
-        ds.Columns = n_cols
-        ds.BitsAllocated = 16
-        ds.BitsStored = 16
-        ds.HighBit = 15
-        ds.PixelRepresentation = 1  # signed
-
-        ds.RescaleIntercept = 0.0
-        ds.RescaleSlope = 1.0
-        ds.RescaleType = "HU"
-
-        # Clamp to int16 range and store
-        pixel_array = np.clip(slice_data, -32768, 32767).astype(np.int16)
-        ds.PixelData = pixel_array.tobytes()
-
-        # --- CT Image Module ---
-        ds.KVP = ""
-        ds.AcquisitionNumber = 1
-        ds.ImageType = ["ORIGINAL", "PRIMARY", "AXIAL"]
-
-        ds.save_as(filename, write_like_original=False)
-
-    print(f"  Wrote {n_slices} DICOM slices to {output_dir}/")
-    print(f"  Study UID  : {study_uid}")
-    print(f"  Series UID : {series_uid}")
-    print(f"  TOPAS usage:")
-    print(f'    s:Ge/Patient/Type            = "TsDicomPatient"')
-    print(f'    s:Ge/Patient/DicomDirectory   = "{os.path.abspath(output_dir)}"')
-    print("  Done.")
+    print(f"  Wrote {n_slices} slices → {output_dir}/")
+    print(f'  TOPAS: s:Ge/Patient/DicomDirectory = "{os.path.abspath(output_dir)}"')
 
 
 def _vtk_to_numpy_dtype(vtk_type):

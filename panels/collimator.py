@@ -19,9 +19,7 @@ panel is intentionally out of scope; this is the lean BEV→.ap port.
 
 from __future__ import annotations
 
-import logging
 import math
-import os
 import tempfile
 from collections import OrderedDict
 from pathlib import Path
@@ -257,6 +255,32 @@ def _simplify_vw(points, area_threshold):
         return None
 
 
+def _bev_axis_decomposition(proj_axis_ijk):
+    """Given the IJK projection axis, return (np_axis, rows_ijk, cols_ijk).
+
+    Numpy stores the volume as (Z, Y, X), so IJK axis i maps to numpy axis 2-i.
+    The two surviving IJK axes sorted descending give (rows_ijk, cols_ijk),
+    matching np.take's axis-preserving ordering.
+    """
+    np_axis = 2 - proj_axis_ijk
+    rows_ijk, cols_ijk = sorted(
+        (a for a in (0, 1, 2) if a != proj_axis_ijk), reverse=True
+    )
+    return np_axis, rows_ijk, cols_ijk
+
+
+def _vtk_volume_to_numpy(vtk_image):
+    """Return the (Z, Y, X) numpy view of ``vtk_image`` or None on failure."""
+    scalars = vtk_image.GetPointData().GetScalars()
+    if scalars is None:
+        return None
+    dims = vtk_image.GetDimensions()
+    try:
+        return vtk_to_numpy(scalars).reshape(dims[2], dims[1], dims[0])
+    except ValueError:
+        return None
+
+
 def cross_section_polygon_from_mask(vtk_mask, proj_axis_ijk):
     """Pick the slice of ``vtk_mask`` perpendicular to ``proj_axis_ijk`` with
     the largest occupied area, run a 2D contour on it, and return the largest
@@ -264,20 +288,13 @@ def cross_section_polygon_from_mask(vtk_mask, proj_axis_ijk):
 
     Returns [] if the mask is empty.
     """
-    dims = vtk_mask.GetDimensions()           # (X, Y, Z)
+    vol = _vtk_volume_to_numpy(vtk_mask)
+    if vol is None:
+        return []
     spacing = vtk_mask.GetSpacing()
     origin = np.asarray(vtk_mask.GetOrigin(), dtype=float)
 
-    scalars = vtk_mask.GetPointData().GetScalars()
-    if scalars is None:
-        return []
-    flat = vtk_to_numpy(scalars)
-    try:
-        vol = flat.reshape(dims[2], dims[1], dims[0])
-    except ValueError:
-        return []
-
-    np_axis = 2 - proj_axis_ijk
+    np_axis, rows_ijk, cols_ijk = _bev_axis_decomposition(proj_axis_ijk)
     other_np = tuple(a for a in (0, 1, 2) if a != np_axis)
     areas = (vol > 0).sum(axis=other_np)
     if areas.max() == 0:
@@ -289,19 +306,14 @@ def cross_section_polygon_from_mask(vtk_mask, proj_axis_ijk):
     if nrows < 2 or ncols < 2:
         return []
 
-    # Map slice (row, col) back to IJK axes. After np.take with np_axis, the
-    # remaining numpy axes preserve their original ordering.
-    np_to_ijk = {0: 2, 1: 1, 2: 0}
-    rows_ijk = np_to_ijk[other_np[0]]
-    cols_ijk = np_to_ijk[other_np[1]]
-
-    # Build a 2D vtkImageData with mm spacing so the contour returns mm coords.
+    # 2D vtkImageData with mm spacing so the contour returns mm coords.
     img2d = vtk.vtkImageData()
     img2d.SetDimensions(ncols, nrows, 1)
     img2d.SetSpacing(spacing[cols_ijk], spacing[rows_ijk], 1.0)
     img2d.SetOrigin(0.0, 0.0, 0.0)
-    arr = numpy_to_vtk(slice_2d.ravel(order="C"), deep=True, array_type=vtk.VTK_FLOAT)
-    img2d.GetPointData().SetScalars(arr)
+    img2d.GetPointData().SetScalars(
+        numpy_to_vtk(slice_2d.ravel(order="C"), deep=True, array_type=vtk.VTK_FLOAT)
+    )
 
     cf = vtk.vtkContourFilter()
     cf.SetInputData(img2d)
@@ -313,10 +325,10 @@ def cross_section_polygon_from_mask(vtk_mask, proj_axis_ijk):
     if n_pts < 3:
         return []
     pts = [poly.GetPoint(i) for i in range(n_pts)]
+
     adj: dict[int, list[int]] = {i: [] for i in range(n_pts)}
     for c in range(poly.GetNumberOfCells()):
-        cell = poly.GetCell(c)
-        ids = cell.GetPointIds()
+        ids = poly.GetCell(c).GetPointIds()
         if ids.GetNumberOfIds() >= 2:
             a, b = ids.GetId(0), ids.GetId(1)
             adj[a].append(b)
@@ -332,13 +344,8 @@ def cross_section_polygon_from_mask(vtk_mask, proj_axis_ijk):
         visited.add(start)
         prev, curr = None, start
         while True:
-            nbrs = [n for n in adj[curr] if n != prev]
-            if not nbrs:
-                break
-            nxt = nbrs[0]
-            if nxt == start:
-                break
-            if nxt in visited:
+            nxt = next((n for n in adj[curr] if n != prev), None)
+            if nxt is None or nxt == start or nxt in visited:
                 break
             visited.add(nxt)
             loop.append(nxt)
@@ -349,12 +356,9 @@ def cross_section_polygon_from_mask(vtk_mask, proj_axis_ijk):
         return []
 
     def loop_area(loop):
-        a = 0.0
-        for i in range(len(loop)):
-            x1, y1, _ = pts[loop[i]]
-            x2, y2, _ = pts[loop[(i + 1) % len(loop)]]
-            a += x1 * y2 - x2 * y1
-        return abs(a) * 0.5
+        xy = np.array([pts[i][:2] for i in loop])
+        x, y = xy[:, 0], xy[:, 1]
+        return abs(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))) * 0.5
 
     best_loop = max(loops, key=loop_area)
 
@@ -752,7 +756,7 @@ class CollimatorPanel(BasePanel):
             cax_y = sum(y for _, y in bev_2d) / len(bev_2d)
             cax_label = "ROI centroid"
         else:
-            cax_x, cax_y = self._dicom_center_bev(r_img, u_img, image_origin)
+            cax_x, cax_y = self._dicom_center_bev(r_img, u_img)
             cax_label = "DICOM center"
         relative = [(x - cax_x, y - cax_y) for x, y in bev_2d]
 
@@ -779,7 +783,7 @@ class CollimatorPanel(BasePanel):
         self.last_cax_offset_mm = (cax_x, cax_y)
 
         # DRR backdrop: max-intensity projection of CT along anterior.
-        drr_img, drr_extent = self._compute_drr(r_img, u_img, image_origin, cax_x, cax_y)
+        drr_img, drr_extent = self._compute_drr(r_img, u_img, proj_axis_ijk, cax_x, cax_y)
 
         meta = (
             f"ROI: {roi_name}   source: {payload['source']}\n"
@@ -886,17 +890,15 @@ class CollimatorPanel(BasePanel):
         proj_axis_ijk = int(np.argmax(np.abs([F[1], G[1], N[1]])))
         return r_img, u_img, ct.image.GetOrigin(), proj_axis_ijk
 
-    def _dicom_center_bev(self, r_img, u_img, image_origin):
+    def _dicom_center_bev(self, r_img, u_img):
         """BEV (x, y) in mm of the CT volume's geometric center."""
         ct = self.app.ct_panel
-        dims = ct.image.GetDimensions()
-        spacing = ct.image.GetSpacing()
-        center_offset = np.array(
-            [(dims[i] - 1) * 0.5 * spacing[i] for i in range(3)], dtype=float
-        )
+        dims = np.asarray(ct.image.GetDimensions(), dtype=float)
+        spacing = np.asarray(ct.image.GetSpacing(), dtype=float)
+        center_offset = (dims - 1) * 0.5 * spacing
         return float(center_offset @ r_img), float(center_offset @ u_img)
 
-    def _compute_drr(self, r_img, u_img, image_origin, cax_x, cax_y):
+    def _compute_drr(self, r_img, u_img, proj_axis_ijk, cax_x, cax_y):
         """Max-intensity projection of the CT volume along the anterior axis.
 
         Returns (QImage, (x_min, x_max, y_min, y_max)) in BEV mm coords,
@@ -907,104 +909,52 @@ class CollimatorPanel(BasePanel):
         image = ct.image
         if image is None:
             return None, None
+        vol = _vtk_volume_to_numpy(image)
+        if vol is None:
+            return None, None
 
-        dims = image.GetDimensions()  # (X, Y, Z)
+        dims = image.GetDimensions()
         spacing = image.GetSpacing()
-
-        # Find the image axis that aligns with LPS-Y (anterior-posterior).
-        # Flip/rotate produces signed-permutation F/G/N, so one axis dominates.
-        F = np.asarray(ct.F, dtype=float)
-        G = np.asarray(ct.G, dtype=float)
-        N = np.asarray(ct.N, dtype=float)
-        ap_components = np.array([F[1], G[1], N[1]])
-        proj_axis_ijk = int(np.argmax(np.abs(ap_components)))
-        # Numpy stores volume as (Z, Y, X); IJK→numpy axis = 2 - ijk.
-        np_axis = 2 - proj_axis_ijk
-
-        scalars = image.GetPointData().GetScalars()
-        if scalars is None:
-            return None, None
-        flat = vtk_to_numpy(scalars)
-        try:
-            vol = flat.reshape(dims[2], dims[1], dims[0])
-        except ValueError:
-            return None, None
+        np_axis, rows_ijk, cols_ijk = _bev_axis_decomposition(proj_axis_ijk)
 
         mip = vol.max(axis=np_axis).astype(np.float32)
         # Window the MIP to [p2, p98] so air doesn't dominate.
         lo, hi = np.percentile(mip, [2.0, 98.0])
         if hi <= lo:
             hi = lo + 1.0
-        norm = np.clip((mip - lo) / (hi - lo), 0.0, 1.0)
-        gray = (norm * 255).astype(np.uint8)
+        gray = (np.clip((mip - lo) / (hi - lo), 0.0, 1.0) * 255).astype(np.uint8)
+        # gray is indexed (rows_ijk, cols_ijk).
 
-        # Now we have a 2D MIP indexed by the two surviving image axes.
-        # Map those axes to BEV (LPS-X, LPS-Z).
-        surviving = [i for i in range(3) if i != proj_axis_ijk]
-        # mip rows correspond to the higher numpy axis (smaller IJK index?).
-        # numpy axes after reduction: keep order (Z, Y, X) minus np_axis.
-        # Convert back to IJK ordering so we know which IJK axis is rows/cols.
-        np_to_ijk = {0: 2, 1: 1, 2: 0}
-        remaining_np = [a for a in (0, 1, 2) if a != np_axis]
-        rows_ijk = np_to_ijk[remaining_np[0]]
-        cols_ijk = np_to_ijk[remaining_np[1]]
+        # Map surviving IJK axes → BEV (LPS-X horizontal, LPS-Z vertical).
+        # F/G/N is a signed permutation, so argmax picks out the dominant axis.
+        M = np.column_stack((np.asarray(ct.F, dtype=float),
+                             np.asarray(ct.G, dtype=float),
+                             np.asarray(ct.N, dtype=float)))
+        x_axis_ijk = int(np.argmax(np.abs(M[0, :])))
+        y_axis_ijk = int(np.argmax(np.abs(M[2, :])))
+        x_sign = np.sign(M[0, x_axis_ijk]) or 1.0
+        y_sign = np.sign(M[2, y_axis_ijk]) or 1.0
 
-        # For each surviving IJK axis, its LPS direction is column of M.
-        M = np.column_stack((F, G, N))
-        rows_lps = M[:, rows_ijk]
-        cols_lps = M[:, cols_ijk]
-
-        # Decide which surviving axis is BEV-horizontal vs BEV-vertical
-        # based on which dominantly aligns with LPS-X vs LPS-Z.
-        rows_is_x = abs(rows_lps[0]) > abs(cols_lps[0])
-        if rows_is_x:
-            x_axis_ijk, x_lps = rows_ijk, rows_lps
-            y_axis_ijk, y_lps = cols_ijk, cols_lps
-            # rows currently = LPS-X; we want columns of QImage = LPS-X, so transpose.
-            gray2d = gray.T
-        else:
-            x_axis_ijk, x_lps = cols_ijk, cols_lps
-            y_axis_ijk, y_lps = rows_ijk, rows_lps
-            gray2d = gray  # already (rows=LPS-Z, cols=LPS-X)
-
-        # Flip if axes point in negative LPS direction.
-        if x_lps[0] < 0:
+        # Want QImage rows → LPS-Z, cols → LPS-X. If gray rows are already
+        # the LPS-X axis, transpose first.
+        gray2d = gray.T if rows_ijk == x_axis_ijk else gray
+        if x_sign < 0:
             gray2d = gray2d[:, ::-1]
-        if y_lps[2] < 0:
+        if y_sign < 0:
             gray2d = gray2d[::-1, :]
-        # QImage origin is top-left, but BEV +y = up → flip rows once more
-        # so row 0 in the image is BEV +y_max.
-        gray2d = gray2d[::-1, :]
-        gray2d = np.ascontiguousarray(gray2d)
+        # QImage row 0 = top, but BEV +y = up → flip rows once more.
+        gray2d = np.ascontiguousarray(gray2d[::-1, :])
 
         h, w = gray2d.shape
         qimg = QImage(gray2d.data, w, h, w, QImage.Format_Grayscale8).copy()
 
-        # Compute extent in BEV mm coords using the same projection used for
-        # the polygon (offsets from image origin), then subtract CAX.
-        origin = np.asarray(image_origin)
-        # Voxel index 0 corner and (dim-1) corner along each surviving axis.
-        # Build the four corners of the projected slab (at proj_axis index 0).
-        def voxel_world(ijk):
-            v = np.array(ijk, dtype=float) * np.array(spacing)
-            return origin + v
-
-        i0 = [0, 0, 0]
-        i1 = [0, 0, 0]
-        i1[x_axis_ijk] = dims[x_axis_ijk] - 1
-        i2 = [0, 0, 0]
-        i2[y_axis_ijk] = dims[y_axis_ijk] - 1
-
-        p0 = voxel_world(i0) - origin
-        px = voxel_world(i1) - origin
-        py = voxel_world(i2) - origin
-
-        bev_p0 = (float(p0 @ r_img), float(p0 @ u_img))
-        bev_px = (float(px @ r_img), float(px @ u_img))
-        bev_py = (float(py @ r_img), float(py @ u_img))
-
-        xs = [bev_p0[0], bev_px[0], bev_py[0]]
-        ys = [bev_p0[1], bev_px[1], bev_py[1]]
+        # Extent in BEV mm: project the two extreme corners of each surviving
+        # axis (at proj_axis index 0) and take the bounding box, minus CAX.
+        sp = np.asarray(spacing)
+        ex = np.zeros(3); ex[x_axis_ijk] = (dims[x_axis_ijk] - 1) * sp[x_axis_ijk]
+        ey = np.zeros(3); ey[y_axis_ijk] = (dims[y_axis_ijk] - 1) * sp[y_axis_ijk]
+        xs = [0.0, float(ex @ r_img), float(ey @ r_img)]
+        ys = [0.0, float(ex @ u_img), float(ey @ u_img)]
         extent = (
             min(xs) - cax_x, max(xs) - cax_x,
             min(ys) - cax_y, max(ys) - cax_y,

@@ -31,6 +31,21 @@ from PySide6.QtWidgets import (
 from panels.base import BasePanel
 
 
+def _set_topas(content, key, rhs):
+    """Replace the right-hand side of ``key = …`` in a TOPAS .params text.
+
+    Matches the assignment regardless of leading-whitespace or alignment
+    spaces around ``=``. Appends a fresh line if the key isn't present.
+    """
+    pattern = re.compile(
+        r"^([ \t]*" + re.escape(key) + r")[ \t]*=[ \t]*[^\n]*$",
+        re.MULTILINE,
+    )
+    if pattern.search(content):
+        return pattern.sub(lambda m: f"{m.group(1)} = {rhs}", content, count=1)
+    return content.rstrip() + f"\n{key} = {rhs}\n"
+
+
 class MonteCarloPanel(BasePanel):
     """Run TOPAS simulations and stream stdout to a console widget."""
 
@@ -298,12 +313,9 @@ class MonteCarloPanel(BasePanel):
         if not os.path.exists(aperture_path):
             QMessageBox.warning(self, "Invalid Aperture", "Aperture file not found.")
             return
-        if not self.parameter_file:
+        if not self.parameter_file or not os.path.exists(self.parameter_file):
             QMessageBox.information(self, "Parameter File Required",
                                     "Select a TOPAS parameter file before loading an aperture.")
-            return
-        if not os.path.exists(self.parameter_file):
-            QMessageBox.warning(self, "Missing Parameter File", "Parameter file path is invalid.")
             return
         try:
             self._ensure_param_copy()
@@ -316,14 +328,15 @@ class MonteCarloPanel(BasePanel):
             return
         self.aperture_radius_cm = radius_cm
         try:
-            self._inject_aperture(aperture_path, cax_offset_cm=cax_offset_cm)
+            names = self._inject_aperture(aperture_path, cax_offset_cm=cax_offset_cm)
         except RuntimeError as exc:
             QMessageBox.critical(self, "Insertion Failed", str(exc))
             return
         except OSError as exc:
             QMessageBox.critical(self, "File Error", f"Could not update parameter file:\n{exc}")
             return
-        msg = f"Aperture '{Path(aperture_path).name}' inserted into {Path(self.parameter_file).name}."
+        msg = (f"Aperture '{Path(aperture_path).name}' applied to "
+               f"{len(names)} TsAperture component(s): {', '.join(names)}.")
         self._console_sig.emit(msg + "\n")
         QMessageBox.information(self, "Aperture Applied", msg)
 
@@ -375,102 +388,109 @@ class MonteCarloPanel(BasePanel):
         self._update_labels()
 
     def _inject_aperture(self, aperture_path, cax_offset_cm=None):
+        """Update every TsAperture component in the .params to reference
+        ``aperture_path``. Returns the list of component names touched.
+
+        TOPAS docs: TsAperture takes ``InputFile`` (path) +
+        ``FileFormat = "XYCoordinates"`` (first line = N, then N lines of
+        ``x,y`` in millimeters).
+        """
         with open(self.parameter_file, encoding="utf-8") as f:
-            lines = f.read().splitlines()
-        marker = next(
-            (i for i, ln in enumerate(lines) if ln.strip().startswith("# CUSTOM SLIT HERE")), -1
-        )
-        if marker == -1:
-            raise RuntimeError("Parameter file has no '# CUSTOM SLIT HERE' marker.")
-        end = marker + 1
-        while end < len(lines) and lines[end].strip():
-            end += 1
-        existing = {}
-        for ln in lines[marker + 1:end]:
-            s = ln.strip()
-            if s and not s.startswith("#") and "=" in s:
-                existing[s.split("=", 1)[0].strip()] = ln
-        if cax_offset_cm is not None:
-            dx, dy = cax_offset_cm
-            existing["d:Ge/Slit/TransX"] = f"d:Ge/Slit/TransX   = {dx:.4f} cm"
-            existing["d:Ge/Slit/TransY"] = f"d:Ge/Slit/TransY   = {dy:.4f} cm"
-        ap_line = self._format_ap_line(aperture_path)
-        block = self._build_ap_block(existing, ap_line)
-        lines[marker + 1:end] = block
+            content = f.read()
+        names = re.findall(r's:Ge/(\w+)/Type\s*=\s*"TsAperture"', content)
+        if not names:
+            raise RuntimeError(
+                "No TsAperture components found in parameter file. "
+                "The beam model must define at least one s:Ge/<Name>/Type = \"TsAperture\"."
+            )
+        rel = self._relative_to_param(aperture_path)
+        for name in names:
+            content = _set_topas(content, f's:Ge/{name}/InputFile', f'"{rel}"')
+            content = _set_topas(content, f's:Ge/{name}/FileFormat', '"XYCoordinates"')
+            if cax_offset_cm is not None:
+                dx, dy = cax_offset_cm
+                content = _set_topas(content, f'd:Ge/{name}/TransX', f'{dx:.4f} cm')
+                content = _set_topas(content, f'd:Ge/{name}/TransY', f'{dy:.4f} cm')
         backup = self.parameter_file + ".bak"
         if not os.path.exists(backup):
             shutil.copyfile(self.parameter_file, backup)
         with open(self.parameter_file, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
+            f.write(content)
+        return names
 
-    def _format_ap_line(self, aperture_path):
+    def _relative_to_param(self, path):
         param_dir = os.path.dirname(self.parameter_file) or os.getcwd()
         try:
-            rel = os.path.relpath(aperture_path, param_dir).replace("\\", "/")
+            rel = os.path.relpath(os.path.abspath(path), param_dir)
         except ValueError:
-            rel = aperture_path
-        return f's:Ge/Slit/InputFile = "{rel}"'
-
-    def _get_or(self, m, key, default, fallback=None):
-        if key in m:
-            return m[key]
-        if fallback and fallback in m and "=" in m[fallback]:
-            return f"{key} ={m[fallback].split('=', 1)[1]}"
-        return default
-
-    def _build_ap_block(self, m, ap_line):
-        r = self.aperture_radius_cm or 5.0
-        hl = self._get_or(m, "d:Ge/Slit/HL", None, "d:Ge/Slit/HLZ") or "d:Ge/Slit/HL = 1.5 cm"
-        return [
-            's:Ge/Slit/Type     = "TsAperture"',
-            self._get_or(m, "s:Ge/Slit/Parent",       's:Ge/Slit/Parent   = "SlitCollimator"'),
-            self._get_or(m, "s:Ge/Slit/Material",     's:Ge/Slit/Material = "Air"'),
-            ap_line,
-            self._get_or(m, "s:Ge/Slit/FileFormat",   's:Ge/Slit/FileFormat = "XYCoordinates"'),
-            self._get_or(m, "d:Ge/Slit/RMax",         f"d:Ge/Slit/RMax    = {r:.3f} cm"),
-            hl,
-            self._get_or(m, "d:Ge/Slit/TransX",       "d:Ge/Slit/TransX   = 0. cm"),
-            self._get_or(m, "d:Ge/Slit/TransY",       "d:Ge/Slit/TransY   = 0. cm"),
-            self._get_or(m, "d:Ge/Slit/TransZ",       "d:Ge/Slit/TransZ   = 0. cm"),
-            self._get_or(m, "d:Ge/Slit/RotX",         "d:Ge/Slit/RotX     = 0. deg"),
-            self._get_or(m, "d:Ge/Slit/RotY",         "d:Ge/Slit/RotY     = 0. deg"),
-            self._get_or(m, "d:Ge/Slit/RotZ",         "d:Ge/Slit/RotZ     = 0. deg"),
-            self._get_or(m, "sc:Ge/Slit/Color",       'sc:Ge/Slit/Color   = "blue"'),
-            self._get_or(m, "s:Ge/Slit/DrawingStyle", 's:Ge/Slit/DrawingStyle = "Solid"'),
-            self._get_or(m, "b:Ge/Slit/PrintPoints",  'b:Ge/Slit/PrintPoints = "False"'),
-        ]
+            return os.path.abspath(path).replace("\\", "/")
+        return rel.replace("\\", "/")
 
     # ── DICOM directory update ────────────────────────────────────────────
 
     def _update_dicom_directory(self):
-        dicom_path = getattr(self.app.ct_panel, "dicom_series_path", None)
-        if not dicom_path or not os.path.isdir(dicom_path):
+        """Export the orientation-corrected CT as DICOM and point TOPAS at it.
+
+        The aperture was designed from the CT viewer's current orientation
+        (F/G/N). We save that orientation to a DICOM series so TOPAS loads
+        the same geometry the collimator used, then zero out the patient
+        rotation parameters (orientation is now baked into the DICOM files).
+        """
+        ct = self.app.ct_panel
+        if not getattr(ct, "image", None):
             QMessageBox.warning(self, "CT Required",
-                                "No DICOM CT loaded. Load a CT series in the CT Viewer first.")
+                                "Load a CT series in the CT Viewer first.")
             return False
         if not self.parameter_file or not os.path.exists(self.parameter_file):
             return False
-        try:
-            dicom_path = os.path.abspath(dicom_path)
+
+        import numpy as np
+        is_identity = (
+            np.allclose(ct.F, [1, 0, 0]) and
+            np.allclose(ct.G, [0, 1, 0]) and
+            np.allclose(ct.N, [0, 0, 1])
+        )
+
+        if is_identity:
+            dicom_path = getattr(ct, "dicom_series_path", None)
+            if not dicom_path or not os.path.isdir(dicom_path):
+                QMessageBox.warning(self, "CT Required",
+                                    "No DICOM series path found. Load a DICOM CT first.")
+                return False
+            dicom_dir = dicom_path
+            clear_rot = False
+            self._console_sig.emit("Orientation unchanged — using original DICOM.\n\n")
+        else:
             param_dir = os.path.dirname(self.parameter_file) or os.getcwd()
+            dicom_dir = os.path.join(param_dir, "dicom_export")
             try:
-                rel = os.path.relpath(dicom_path, param_dir)
-                path_str = rel if len(rel) < len(dicom_path) else dicom_path
-            except ValueError:
-                path_str = dicom_path
-            path_str = path_str.replace("\\", "/")
+                self._console_sig.emit(
+                    f"Exporting orientation-corrected DICOM to {dicom_dir}/ ...\n"
+                )
+                from utils import save_dicom
+                save_dicom(ct.image, ct.F, ct.G, ct.N, dicom_dir,
+                           getattr(ct, "reader", None))
+            except Exception as exc:
+                QMessageBox.critical(self, "Export Failed",
+                                     f"Could not write reoriented DICOM:\n{exc}")
+                return False
+            clear_rot = True
+
+        try:
+            rel = self._relative_to_param(dicom_dir)
             with open(self.parameter_file, encoding="utf-8") as f:
                 content = f.read()
-            pattern = r's:Ge/Patient/DicomDirectory\s*=\s*"[^"]*"'
-            replacement = f's:Ge/Patient/DicomDirectory = "{path_str}"'
-            content = re.sub(pattern, replacement, content) if re.search(pattern, content) \
-                else content + f"\n{replacement}\n"
+            content = _set_topas(content, "s:Ge/Patient/DicomDirectory", f'"{rel}"')
+            if clear_rot:
+                # Orientation baked into exported DICOM — no additional rotation needed.
+                for ax in ("X", "Y", "Z"):
+                    content = _set_topas(content, f"d:Ge/Patient/Rot{ax}", "0. deg")
             with open(self.parameter_file, "w", encoding="utf-8") as f:
                 f.write(content)
-            self._console_sig.emit(f"Updated DICOM directory: {path_str}\n\n")
+            self._console_sig.emit(f"Updated DICOM directory: {rel}\n\n")
             return True
         except Exception as exc:
-            QMessageBox.critical(self, "Error", f"Failed to update DICOM directory:\n{exc}")
+            QMessageBox.critical(self, "Error", f"Failed to update parameter file:\n{exc}")
             return False
 
     def _update_output_filenames(self):

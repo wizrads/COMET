@@ -2,9 +2,10 @@
 # Install with:  pip install -r requirements.txt
 
 PySide6>=6.5
-vtk>=9.2
+vtk>=9.5
 numpy>=1.24
 pydicom>=2.4
+SimpleITK>=2.3
 rt-utils>=1.2
 
 # Optional — used by the Collimator (CC) panel for polygon post-processing.

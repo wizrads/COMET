@@ -211,16 +211,17 @@ class HomePanel(BasePanel):
         ct = self.app.ct_panel
         ct._load_path(ct_entries[0])
 
-        for path in self.app.recents.get("rtstruct"):
+        rt_entries = self.app.recents.get("rtstruct")
+        if rt_entries:
+            path = rt_entries[0]
             if path.endswith((".nii", ".nii.gz")):
                 ct._on_load_nifti_seg_path(path)
             else:
                 ct._on_load_rtstruct_path(path)
-            break
 
-        for path in self.app.recents.get("dose"):
-            ct._on_load_rtdose_path(path)
-            break
+        dose_entries = self.app.recents.get("dose")
+        if dose_entries:
+            ct._on_load_rtdose_path(dose_entries[0])
 
         self.app.navigate_to("ct")
 
