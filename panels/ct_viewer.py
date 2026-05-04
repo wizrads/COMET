@@ -94,6 +94,12 @@ class CTViewerPanel(BasePanel):
         self.dose_actors = {}
         self.isodose_actors = {}
         self._max_dose = 1.0
+        # Per-instance isodose state: levels (% of max → colour) plus an
+        # optional body-mask reslice that clips contours to inside a chosen
+        # structure. Both are user-editable through the right sidebar.
+        self._isodose_levels = list(self._ISODOSE_LEVELS)
+        self._isodose_body_name: str | None = None
+        self._isodose_body_reslices: dict = {}
         self.dicom_series_path = None
 
         # ---- Layout ----
@@ -207,30 +213,75 @@ class CTViewerPanel(BasePanel):
         rt.addWidget(self.struct_fill_cb)
         rt.addWidget(self._separator())
 
-        self.dose_overlay_cb = QCheckBox("Show Dose Overlay")
-        self.dose_overlay_cb.setChecked(False)
-        self.dose_overlay_cb.toggled.connect(self._on_dose_overlay_toggled)
-        rt.addWidget(self.dose_overlay_cb)
+        from PySide6.QtWidgets import QDoubleSpinBox, QLineEdit, QComboBox
+
+        # Mutually-exclusive dose display: off, colour wash, or isodose lines.
+        display_row = QHBoxLayout()
+        display_row.addWidget(QLabel("Dose display:"))
+        self.dose_display_combo = QComboBox()
+        self.dose_display_combo.addItems(["Off", "Color wash", "Isodose contours"])
+        self.dose_display_combo.currentIndexChanged.connect(
+            self._on_dose_display_changed
+        )
+        display_row.addWidget(self.dose_display_combo)
+        rt.addLayout(display_row)
+
         self.dose_opacity_slider = self._make_slider(0, 100, 40)
         self.dose_opacity_slider.valueChanged.connect(self._on_dose_opacity_changed)
         rt.addLayout(self._labeled_slider("Dose Opacity:", self.dose_opacity_slider))
 
-        from PySide6.QtWidgets import QDoubleSpinBox
         scale_row = QHBoxLayout()
         scale_row.addWidget(QLabel("Dose Scale:"))
         self.dose_scale_spin = QDoubleSpinBox()
-        self.dose_scale_spin.setRange(0.001, 10000.0)
+        self.dose_scale_spin.setRange(0.0, 1.0e9)
         self.dose_scale_spin.setDecimals(3)
-        self.dose_scale_spin.setSingleStep(0.1)
+        self.dose_scale_spin.setSingleStep(1.0)
         self.dose_scale_spin.setValue(1.0)
         self.dose_scale_spin.valueChanged.connect(self._on_dose_scale_changed)
         scale_row.addWidget(self.dose_scale_spin)
         rt.addLayout(scale_row)
 
-        self.isodose_cb = QCheckBox("Show Isodose Lines")
-        self.isodose_cb.setChecked(False)
-        self.isodose_cb.toggled.connect(self._on_isodose_toggled)
-        rt.addWidget(self.isodose_cb)
+        levels_row = QHBoxLayout()
+        levels_row.addWidget(QLabel("Levels (% of max):"))
+        self.isodose_levels_edit = QLineEdit("20, 50, 80, 95, 100, 110")
+        self.isodose_levels_edit.setToolTip(
+            "Comma-separated list of isodose levels as percentages of the "
+            "maximum dose, e.g. '20, 50, 80, 95, 100, 110'."
+        )
+        self.isodose_levels_edit.editingFinished.connect(
+            self._on_isodose_levels_changed
+        )
+        levels_row.addWidget(self.isodose_levels_edit)
+        rt.addLayout(levels_row)
+
+        body_row = QHBoxLayout()
+        body_row.addWidget(QLabel("Clip to body:"))
+        self.isodose_body_combo = QComboBox()
+        self.isodose_body_combo.addItem("(none)")
+        self.isodose_body_combo.setToolTip(
+            "Limit isodose contours to inside the selected structure (e.g. body)."
+        )
+        self.isodose_body_combo.currentIndexChanged.connect(
+            self._on_isodose_body_changed
+        )
+        body_row.addWidget(self.isodose_body_combo)
+        rt.addLayout(body_row)
+
+        # Line width (px) and smoothness (Gaussian sigma) sliders.
+        self.isodose_width_slider = self._make_slider(1, 20, 4)
+        self.isodose_width_slider.valueChanged.connect(self._on_isodose_width_changed)
+        rt.addLayout(self._labeled_slider("Line width:", self.isodose_width_slider))
+
+        # Slider value × 0.1 → sigma in pixels (so 0..50 maps to 0.0..5.0).
+        self.isodose_smooth_slider = self._make_slider(0, 50, 10)
+        self.isodose_smooth_slider.setToolTip(
+            "Gaussian smoothing applied to the dose slab before contouring "
+            "(higher = smoother but contours pull toward each other)."
+        )
+        self.isodose_smooth_slider.valueChanged.connect(
+            self._on_isodose_smooth_changed
+        )
+        rt.addLayout(self._labeled_slider("Smoothness:", self.isodose_smooth_slider))
 
         sb.addStretch()
 
@@ -1151,6 +1202,9 @@ class CTViewerPanel(BasePanel):
             self.struct_list.blockSignals(True)
             self.struct_list.clear()
             self.struct_list.blockSignals(False)
+        self._isodose_body_name = None
+        self._isodose_body_reslices = {}
+        self._refresh_isodose_body_combo()
 
     def _on_load_rtstruct(self):
         self.vtk_widget.clearFocus()
@@ -1245,6 +1299,14 @@ class CTViewerPanel(BasePanel):
             item.setForeground(QColor(r, g, b))
             self.struct_list.addItem(item)
         self.struct_list.blockSignals(False)
+        # Push the new structures to the CC tab so the user doesn't have to
+        # click "Use CT structures" / "Extract BEV" — they appear ready to go.
+        cc = getattr(self.app, "cc_panel", None)
+        if cc is not None and hasattr(cc, "sync_from_ct"):
+            cc.sync_from_ct()
+        # Keep the isodose "Clip to body" dropdown in sync with the loaded
+        # structure list.
+        self._refresh_isodose_body_combo()
 
     def _build_mask_vtk_image_from_rtutils(self, mask):
         vol = np.ascontiguousarray(mask.transpose(2, 0, 1).astype(np.uint8))
@@ -1495,7 +1557,12 @@ class CTViewerPanel(BasePanel):
         self.dose_scale_spin.setValue(1.0)
         self.dose_scale_spin.blockSignals(False)
         self._setup_dose_overlays()
-        self.dose_overlay_cb.setChecked(True)
+        # Default to colour wash on dose load — user can switch to isodose
+        # via the "Dose display" combo.
+        self.dose_display_combo.blockSignals(True)
+        self.dose_display_combo.setCurrentIndex(1)
+        self.dose_display_combo.blockSignals(False)
+        self._on_dose_display_changed(1)
         self.render_window.Render()
         self.app.home_panel.refresh_status()
         self.app.statusBar().showMessage(f"RTDose loaded: max {self._max_dose:.3f} Gy — {path}")
@@ -1551,7 +1618,7 @@ class CTViewerPanel(BasePanel):
             return
         lut = self._make_dose_lut()
         opacity = self.dose_opacity_slider.value() / 100.0
-        show = self.dose_overlay_cb.isChecked()
+        show = self._dose_display_mode() == "wash"
 
         ren_map = self._ren_map
         for view_name, d in self.views.items():
@@ -1592,18 +1659,18 @@ class CTViewerPanel(BasePanel):
         if not self.dose_image or not self.views:
             return
         ren_map = self._ren_map
-        show = self.isodose_cb.isChecked()
+        show = self._dose_display_mode() == "iso"
 
         for view_name in ("Axial", "Coronal", "Sagittal"):
             for a in self.isodose_actors.get(view_name, []):
                 ren_map[view_name].RemoveActor(a)
             self.isodose_actors[view_name] = []
 
-            for fraction, color in self._ISODOSE_LEVELS:
+            for fraction, color in self._isodose_levels:
                 level_gy = fraction * self._max_dose
                 actor = vtk.vtkActor()
                 actor.GetProperty().SetColor(*color)
-                actor.GetProperty().SetLineWidth(2)
+                actor.GetProperty().SetLineWidth(self.isodose_width_slider.value())
                 actor.PickableOff()
                 actor.SetVisibility(show)
                 ren_map[view_name].AddActor(actor)
@@ -1620,20 +1687,75 @@ class CTViewerPanel(BasePanel):
         reslice.Update()
 
     def _update_isodose_overlay(self, view_name):
+        """Build smooth isodose contours on the current dose slab.
+
+        Standard TPS smoothness recipe:
+          1. Mask dose to inside body (optional; kills contours that would
+             trail off into air or table noise).
+          2. Light Gaussian smooth on the dose to kill voxel-scale noise
+             that would otherwise produce hairy contours.
+          3. Cubic upsample 3x so the marching-squares step has subpixel
+             detail to walk through — this is what actually makes the
+             contours look "drawn" rather than staircased.
+          4. vtkContourFilter at each isodose level.
+          5. vtkSplineFilter to interpolate a smooth curve through the
+             contour points.
+        """
         if view_name not in self.dose_reslices:
-            return
-        if not self.isodose_cb.isChecked():
             return
         dose_reslice = self.dose_reslices[view_name]
 
+        # Step 1: optional body-mask stencil.
+        contour_input_port = dose_reslice.GetOutputPort()
+        body_reslice = self._isodose_body_reslices.get(view_name)
+        if body_reslice is not None:
+            ct_reslice = self.views[view_name]["reslice"]
+            body_reslice.SetResliceAxes(ct_reslice.GetResliceAxes())
+            body_reslice.SetOutputSpacing(*ct_reslice.GetOutputSpacing())
+            body_reslice.Update()
+            stencil_src = vtk.vtkImageToImageStencil()
+            stencil_src.SetInputData(body_reslice.GetOutput())
+            stencil_src.ThresholdByUpper(0.5)
+            stencil_src.Update()
+            stencil = vtk.vtkImageStencil()
+            stencil.SetInputConnection(dose_reslice.GetOutputPort())
+            stencil.SetStencilData(stencil_src.GetOutput())
+            stencil.SetBackgroundValue(0.0)
+            stencil.ReverseStencilOff()
+            stencil.Update()
+            contour_input_port = stencil.GetOutputPort()
+
+        # Step 2: Gaussian smooth on the 2D dose slab. Sigma is set from the
+        # smoothness slider (0 → no smoothing, ~5 → very soft contours).
+        sigma = self.isodose_smooth_slider.value() * 0.1
+        smooth = vtk.vtkImageGaussianSmooth()
+        smooth.SetInputConnection(contour_input_port)
+        smooth.SetDimensionality(2)
+        smooth.SetStandardDeviations(sigma, sigma, 0.0)
+        smooth.SetRadiusFactors(max(sigma * 2.0, 0.5), max(sigma * 2.0, 0.5), 0.0)
+
+        # Step 3: cubic upsample 3x in-plane.
+        resample = vtk.vtkImageResample()
+        resample.SetInputConnection(smooth.GetOutputPort())
+        resample.SetAxisMagnificationFactor(0, 3.0)
+        resample.SetAxisMagnificationFactor(1, 3.0)
+        resample.SetInterpolationModeToCubic()
+        resample.Update()
+
+        # Step 4 + 5: per-level contour + spline smoothing.
         for actor in self.isodose_actors.get(view_name, []):
             level_gy = actor._isodose_level
             contour = vtk.vtkContourFilter()
-            contour.SetInputConnection(dose_reslice.GetOutputPort())
+            contour.SetInputConnection(resample.GetOutputPort())
             contour.SetValue(0, level_gy)
-            contour.Update()
+
+            spline = vtk.vtkSplineFilter()
+            spline.SetInputConnection(contour.GetOutputPort())
+            spline.SetSubdivideToLength()
+            spline.SetLength(0.5)  # mm; smaller → smoother but more verts
+
             mapper = vtk.vtkPolyDataMapper()
-            mapper.SetInputConnection(contour.GetOutputPort())
+            mapper.SetInputConnection(spline.GetOutputPort())
             mapper.ScalarVisibilityOff()
             actor.SetMapper(mapper)
 
@@ -1641,9 +1763,24 @@ class CTViewerPanel(BasePanel):
         self._update_dose_overlay(view_name)
         self._update_isodose_overlay(view_name)
 
-    def _on_dose_overlay_toggled(self, checked):
+    def _dose_display_mode(self):
+        """One of "off", "wash", "iso" — mutually-exclusive."""
+        idx = self.dose_display_combo.currentIndex() if hasattr(self, "dose_display_combo") else 0
+        return ("off", "wash", "iso")[idx if idx in (0, 1, 2) else 0]
+
+    def _on_dose_display_changed(self, _idx):
+        mode = self._dose_display_mode()
+        wash = mode == "wash"
+        iso = mode == "iso"
         for actor in self.dose_actors.values():
-            actor.SetVisibility(checked)
+            actor.SetVisibility(wash)
+        # Build the isodose contour pipeline lazily on first switch-on.
+        if iso:
+            for view_name in self.isodose_actors:
+                self._update_isodose_overlay(view_name)
+        for actors in self.isodose_actors.values():
+            for a in actors:
+                a.SetVisibility(iso)
         self.render_window.Render()
 
     def _on_dose_opacity_changed(self, value):
@@ -1652,11 +1789,93 @@ class CTViewerPanel(BasePanel):
             actor.SetOpacity(opacity)
         self.render_window.Render()
 
-    def _on_isodose_toggled(self, checked):
+    def _on_isodose_width_changed(self, value):
         for actors in self.isodose_actors.values():
             for a in actors:
-                a.SetVisibility(checked)
+                a.GetProperty().SetLineWidth(value)
         self.render_window.Render()
+
+    def _on_isodose_smooth_changed(self, _value):
+        if self._dose_display_mode() != "iso":
+            return
+        for view_name in self.isodose_actors:
+            self._update_isodose_overlay(view_name)
+        self.render_window.Render()
+
+    def _on_isodose_levels_changed(self):
+        """Re-parse the levels textbox and rebuild the isodose actors."""
+        text = self.isodose_levels_edit.text().strip()
+        try:
+            fractions = []
+            for part in text.replace(";", ",").split(","):
+                part = part.strip()
+                if not part:
+                    continue
+                fractions.append(float(part) / 100.0)
+        except ValueError:
+            self.app.statusBar().showMessage(
+                f"Invalid isodose levels: {text!r}. Use comma-separated numbers."
+            )
+            return
+        if not fractions:
+            return
+        # Default isodose colours cycle through magenta→red→yellow→green→cyan→blue
+        # in the order the user typed them; if they list more, we just wrap.
+        palette = [
+            (1.0, 0.0, 0.5), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0),
+            (0.0, 1.0, 0.0), (0.0, 1.0, 1.0), (0.0, 0.0, 1.0),
+        ]
+        self._isodose_levels = [
+            (frac, palette[i % len(palette)]) for i, frac in enumerate(fractions)
+        ]
+        if not self.dose_image:
+            return
+        self._setup_isodose_actors()
+        if self._dose_display_mode() == "iso":
+            for view_name in self.isodose_actors:
+                self._update_isodose_overlay(view_name)
+        self.render_window.Render()
+
+    def _on_isodose_body_changed(self, _idx):
+        """Set the structure used to clip the isodose contours."""
+        name = self.isodose_body_combo.currentText()
+        if name == "(none)":
+            self._isodose_body_name = None
+            self._isodose_body_reslices = {}
+        else:
+            mask_vtk = self.structures.get(name, {}).get("vtk_mask")
+            if mask_vtk is None:
+                self._isodose_body_name = None
+                self._isodose_body_reslices = {}
+            else:
+                self._isodose_body_name = name
+                self._isodose_body_reslices = {}
+                for view_name in ("Axial", "Coronal", "Sagittal"):
+                    r = vtk.vtkImageReslice()
+                    r.SetInputData(mask_vtk)
+                    r.SetOutputDimensionality(2)
+                    r.SetInterpolationModeToNearestNeighbor()
+                    r.SetAutoCropOutput(True)
+                    self._isodose_body_reslices[view_name] = r
+        if self._dose_display_mode() == "iso":
+            for view_name in self.isodose_actors:
+                self._update_isodose_overlay(view_name)
+            self.render_window.Render()
+
+    def _refresh_isodose_body_combo(self):
+        """Repopulate the body-clip dropdown from current structures, keeping
+        the current selection if still present."""
+        if not hasattr(self, "isodose_body_combo"):
+            return
+        current = self.isodose_body_combo.currentText()
+        self.isodose_body_combo.blockSignals(True)
+        self.isodose_body_combo.clear()
+        self.isodose_body_combo.addItem("(none)")
+        for name in self.structures:
+            self.isodose_body_combo.addItem(name)
+        idx = self.isodose_body_combo.findText(current)
+        self.isodose_body_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.isodose_body_combo.blockSignals(False)
 
     # ------------------------------------------------------------------
     # Lifecycle

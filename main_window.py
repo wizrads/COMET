@@ -263,9 +263,18 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def navigate_to(self, key):
-        """Switch to a tab by key (``home`` / ``ct`` / ``cc`` / ``mc`` / ``dvh`` / ``ai``)."""
+        """Switch to a tab by key (``home`` / ``ct`` / ``cc`` / ``mc`` / ``dvh`` / ``ai``).
+
+        Forces the pending Qt layout / show events to drain before returning
+        so callers (e.g. the CT panel's _load_path) can rely on the target
+        widget having its final geometry — this avoids the transient
+        mis-sized initial render.
+        """
+        from PySide6.QtWidgets import QApplication
+
         if key in self._tab_index:
             self.tabs.setCurrentIndex(self._tab_index[key])
+            QApplication.processEvents()
 
     # ------------------------------------------------------------------
     # Lifecycle

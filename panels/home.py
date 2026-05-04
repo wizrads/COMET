@@ -185,8 +185,10 @@ class HomePanel(BasePanel):
                 return
             ct = self.app.ct_panel
             if category == "ct":
-                ct._load_path(path)
+                # Navigate first so the CT panel is laid out before the
+                # initial Render — avoids the brief mis-sized viewport.
                 self.app.navigate_to("ct")
+                ct._load_path(path)
                 return
             if not ct.image:
                 QMessageBox.warning(self, "No CT", "Load a CT scan first.")
@@ -209,6 +211,8 @@ class HomePanel(BasePanel):
             QMessageBox.information(self, "No recent session", "No recent CT files found.")
             return
         ct = self.app.ct_panel
+        # Navigate first so the CT panel lays out before any rendering.
+        self.app.navigate_to("ct")
         ct._load_path(ct_entries[0])
 
         rt_entries = self.app.recents.get("rtstruct")
@@ -222,8 +226,6 @@ class HomePanel(BasePanel):
         dose_entries = self.app.recents.get("dose")
         if dose_entries:
             ct._on_load_rtdose_path(dose_entries[0])
-
-        self.app.navigate_to("ct")
 
     def _load_ct(self):
         self.app.activateWindow()
@@ -243,8 +245,10 @@ class HomePanel(BasePanel):
             )
         if path:
             self.app.recents.add("ct", path)
-            self.app.ct_panel._load_path(path)
+            # Navigate first so the CT panel is laid out at its final size
+            # before _load_path's initial Render runs.
             self.app.navigate_to("ct")
+            self.app.ct_panel._load_path(path)
 
     def _load_dose(self):
         self.app.ct_panel._on_load_rtdose()

@@ -538,7 +538,14 @@ class CollimatorPanel(BasePanel):
         sb.addWidget(self._separator())
 
         self.btn_extract = QPushButton("Extract BEV")
-        self.btn_extract.setDefault(True)
+        # Force readable colours — Qt's "default" styling on this button
+        # was rendering white text on a light background.
+        self.btn_extract.setStyleSheet(
+            "QPushButton { color: white; background-color: #2a6fdb; "
+            "padding: 6px 12px; border-radius: 4px; font-weight: bold; } "
+            "QPushButton:hover { background-color: #3a82f0; } "
+            "QPushButton:pressed { background-color: #1f5cba; }"
+        )
         self.btn_extract.clicked.connect(self._on_extract_bev)
         sb.addWidget(self.btn_extract)
 
@@ -589,6 +596,12 @@ class CollimatorPanel(BasePanel):
     #     }
     # Both NIfTI and RTStruct end up in this same shape so the BEV pipeline
     # downstream doesn't care about the source.
+
+    def sync_from_ct(self):
+        """Public hook called by the CT panel whenever its structures change.
+        Pulls them in silently and auto-extracts BEV for the default ROI so
+        the CC tab is always ready to go without user clicks."""
+        self._on_use_ct_structures(silent=True)
 
     def _on_use_ct_structures(self, silent=False):
         """Pull ROIs from the CT tab — works for RTStruct and NIfTI seg alike."""
@@ -697,14 +710,24 @@ class CollimatorPanel(BasePanel):
         self.roi_combo.addItems(self.roi_display_names)
         self.roi_combo.setEnabled(True)
         self.roi_combo.blockSignals(False)
+        # Auto-extract whenever the ROI dropdown changes, so the user doesn't
+        # need to hit "Extract BEV" each time. Connect once.
+        if not getattr(self, "_roi_combo_wired", False):
+            self.roi_combo.currentIndexChanged.connect(
+                lambda _i: self._on_extract_bev()
+            )
+            self._roi_combo_wired = True
 
         self.bev_points = []
         self.btn_export.setEnabled(False)
         self.btn_to_mc.setEnabled(False)
         self.preview.clear()
         self.summary_label.setText(
-            f"Loaded {len(contours)} ROI(s). Pick one and click Extract BEV."
+            f"Loaded {len(contours)} ROI(s) — extracting BEV…"
         )
+        # Auto-extract for whatever the dropdown lands on first.
+        if self.roi_display_names:
+            self._on_extract_bev()
 
     # ------------------------------------------------------------------
     # Extract / export
@@ -775,9 +798,16 @@ class CollimatorPanel(BasePanel):
         roi_cy = sum(y for _, y in bev_2d) / len(bev_2d)
         relative = [(x - roi_cx, y - roi_cy) for x, y in bev_2d]
         dicom_cx, dicom_cy = self._dicom_center_bev(r_img, u_img)
-        # last_cax_offset_mm = ROI centroid expressed relative to the
-        # DICOM volume centre (in BEV-mm = LPS-X, LPS-Z).
-        self.last_dicom_shift_mm = (roi_cx - dicom_cx, roi_cy - dicom_cy)
+        # ROI centroid offset from the DICOM volume centre, in BEV-mm
+        # (= LPS-X, LPS-Z). This becomes Patient/TransX,Y in TOPAS.
+        #
+        # Patient component has RotX(90) · RotZ(180), which maps:
+        #   LPS-X -> TOPAS-world-X (negated)   -> TransX = +Δx
+        #   LPS-Z -> TOPAS-world-Y             -> TransY = -Δz
+        # so the ROI centroid lands on the (0,0) beam axis.
+        delta_x = roi_cx - dicom_cx
+        delta_z = roi_cy - dicom_cy
+        self.last_dicom_shift_mm = (delta_x, -delta_z)
 
         margin = self.margin_spin.value()
         method = self.simplify_combo.currentText()

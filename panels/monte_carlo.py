@@ -422,6 +422,11 @@ class MonteCarloPanel(BasePanel):
             dx, dy = dicom_shift_cm
             content = _set_topas(content, 'd:Ge/Patient/TransX', f'{dx:.4f} cm')
             content = _set_topas(content, 'd:Ge/Patient/TransY', f'{dy:.4f} cm')
+            self._console_sig.emit(
+                f"  [DICOM shift] Patient/TransX = {dx:.4f} cm, "
+                f"Patient/TransY = {dy:.4f} cm "
+                f"(written to {os.path.basename(self.parameter_file)})\n"
+            )
         backup = self.parameter_file + ".bak"
         if not os.path.exists(backup):
             shutil.copyfile(self.parameter_file, backup)
