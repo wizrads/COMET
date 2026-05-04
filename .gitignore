@@ -6,3 +6,4 @@ __pycache__/
 .claude
 .git
 .DS_Store
+tests/

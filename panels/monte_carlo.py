@@ -219,17 +219,23 @@ class MonteCarloPanel(BasePanel):
         if path:
             self.set_aperture_file(path)
 
-    def set_aperture_file(self, path, cax_offset_cm=None):
+    def set_aperture_file(self, path, dicom_shift_cm=None):
         """Public entry point: register a .ap path, persist it, inject into TOPAS.
 
-        ``cax_offset_cm`` (optional): (TransX, TransY) in cm to write into the
-        slit's TOPAS block. ``None`` keeps the existing values (typically 0).
+        ``dicom_shift_cm`` (optional): (TransX, TransY) in cm written into
+        ``d:Ge/Patient/TransX`` and ``d:Ge/Patient/TransY`` so the DICOM
+        slides to align the ROI centroid with the (centred) aperture's CAX.
+        ``None`` keeps the existing values. The shift only affects where
+        the patient sits in TOPAS world for the simulation; DoseOnCTGrid
+        scores on the patient's voxel grid in the patient's own frame, so
+        the output RTDOSE's IPP/IOP match the source CT and overlay
+        directly with no compensation needed.
         """
         self.aperture_file = path
         self._cfg["aperture_file"] = path
         self._save_cfg()
         self._update_labels()
-        self._apply_aperture(path, cax_offset_cm=cax_offset_cm)
+        self._apply_aperture(path, dicom_shift_cm=dicom_shift_cm)
 
     # ── Simulation ────────────────────────────────────────────────────────
 
@@ -309,7 +315,7 @@ class MonteCarloPanel(BasePanel):
 
     # ── Aperture injection ────────────────────────────────────────────────
 
-    def _apply_aperture(self, aperture_path, cax_offset_cm=None):
+    def _apply_aperture(self, aperture_path, dicom_shift_cm=None):
         if not os.path.exists(aperture_path):
             QMessageBox.warning(self, "Invalid Aperture", "Aperture file not found.")
             return
@@ -328,7 +334,7 @@ class MonteCarloPanel(BasePanel):
             return
         self.aperture_radius_cm = radius_cm
         try:
-            names = self._inject_aperture(aperture_path, cax_offset_cm=cax_offset_cm)
+            names = self._inject_aperture(aperture_path, dicom_shift_cm=dicom_shift_cm)
         except RuntimeError as exc:
             QMessageBox.critical(self, "Insertion Failed", str(exc))
             return
@@ -387,13 +393,18 @@ class MonteCarloPanel(BasePanel):
         self._save_cfg()
         self._update_labels()
 
-    def _inject_aperture(self, aperture_path, cax_offset_cm=None):
+    def _inject_aperture(self, aperture_path, dicom_shift_cm=None):
         """Update every TsAperture component in the .params to reference
         ``aperture_path``. Returns the list of component names touched.
 
         TOPAS docs: TsAperture takes ``InputFile`` (path) +
         ``FileFormat = "XYCoordinates"`` (first line = N, then N lines of
         ``x,y`` in millimeters).
+
+        ``dicom_shift_cm`` (optional): (TransX, TransY) in cm written into
+        ``d:Ge/Patient/TransX`` and ``d:Ge/Patient/TransY`` so the DICOM
+        volume slides in the BEV plane to align the ROI centroid with the
+        aperture's CAX. The aperture geometry stays fixed at the origin.
         """
         with open(self.parameter_file, encoding="utf-8") as f:
             content = f.read()
@@ -407,10 +418,10 @@ class MonteCarloPanel(BasePanel):
         for name in names:
             content = _set_topas(content, f's:Ge/{name}/InputFile', f'"{rel}"')
             content = _set_topas(content, f's:Ge/{name}/FileFormat', '"XYCoordinates"')
-            if cax_offset_cm is not None:
-                dx, dy = cax_offset_cm
-                content = _set_topas(content, f'd:Ge/{name}/TransX', f'{dx:.4f} cm')
-                content = _set_topas(content, f'd:Ge/{name}/TransY', f'{dy:.4f} cm')
+        if dicom_shift_cm is not None:
+            dx, dy = dicom_shift_cm
+            content = _set_topas(content, 'd:Ge/Patient/TransX', f'{dx:.4f} cm')
+            content = _set_topas(content, 'd:Ge/Patient/TransY', f'{dy:.4f} cm')
         backup = self.parameter_file + ".bak"
         if not os.path.exists(backup):
             shutil.copyfile(self.parameter_file, backup)

@@ -11,7 +11,7 @@ import os
 
 import numpy as np
 import vtk
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -365,23 +365,28 @@ class CTViewerPanel(BasePanel):
         self.views.clear()
 
         if os.path.isdir(path):
-            reader = vtk.vtkDICOMImageReader()
-            reader.SetDirectoryName(path)
             self.dicom_series_path = path
+            self.image, self.F, self.G, self.N = utils.read_dicom_to_vtk(path)
+            self.reader = None
         elif path.endswith((".nii", ".nii.gz")):
             reader = vtk.vtkNIFTIImageReader()
             reader.SetFileName(path)
+            reader.Update()
+            self.reader = reader
+            raw = reader.GetOutput()
+            self.image = vtk.vtkImageData()
+            self.image.DeepCopy(raw)
+            self.F, self.G, self.N = utils.extract_orientation(reader)
         else:
             QMessageBox.critical(self, "Error", f"Unsupported: {path}")
             return
 
-        reader.Update()
-        self.reader = reader
-        self.image = reader.GetOutput()
-        self.F, self.G, self.N = utils.extract_orientation(reader)
-
         dims = self.image.GetDimensions()
         spacing = self.image.GetSpacing()
+        print(f"\n[LOAD] {path}")
+        print(f"  IOP from reader: F={[round(v,3) for v in self.F]}  G={[round(v,3) for v in self.G]}  N={[round(v,3) for v in self.N]}")
+        print(f"  Dims={dims}  Spacing={tuple(round(s,4) for s in spacing)}")
+        print(f"  Origin={tuple(round(v,3) for v in self.image.GetOrigin())}")
         lo, hi = self.image.GetScalarRange()
         center = self.image.GetCenter()
         init_wl = (lo + hi) / 2.0
@@ -424,7 +429,22 @@ class CTViewerPanel(BasePanel):
         self.app.recents.add("ct", path)
         self.app.home_panel.refresh_status()
         self.render_window.Render()
+        # Initial Render runs before Qt has finalized widget layout, so the
+        # render window's size during ResetCamera is transitional and the
+        # parallel-projection scale comes out wrong (text/edge labels render
+        # huge, content tiny). A click would normally fix it via the resulting
+        # resize event; we trigger the same effect by deferring one extra
+        # camera reset + render to the next event-loop tick.
+        QTimer.singleShot(0, self._refit_after_load)
         self.app.statusBar().showMessage(f"Loaded: {path}")
+
+    def _refit_after_load(self):
+        if not self.image:
+            return
+        self._update_mpr_orientations()
+        self.ren_3d.ResetCamera()
+        self.ren_3d.ResetCameraClippingRange()
+        self.render_window.Render()
 
     # ------------------------------------------------------------------
     # MPR pipeline
@@ -535,7 +555,7 @@ class CTViewerPanel(BasePanel):
 
             current = min(
                 total,
-                max(1, round((proj - params["bounds_min"]) / params["spacing_n"]) + 1),
+                max(1, round((proj - params["bounds_min"]) / spacing_n) + 1),
             )
             d["total"] = total
             d["slice_actor"].SetInput(f"Slice {current} / {total}")
@@ -794,15 +814,22 @@ class CTViewerPanel(BasePanel):
         d["reslice"].Update()
         d["outline_source"].SetBounds(d["image_actor"].GetBounds())
 
-        current = min(
-            d["total"], max(1, round((new_proj - d["bounds_min"]) / spacing) + 1)
-        )
+        # Derive the slider index with the same mapping _on_slice_slider uses
+        # (slider value k -> origin[axis] = image.origin[axis] + k*spacing[axis]),
+        # so wheel-scroll and slider-click stay consistent regardless of the
+        # sign of n_img along the slice axis.
+        axis = d["axis"]
+        img_origin = self.image.GetOrigin()
+        img_spacing = self.image.GetSpacing()
+        idx = round((origin[axis] - img_origin[axis]) / img_spacing[axis])
+        idx = max(0, min(d["total"] - 1, idx))
+        current = idx + 1
+
         d["slice_actor"].SetInput(f'Slice {current} / {d["total"]}')
         self._sync_slice_plane(view)
 
         slider = self._slider_for_view(view)
         if slider is not None:
-            idx = max(0, current - 1)
             slider.blockSignals(True)
             slider.setValue(idx)
             slider.blockSignals(False)
@@ -830,7 +857,8 @@ class CTViewerPanel(BasePanel):
         elif key == "d":
             if self.image:
                 utils.save_dicom(
-                    self.image, self.F, self.G, self.N, "dicom_export", self.reader
+                    self.image, self.F, self.G, self.N, "dicom_export", self.reader,
+                    dicom_series_path=self.dicom_series_path,
                 )
                 self.app.statusBar().showMessage("Saved: dicom_export/")
         elif key in ("q", "Q", "Escape"):
@@ -872,6 +900,7 @@ class CTViewerPanel(BasePanel):
             self.G = [-v for v in self.G]
         elif axis == "Z":
             self.N = [-v for v in self.N]
+        print(f"[FLIP {axis}] F={[round(v,3) for v in self.F]}  G={[round(v,3) for v in self.G]}  N={[round(v,3) for v in self.N]}")
         self._update_mpr_orientations()
         self._update_orient_label()
 
@@ -884,6 +913,7 @@ class CTViewerPanel(BasePanel):
             self.F, self.N = [-v for v in self.N], self.F
         elif axis == "Z":
             self.F, self.G = self.G, [-v for v in self.F]
+        print(f"[ROT  {axis}] F={[round(v,3) for v in self.F]}  G={[round(v,3) for v in self.G]}  N={[round(v,3) for v in self.N]}")
         self._update_mpr_orientations()
         self._update_orient_label()
 
@@ -914,7 +944,8 @@ class CTViewerPanel(BasePanel):
             self, "Select output folder for DICOM series"
         )
         if path:
-            utils.save_dicom(self.image, self.F, self.G, self.N, path, self.reader)
+            utils.save_dicom(self.image, self.F, self.G, self.N, path, self.reader,
+                             dicom_series_path=self.dicom_series_path)
             self.app.statusBar().showMessage(f"Saved DICOM: {path}")
             QMessageBox.information(
                 self,
@@ -983,10 +1014,17 @@ class CTViewerPanel(BasePanel):
     # ------------------------------------------------------------------
 
     def _init_crosshairs(self):
+        # Each view's local frame:
+        #   Axial:    screen-X = LPS-X (sagittal axis), screen-Y = -LPS-Y (coronal axis)
+        #   Coronal:  screen-X = LPS-X (sagittal axis), screen-Y = LPS-Z   (axial axis)
+        #   Sagittal: screen-X = LPS-Y (coronal axis),  screen-Y = LPS-Z   (axial axis)
+        # The "h" (horizontal) line marks the slice indexed by the screen-Y axis;
+        # the "v" (vertical) line marks the slice indexed by the screen-X axis.
+        # Colours follow the slice they mark: blue=axial, green=coronal, red=sagittal.
         _CROSSHAIR_COLORS = {
             "Axial":    {"h": (0.0, 1.0, 0.0), "v": (1.0, 0.0, 0.0)},
             "Coronal":  {"h": (0.0, 0.0, 1.0), "v": (1.0, 0.0, 0.0)},
-            "Sagittal": {"h": (0.0, 1.0, 0.0), "v": (0.0, 0.0, 1.0)},
+            "Sagittal": {"h": (0.0, 0.0, 1.0), "v": (0.0, 1.0, 0.0)},
         }
         for name, d in self.views.items():
             for which in ("h", "v"):
@@ -1016,7 +1054,10 @@ class CTViewerPanel(BasePanel):
             bx0, bx1, by0, by1 = bounds[0], bounds[1], bounds[2], bounds[3]
 
             if name == "Axial":
-                cor_y = by0 + (cor / max(dims[1] - 1, 1)) * (by1 - by0)
+                # Axial screen-Y runs along -LPS-Y (anterior at top), so the
+                # coronal slider's increment (toward +LPS-Y, posterior) is
+                # opposite the screen-Y direction — invert the mapping.
+                cor_y = by1 - (cor / max(dims[1] - 1, 1)) * (by1 - by0)
                 sag_x = bx0 + (sag / max(dims[0] - 1, 1)) * (bx1 - bx0)
                 d["crosshair_h"][0].SetPoint1(bx0, cor_y, 0)
                 d["crosshair_h"][0].SetPoint2(bx1, cor_y, 0)
@@ -1032,12 +1073,13 @@ class CTViewerPanel(BasePanel):
                 d["crosshair_v"][0].SetPoint2(sag_x, by1, 0)
 
             elif name == "Sagittal":
-                cor_y = by0 + (cor / max(dims[1] - 1, 1)) * (by1 - by0)
-                ax_x = bx0 + (ax / max(dims[2] - 1, 1)) * (bx1 - bx0)
-                d["crosshair_h"][0].SetPoint1(bx0, cor_y, 0)
-                d["crosshair_h"][0].SetPoint2(bx1, cor_y, 0)
-                d["crosshair_v"][0].SetPoint1(ax_x, by0, 0)
-                d["crosshair_v"][0].SetPoint2(ax_x, by1, 0)
+                # Sagittal screen-X = LPS-Y (coronal axis); screen-Y = LPS-Z (axial axis).
+                ax_y = by0 + (ax / max(dims[2] - 1, 1)) * (by1 - by0)
+                cor_x = bx0 + (cor / max(dims[1] - 1, 1)) * (bx1 - bx0)
+                d["crosshair_h"][0].SetPoint1(bx0, ax_y, 0)
+                d["crosshair_h"][0].SetPoint2(bx1, ax_y, 0)
+                d["crosshair_v"][0].SetPoint1(cor_x, by0, 0)
+                d["crosshair_v"][0].SetPoint2(cor_x, by1, 0)
 
     # ------------------------------------------------------------------
     # 3D surface (marching cubes)
@@ -1124,7 +1166,7 @@ class CTViewerPanel(BasePanel):
             self._on_load_rtstruct_path(path)
 
     def _on_load_rtstruct_path(self, path):
-        if not isinstance(self.reader, vtk.vtkDICOMImageReader):
+        if not self.dicom_series_path:
             QMessageBox.warning(
                 self, "DICOM CT required",
                 "RTStruct loading requires the CT to be loaded from a DICOM directory.",
@@ -1133,7 +1175,7 @@ class CTViewerPanel(BasePanel):
         try:
             from rt_utils import RTStructBuilder
             rtstruct = RTStructBuilder.create_from(
-                dicom_series_path=self.reader.GetDirectoryName(),
+                dicom_series_path=self.dicom_series_path,
                 rt_struct_path=path,
             )
         except Exception as e:
@@ -1351,10 +1393,7 @@ class CTViewerPanel(BasePanel):
 
     def _on_load_nifti_seg_path(self, path):
         try:
-            reader = vtk.vtkNIFTIImageReader()
-            reader.SetFileName(path)
-            reader.Update()
-            seg_img = reader.GetOutput()
+            seg_img, _F, _G, _N = utils.read_nifti_to_vtk(path)
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Could not read NIfTI:\n{e}")
             return

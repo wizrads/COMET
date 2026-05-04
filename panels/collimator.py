@@ -68,6 +68,10 @@ class BEVPreview(QWidget):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setAutoFillBackground(True)
         self._points: list[tuple[float, float]] = []
+        # Original (un-simplified, no margin) ROI contour, in the same
+        # ROI-centroid-relative coords as _points. Rendered faded behind
+        # the processed polygon so the user can see what got smoothed.
+        self._original_points: list[tuple[float, float]] = []
         self._meta = ""
         self._drr_image: QImage | None = None
         # DRR extent in BEV mm: (x_min, x_max, y_min, y_max)
@@ -78,6 +82,10 @@ class BEVPreview(QWidget):
         self._meta = meta
         self.update()
 
+    def set_original_polygon(self, points):
+        self._original_points = list(points)
+        self.update()
+
     def set_drr(self, qimage: QImage | None, extent: tuple | None):
         """Backdrop image to draw beneath the polygon, in BEV mm coords."""
         self._drr_image = qimage
@@ -86,6 +94,7 @@ class BEVPreview(QWidget):
 
     def clear(self):
         self._points = []
+        self._original_points = []
         self._meta = ""
         self._drr_image = None
         self._drr_extent = None
@@ -108,10 +117,11 @@ class BEVPreview(QWidget):
                        "and click Extract BEV.")
             return
 
-        # Frame = union of polygon bbox and DRR extent (in BEV mm).
-        if self._points:
-            xs = [pt[0] for pt in self._points]
-            ys = [pt[1] for pt in self._points]
+        # Frame = union of polygon bbox, original-contour bbox, and DRR extent (in BEV mm).
+        all_pts = list(self._points) + list(self._original_points)
+        if all_pts:
+            xs = [pt[0] for pt in all_pts]
+            ys = [pt[1] for pt in all_pts]
             x_min, x_max = min(xs), max(xs)
             y_min, y_max = min(ys), max(ys)
         else:
@@ -180,6 +190,13 @@ class BEVPreview(QWidget):
                    to_pixel(x_max + x_span * margin, 0.0))
         p.drawLine(to_pixel(0.0, y_min - y_span * margin),
                    to_pixel(0.0, y_max + y_span * margin))
+
+        # original (un-simplified) contour — drawn faded behind the processed polygon
+        if self._original_points:
+            orig_poly = QPolygonF([to_pixel(x, y) for x, y in self._original_points])
+            p.setPen(QPen(QColor(255, 180, 90, 200), 1, Qt.DashLine))
+            p.setBrush(Qt.NoBrush)
+            p.drawPolygon(orig_poly)
 
         # polygon
         poly = QPolygonF([to_pixel(x, y) for x, y in self._points])
@@ -433,7 +450,7 @@ class CollimatorPanel(BasePanel):
         self.roi_display_names: list[str] = []
         self.bev_points: list[tuple[float, float]] = []
         self.last_roi_name: str | None = None
-        self.last_cax_offset_mm: tuple[float, float] = (0.0, 0.0)
+        self.last_dicom_shift_mm: tuple[float, float] = (0.0, 0.0)
 
         # ---- Layout ----
         main_layout = QHBoxLayout(self)
@@ -502,20 +519,19 @@ class CollimatorPanel(BasePanel):
         self.hull_cb.setChecked(True)
         ap.addWidget(self.hull_cb)
 
-        _, cx = self._collapsible_section("CAX", sb)
-        self.cax_group = QButtonGroup(self)
-        self.cax_roi_rb = QRadioButton("ROI centroid")
-        self.cax_roi_rb.setChecked(True)
-        self.cax_dicom_rb = QRadioButton("DICOM center")
-        self.cax_group.addButton(self.cax_roi_rb)
-        self.cax_group.addButton(self.cax_dicom_rb)
-        cx.addWidget(self.cax_roi_rb)
-        cx.addWidget(self.cax_dicom_rb)
-        self.push_cax_cb = QCheckBox("Push offset to MC TransX/Y")
+        # Aperture polygon is always centred on the ROI centroid (so the
+        # exported (0,0) is the beam-eye CAX). The corresponding offset of
+        # the centroid from the DICOM volume centre is pushed to TOPAS as
+        # Patient/TransX,TransY so the patient/DICOM shifts to put the ROI
+        # on the beam axis. See https://topas.readthedocs.io/en/3.6.1/parameters/geometry/specialized.html#geometry-aperture
+        _, cx = self._collapsible_section("DICOM shift", sb)
+        self.push_cax_cb = QCheckBox("Push DICOM shift to MC (Patient/TransX,Y)")
+        self.push_cax_cb.setChecked(True)
         self.push_cax_cb.setToolTip(
-            "Write the slit's TransX/TransY in the TOPAS .params (cm) "
-            "from the CAX offset. Leave off if your beam geometry "
-            "already handles aiming."
+            "When sending to Monte Carlo, overwrite Patient/TransX and "
+            "Patient/TransY in the TOPAS .params so the DICOM shifts to "
+            "align the ROI centroid with the (centred) aperture's CAX. "
+            "Disable if your beam geometry already handles aiming."
         )
         cx.addWidget(self.push_cax_cb)
 
@@ -750,15 +766,18 @@ class CollimatorPanel(BasePanel):
             offset = np.asarray(pt, dtype=float) - origin
             bev_2d.append((float(offset @ r_img), float(offset @ u_img)))
 
-        # CAX origin selection — what (0, 0) means in the exported polygon.
-        if self.cax_roi_rb.isChecked():
-            cax_x = sum(x for x, _ in bev_2d) / len(bev_2d)
-            cax_y = sum(y for _, y in bev_2d) / len(bev_2d)
-            cax_label = "ROI centroid"
-        else:
-            cax_x, cax_y = self._dicom_center_bev(r_img, u_img)
-            cax_label = "DICOM center"
-        relative = [(x - cax_x, y - cax_y) for x, y in bev_2d]
+        # The exported polygon is always centred on the ROI centroid —
+        # (0, 0) in the .ap is the aperture's CAX. The corresponding
+        # DICOM shift (centroid offset from the volume centre) is what
+        # gets pushed to TOPAS as Patient/TransX,Y so the patient slides
+        # to put the ROI on the beam axis.
+        roi_cx = sum(x for x, _ in bev_2d) / len(bev_2d)
+        roi_cy = sum(y for _, y in bev_2d) / len(bev_2d)
+        relative = [(x - roi_cx, y - roi_cy) for x, y in bev_2d]
+        dicom_cx, dicom_cy = self._dicom_center_bev(r_img, u_img)
+        # last_cax_offset_mm = ROI centroid expressed relative to the
+        # DICOM volume centre (in BEV-mm = LPS-X, LPS-Z).
+        self.last_dicom_shift_mm = (roi_cx - dicom_cx, roi_cy - dicom_cy)
 
         margin = self.margin_spin.value()
         method = self.simplify_combo.currentText()
@@ -780,18 +799,24 @@ class CollimatorPanel(BasePanel):
         processed = _ensure_closed(processed)
         self.bev_points = processed
         self.last_roi_name = roi_name
-        self.last_cax_offset_mm = (cax_x, cax_y)
 
-        # DRR backdrop: max-intensity projection of CT along anterior.
-        drr_img, drr_extent = self._compute_drr(r_img, u_img, proj_axis_ijk, cax_x, cax_y)
+        # DRR backdrop: max-intensity projection of CT along anterior,
+        # framed in the same ROI-centroid-relative coordinates as the polygon.
+        drr_img, drr_extent = self._compute_drr(
+            r_img, u_img, proj_axis_ijk, roi_cx, roi_cy
+        )
 
+        dx, dy = self.last_dicom_shift_mm
         meta = (
             f"ROI: {roi_name}   source: {payload['source']}\n"
             f"margin {margin:.1f} mm   simplify {method} (tol {tol:.2f})\n"
-            f"hull: {'yes' if use_hull else 'no'}   CAX: {cax_label} "
-            f"({cax_x:.1f}, {cax_y:.1f}) mm"
+            f"hull: {'yes' if use_hull else 'no'}   "
+            f"DICOM shift: ({dx:.1f}, {dy:.1f}) mm"
         )
         self.preview.set_drr(drr_img, drr_extent)
+        # Original (un-simplified) contour is drawn faded behind the
+        # processed one so the user can see what got smoothed away.
+        self.preview.set_original_polygon(_ensure_closed(relative))
         self.preview.set_polygon(processed, meta)
 
         bullet = "\n".join(f"• {w}" for w in warnings)
@@ -839,13 +864,13 @@ class CollimatorPanel(BasePanel):
             QMessageBox.critical(self, "Failed", f"Could not write temp .ap:\n{exc}")
             return
 
-        cax_offset_cm = None
+        dicom_shift_cm = None
         if self.push_cax_cb.isChecked():
-            dx_mm, dy_mm = self.last_cax_offset_mm
-            cax_offset_cm = (dx_mm / 10.0, dy_mm / 10.0)
+            dx_mm, dy_mm = self.last_dicom_shift_mm
+            dicom_shift_cm = (dx_mm / 10.0, dy_mm / 10.0)
 
         try:
-            self.app.mc_panel.set_aperture_file(tmp.name, cax_offset_cm=cax_offset_cm)
+            self.app.mc_panel.set_aperture_file(tmp.name, dicom_shift_cm=dicom_shift_cm)
         except Exception as exc:
             QMessageBox.critical(self, "Monte Carlo error",
                                  f"Failed to push aperture into MC tab:\n{exc}")
@@ -853,8 +878,9 @@ class CollimatorPanel(BasePanel):
 
         self.app.navigate_to("mc")
         msg = f"Sent {len(self.bev_points)}-point aperture to Monte Carlo"
-        if cax_offset_cm is not None:
-            msg += f" (TransX={cax_offset_cm[0]:.3f} cm, TransY={cax_offset_cm[1]:.3f} cm)"
+        if dicom_shift_cm is not None:
+            msg += (f" (Patient/TransX={dicom_shift_cm[0]:.3f} cm, "
+                    f"Patient/TransY={dicom_shift_cm[1]:.3f} cm)")
         self.app.statusBar().showMessage(msg)
 
     # ------------------------------------------------------------------
@@ -984,13 +1010,22 @@ class CollimatorPanel(BasePanel):
 
     @staticmethod
     def _write_ap_file(path, points, opened=None):
+        """Write a TOPAS XYCoordinates aperture file.
+
+        Polygon X is negated on write because the patient component's
+        ``RotX(90) · RotZ(180)`` makes TOPAS-world-X = −patient-LPS-X. Our
+        BEV polygon is stored in LPS-X (so the on-screen preview follows the
+        usual radiograph convention with patient-left on screen-right), but
+        the aperture cutout must be in TOPAS-world-X to actually block the
+        right side of the beam.
+        """
         handle = opened
         if handle is None:
             handle = open(path, "w", encoding="utf-8")
         try:
             handle.write(f"{len(points)}\n")
             for x, y in points:
-                handle.write(f"{x:.3f},{y:.3f}\n")
+                handle.write(f"{-x:.3f},{y:.3f}\n")
         finally:
             if opened is None:
                 handle.close()

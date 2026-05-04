@@ -77,3 +77,25 @@ If Input shows `LPS` even after flipping, F/G/N are not reaching `save_dicom` co
 spacing_n = max(params["spacing_n"], 1e-6)
 total = max(1, round(span / spacing_n)) + 1
 ```
+
+## `vtkDICOMImageReader` zero spacing on Implicit VR DICOMs
+
+`vtkDICOMImageReader` silently fails to parse `PixelSpacing`, `SliceThickness`, and `ImagePositionPatient` from DICOMs written with **Implicit VR Little Endian** transfer syntax (`1.2.840.10008.1.2`).  The pixel buffer loads correctly but `GetSpacing()` and `GetOrigin()` both return `(0, 0, 0)`, causing downstream `ZeroDivisionError` and `vtkImagePlaneWidget` INT_MAX extent errors.
+
+### Root cause
+
+SimpleITK's `ImageFileWriter` (GDCM backend) was writing Implicit VR when used to save slices via `SetMetaData` + `Execute`.  VTK has no fallback for this format.
+
+### Fix — write with pydicom (explicit VR)
+
+`save_dicom` now builds each slice as a `pydicom.FileDataset` with:
+```python
+file_meta.TransferSyntaxUID = "1.2.840.10008.1.2.1"  # Explicit VR Little Endian
+```
+and writes via `pydicom.dcmwrite`.  VTK reads spacing correctly from all output files.
+
+### Safety net — `patch_dicom_spacing` (for externally-produced Implicit VR files)
+
+`utils.patch_dicom_spacing(image, folder_path)` is called in `CTViewerPanel._load_path` whenever `image.GetSpacing()` is all-zero after loading a DICOM directory.  It reads `PixelSpacing` and `ImagePositionPatient` from pydicom headers, computes z-spacing from consecutive slice positions, and calls `SetSpacing` / `SetOrigin` on the `vtkImageData`.
+
+The image is **deep-copied** off the reader pipeline (`image.DeepCopy(reader.GetOutput())`) before patching so that subsequent `Update()` calls (e.g. from `vtkImagePlaneWidget`) cannot overwrite the patched metadata.

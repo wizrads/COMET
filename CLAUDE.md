@@ -205,6 +205,7 @@ Gradient opacity on (surface enhancement), shading on.
 - `vtk` (tested with VTK 9+)
 - `PySide6`
 - `numpy`, `pydicom`, `rt-utils`
-- `utils.py` — `extract_orientation`, `get_mpr_params`, `edge_labels`,
-  `update_rulers`, `save_nifti`, `save_dicom`, `RecentFilesManager`,
-  `make_lut`, `dot`, `make_ruler_axis`
+- `utils.py` — `read_dicom_to_vtk` (SimpleITK-backed DICOM loader returning
+  vtkImageData + canonical LPS F/G/N), `extract_orientation` (NIfTI only),
+  `get_mpr_params`, `edge_labels`, `update_rulers`, `save_nifti`,
+  `save_dicom`, `RecentFilesManager`, `make_lut`, `dot`, `make_ruler_axis`

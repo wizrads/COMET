@@ -1,3 +1,4 @@
+import copy
 import datetime
 import json
 import math
@@ -91,6 +92,72 @@ def make_ruler_axis(color=(0.5, 1.0, 0.5)):
     return axis
 
 # ---------------------------------------------------------------------------
+# Volume load (SimpleITK-backed) — canonical LPS for DICOM, NIfTI, masks
+# ---------------------------------------------------------------------------
+
+def _sitk_to_vtk_image(sitk_img):
+    """Convert a SimpleITK image (assumed LPS-canonical) to vtkImageData.
+
+    sitk arrays are (z, y, x) C-contiguous, which matches vtkImageData's
+    scalar indexing (i + j*nx + k*nx*ny), so a plain ravel is the right
+    pixel buffer.
+    """
+    import SimpleITK as sitk
+    from vtk.util import numpy_support
+
+    arr = sitk.GetArrayFromImage(sitk_img)
+    vtk_img = vtk.vtkImageData()
+    vtk_img.SetDimensions(arr.shape[2], arr.shape[1], arr.shape[0])
+    vtk_img.SetSpacing(*sitk_img.GetSpacing())
+    vtk_img.SetOrigin(*sitk_img.GetOrigin())
+    flat = np.ascontiguousarray(arr).ravel()
+    vtk_arr = numpy_support.numpy_to_vtk(
+        flat,
+        deep=True,
+        array_type=numpy_support.get_vtk_array_type(arr.dtype),
+    )
+    vtk_img.GetPointData().SetScalars(vtk_arr)
+    return vtk_img
+
+
+def _sitk_lps_fgn(sitk_img):
+    """Extract (F, G, N) LPS direction columns from a sitk image already in LPS."""
+    d = sitk_img.GetDirection()
+    return [d[0], d[3], d[6]], [d[1], d[4], d[7]], [d[2], d[5], d[8]]
+
+
+def read_dicom_to_vtk(path):
+    """Read a DICOM series, return (vtkImageData, F, G, N) in canonical LPS.
+
+    Uses SimpleITK's ImageSeriesReader (sorts by IPP-along-normal per the
+    SITK docs) and reorients to LPS, so F, G, N are columns of the LPS
+    direction matrix and voxel(0,0,0) sits at GetOrigin() in patient
+    coordinates. Pixel values are in HU (rescale already applied by sitk).
+    """
+    import SimpleITK as sitk
+
+    files = list(sitk.ImageSeriesReader.GetGDCMSeriesFileNames(str(path)))
+    if not files:
+        raise FileNotFoundError(f"No DICOM series found in {path}")
+    img = sitk.DICOMOrient(sitk.ReadImage(files), "LPS")
+    return _sitk_to_vtk_image(img), *_sitk_lps_fgn(img)
+
+
+def read_nifti_to_vtk(path):
+    """Read a NIfTI file, return (vtkImageData, F, G, N) in canonical LPS.
+
+    Symmetric with read_dicom_to_vtk so segmentation masks and CT/dose
+    NIfTIs sit in the same LPS frame as the DICOM-loaded CT.
+    vtkNIFTIImageReader leaves origin at (0,0,0) and skips reorientation;
+    sitk handles both correctly.
+    """
+    import SimpleITK as sitk
+
+    img = sitk.DICOMOrient(sitk.ReadImage(str(path)), "LPS")
+    return _sitk_to_vtk_image(img), *_sitk_lps_fgn(img)
+
+
+# ---------------------------------------------------------------------------
 # Orientation helpers
 # ---------------------------------------------------------------------------
 
@@ -114,27 +181,32 @@ def lps_to_label(v):
     return pos[i] if v[i] >= 0 else neg[i]
 
 def extract_orientation(reader):
-    """Return (F, G, N) unit vectors in LPS patient coordinate space from reader."""
-    if isinstance(reader, vtk.vtkDICOMImageReader):
-        # GetImageOrientationPatient() → (F0,F1,F2, G0,G1,G2) in LPS
-        iop = reader.GetImageOrientationPatient()
-        F = normalize(list(iop[0:3]))
-        G = normalize(list(iop[3:6]))
-        N = normalize(cross(F, G))
-    elif isinstance(reader, vtk.vtkNIFTIImageReader):
-        # NIfTI form matrix maps voxel IJK → RAS; convert RAS→LPS (flip X, Y).
-        mat = reader.GetSFormMatrix() or reader.GetQFormMatrix()
-        if mat is not None:
-            F_ras = [mat.GetElement(i, 0) for i in range(3)]
-            G_ras = [mat.GetElement(i, 1) for i in range(3)]
-            N_ras = [mat.GetElement(i, 2) for i in range(3)]
-            F = normalize([-F_ras[0], -F_ras[1], F_ras[2]])
-            G = normalize([-G_ras[0], -G_ras[1], G_ras[2]])
-            N = normalize([-N_ras[0], -N_ras[1], N_ras[2]])
-        else:
-            F, G, N = [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]
-    else:
-        F, G, N = [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]
+    """Return (F, G, N) LPS unit vectors from a vtkNIFTIImageReader.
+
+    NIfTI sform/qform maps voxel IJK -> RAS; we negate X and Y to get LPS.
+    The reader leaves vtkImageData origin at (0,0,0) and stashes the real
+    origin in the sform translation column, so we push it onto the image
+    here as a side-effect.
+
+    DICOM is now handled by read_dicom_to_vtk(), not this function.
+    """
+    if not isinstance(reader, vtk.vtkNIFTIImageReader):
+        return [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]
+
+    mat = reader.GetSFormMatrix() or reader.GetQFormMatrix()
+    if mat is None:
+        return [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]
+
+    F = normalize([-mat.GetElement(0, 0), -mat.GetElement(1, 0), mat.GetElement(2, 0)])
+    G = normalize([-mat.GetElement(0, 1), -mat.GetElement(1, 1), mat.GetElement(2, 1)])
+    N = normalize([-mat.GetElement(0, 2), -mat.GetElement(1, 2), mat.GetElement(2, 2)])
+    out = reader.GetOutput()
+    if out is not None:
+        out.SetOrigin(
+            -mat.GetElement(0, 3),
+            -mat.GetElement(1, 3),
+            mat.GetElement(2, 3),
+        )
 
     return F, G, N
 
@@ -263,164 +335,160 @@ def update_rulers(bottom_axis, left_axis, bounds):
     left_axis.SetRange(last_val_y, first_val_y)
     left_axis.SetNumberOfLabels(num_labels_y)
 
-def save_nifti(image, F, G, N, output_path):
-    """Save the current image with updated orientation parameters."""
-    print(f"Saving NIfTI to {output_path}...")
-    
-    # Create the transform matrix mapping IJK to RAS.
-    # Voxel space -> Patient LPS space is defined by F, G, N and spacing
-    # Then LPS -> RAS means flipping X and Y axes
-    
-    spacing = image.GetSpacing()
-    origin = image.GetOrigin()
-    
-    mat = vtk.vtkMatrix4x4()
-    
-    # Set the rotation/scaling parts
-    # Column 0: x-axis (I) direction in RAS
-    mat.SetElement(0, 0, -F[0] * spacing[0]) # R = -L
-    mat.SetElement(1, 0, -F[1] * spacing[0]) # A = -P
-    mat.SetElement(2, 0,  F[2] * spacing[0]) # S =  S
-    
-    # Column 1: y-axis (J) direction in RAS
-    mat.SetElement(0, 1, -G[0] * spacing[1])
-    mat.SetElement(1, 1, -G[1] * spacing[1])
-    mat.SetElement(2, 1,  G[2] * spacing[1])
-    
-    # Column 2: z-axis (K) direction in RAS
-    mat.SetElement(0, 2, -N[0] * spacing[2])
-    mat.SetElement(1, 2, -N[1] * spacing[2])
-    mat.SetElement(2, 2,  N[2] * spacing[2])
-    
-    # Set the origin part (Column 3)
-    # The image origin is the LPS coordinate of the (0,0,0) voxel
-    # Convert LPS origin to RAS origin
-    mat.SetElement(0, 3, -origin[0])
-    mat.SetElement(1, 3, -origin[1])
-    mat.SetElement(2, 3,  origin[2])
-    
-    # Bottom row
-    mat.SetElement(3, 0, 0.0)
-    mat.SetElement(3, 1, 0.0)
-    mat.SetElement(3, 2, 0.0)
-    mat.SetElement(3, 3, 1.0)
-    
-    # --- Diagnostic: print the orientation we're about to write ---
-    print("  SForm matrix (IJK -> RAS):")
-    for row in range(4):
-        vals = [mat.GetElement(row, col) for col in range(4)]
-        print(f"    [{vals[0]:+10.4f} {vals[1]:+10.4f} {vals[2]:+10.4f} {vals[3]:+10.4f}]")
-
-    # Derive 3-letter orientation code from the sform columns
-    ras_labels_pos = ['R', 'A', 'S']
-    ras_labels_neg = ['L', 'P', 'I']
-    orient_code = ""
-    for col in range(3):  # I, J, K columns
-        vec = [mat.GetElement(row, col) for row in range(3)]
-        dominant = max(range(3), key=lambda k: abs(vec[k]))
-        letter = ras_labels_pos[dominant] if vec[dominant] > 0 else ras_labels_neg[dominant]
-        orient_code += letter
-    print(f"  Orientation code (IJK -> ?): {orient_code}")
-    print(f"  This means: I-axis points {orient_code[0]}, J-axis points {orient_code[1]}, K-axis points {orient_code[2]}")
-    print(f"  ITK-SNAP will report this as: {orient_code}")
-
-    # Also print the LPS vectors for reference
-    print(f"  F (LPS): {[round(v,4) for v in F]}")
-    print(f"  G (LPS): {[round(v,4) for v in G]}")
-    print(f"  N (LPS): {[round(v,4) for v in N]}")
-    print(f"  Spacing: {spacing}")
-    print(f"  Origin (LPS): {origin}")
-
-    writer = vtk.vtkNIFTIImageWriter()
-    writer.SetInputData(image)
-    writer.SetFileName(output_path)
-    writer.SetSFormMatrix(mat)
-    writer.SetQFormMatrix(mat)
-    writer.SetQFac(1.0)
-    writer.Write()
-    print(f"  Saved: {output_path}")
-
-
-def save_dicom(image, F, G, N, output_dir, source_reader=None):
-    """Save VTK image data as a DICOM CT series reoriented to standard LPS axial.
-
-    Uses SimpleITK DICOMOrientImageFilter to physically reorder voxels so the
-    saved series always has identity IOP [1,0,0,0,1,0], compatible with
-    Eclipse, RayStation, and TOPAS.
-    """
+def _vtk_to_sitk(image, F, G, N):
+    """vtkImageData → SimpleITK image (LPS-internal) with given direction cosines."""
     import SimpleITK as sitk
 
-    os.makedirs(output_dir, exist_ok=True)
-    print(f"Saving DICOM series to {output_dir}/...")
-
-    dims = image.GetDimensions()    # (cols, rows, slices)
-    spacing = image.GetSpacing()    # (col_sp, row_sp, slice_sp)
-    origin = image.GetOrigin()      # LPS origin of voxel (0,0,0)
-
-    vtk_array = image.GetPointData().GetScalars()
+    dims = image.GetDimensions()
+    vtk_arr = image.GetPointData().GetScalars()
     np_vol = np.frombuffer(
-        memoryview(vtk_array), dtype=_vtk_to_numpy_dtype(vtk_array.GetDataType())
-    ).reshape(dims[2], dims[1], dims[0]).astype(np.int16)
+        memoryview(vtk_arr),
+        dtype=_vtk_to_numpy_dtype(vtk_arr.GetDataType()),
+    ).reshape(dims[2], dims[1], dims[0])
 
-    sitk_img = sitk.GetImageFromArray(np_vol)
-    sitk_img.SetSpacing(tuple(float(s) for s in spacing))
-    sitk_img.SetOrigin(tuple(float(v) for v in origin))
-    # Direction (row-major 3x3): each column is the patient-space direction for that voxel axis.
-    # VTK X->F, Y->G, Z->N
-    sitk_img.SetDirection((
+    img = sitk.GetImageFromArray(np_vol)
+    img.SetSpacing(tuple(float(s) for s in image.GetSpacing()))
+    img.SetOrigin(tuple(float(v) for v in image.GetOrigin()))
+    img.SetDirection((
         float(F[0]), float(G[0]), float(N[0]),
         float(F[1]), float(G[1]), float(N[1]),
         float(F[2]), float(G[2]), float(N[2]),
     ))
+    return img
 
-    print(f"  F={[round(v,3) for v in F]}  G={[round(v,3) for v in G]}  N={[round(v,3) for v in N]}")
-    print(f"  Input orientation:  {sitk.DICOMOrientImageFilter.GetOrientationFromDirectionCosines(sitk_img.GetDirection())}")
 
-    reoriented = sitk.DICOMOrient(sitk_img, "LPS")
+def save_nifti(image, F, G, N, output_path):
+    """Save vtkImageData as NIfTI in canonical LPS orientation.
 
-    print(f"  Output orientation: {sitk.DICOMOrientImageFilter.GetOrientationFromDirectionCosines(reoriented.GetDirection())}")
+    SimpleITK is LPS-internal and handles the LPS→RAS sform conversion
+    automatically. We canonicalize to "LPS" (right-handed, +determinant)
+    before writing so any reader — VTK, nibabel, ITK-SNAP, Slicer — reads
+    back the same sform without qfac ambiguity.
+    """
+    import SimpleITK as sitk
 
-    n_slices = reoriented.GetSize()[2]
-    sp = reoriented.GetSpacing()
+    img = sitk.DICOMOrient(_vtk_to_sitk(image, F, G, N), "LPS")
+    sitk.WriteImage(img, output_path)
+    print(f"Saved NIfTI → {output_path}")
+
+
+def save_dicom(image, F, G, N, output_dir, source_reader=None, dicom_series_path=None):
+    """Save a DICOM series in the current orientation.
+
+    If `dicom_series_path` is the original source folder, original tags are
+    preserved per-slice (only IPP/IOP/UIDs/PixelData are updated). Otherwise
+    a minimal CT series is built from the VTK pixel buffer.
+    """
+    os.makedirs(output_dir, exist_ok=True)
+    if dicom_series_path and os.path.isdir(dicom_series_path):
+        _save_dicom_with_metadata(image, F, G, N, dicom_series_path, output_dir)
+    else:
+        _save_dicom_from_vtk(image, F, G, N, output_dir)
+    print(f"Saved DICOM series → {output_dir}/")
+
+
+def _save_dicom_with_metadata(image, F, G, N, src_dir, output_dir):
+    """Write DICOM at the new orientation while preserving per-slice tags.
+
+    Builds a SimpleITK image from the (already-reoriented) VTK volume, then
+    deep-copies tags from each original DICOM file, swapping in the new
+    IPP/IOP/UIDs and pixel data.
+    """
+    import SimpleITK as sitk
+
+    src_files = sorted(sitk.ImageSeriesReader.GetGDCMSeriesFileNames(src_dir))
+    if not src_files:
+        raise RuntimeError(f"No DICOM series found in {src_dir}")
+
+    img = _vtk_to_sitk(image, F, G, N)
+    # Reorient so K-axis is along LPS+Z — produces standard axial slices.
+    img = sitk.DICOMOrient(img, "LPS")
+    vol = sitk.GetArrayViewFromImage(img)
+    depth = img.GetDepth()
+    d = img.GetDirection()
+    iop = [d[0], d[3], d[6], d[1], d[4], d[7]]
+    series_uid = pydicom.uid.generate_uid()
+
+    template = pydicom.dcmread(src_files[0])
+    for k in range(depth):
+        ipp = img.TransformIndexToPhysicalPoint((0, 0, k))
+        ds = copy.deepcopy(template)
+        ds.file_meta.TransferSyntaxUID = "1.2.840.10008.1.2.1"
+        ds.file_meta.MediaStorageSOPInstanceUID = pydicom.uid.generate_uid()
+        ds.is_implicit_VR, ds.is_little_endian = False, True
+        ds.SOPInstanceUID = ds.file_meta.MediaStorageSOPInstanceUID
+        ds.SeriesInstanceUID = series_uid
+        ds.InstanceNumber = str(k + 1)
+        ds.ImagePositionPatient = [str(v) for v in ipp]
+        ds.ImageOrientationPatient = [str(v) for v in iop]
+        ds.SliceLocation = str(ipp[2])
+        ds.Rows, ds.Columns = vol.shape[1], vol.shape[2]
+        # vol is in HU (sitk applied RescaleSlope/Intercept on read). Write
+        # HU directly as signed int16 and zero out the rescale tags so a
+        # reader doesn't double-apply the original intercept.
+        ds.RescaleIntercept = "0"
+        ds.RescaleSlope = "1"
+        ds.PixelRepresentation = 1
+        ds.BitsAllocated = 16
+        ds.BitsStored = 16
+        ds.HighBit = 15
+        ds.PixelData = vol[k].astype(np.int16).tobytes()
+        pydicom.dcmwrite(os.path.join(output_dir, f"CT.{k:04d}.dcm"), ds)
+
+
+def _save_dicom_from_vtk(image, F, G, N, output_dir):
+    """Build a minimal CT DICOM series from the VTK pixel buffer (no source tags)."""
+    import SimpleITK as sitk
+
+    img = sitk.DICOMOrient(_vtk_to_sitk(image, F, G, N), "LPS")
+    vol = sitk.GetArrayFromImage(img).astype(np.int16)
+    sp = img.GetSpacing()
+    rows, cols = vol.shape[1], vol.shape[2]
 
     now = datetime.datetime.now()
-    date_str = now.strftime("%Y%m%d")
-    time_str = now.strftime("%H%M%S.%f")
     study_uid = pydicom.uid.generate_uid()
     series_uid = pydicom.uid.generate_uid()
     frame_uid = pydicom.uid.generate_uid()
 
-    writer = sitk.ImageFileWriter()
-    writer.KeepOriginalImageUIDOn()
+    for k in range(img.GetDepth()):
+        ipp = img.TransformIndexToPhysicalPoint((0, 0, k))
 
-    for k in range(n_slices):
-        sl = reoriented[:, :, k]
-        ipp = reoriented.TransformIndexToPhysicalPoint((0, 0, k))
+        file_meta = pydicom.dataset.FileMetaDataset()
+        file_meta.MediaStorageSOPClassUID = "1.2.840.10008.5.1.4.1.1.2"
+        file_meta.MediaStorageSOPInstanceUID = pydicom.uid.generate_uid()
+        file_meta.TransferSyntaxUID = "1.2.840.10008.1.2.1"
 
-        sl.SetMetaData("0008|0060", "CT")
-        sl.SetMetaData("0008|0020", date_str)
-        sl.SetMetaData("0008|0030", time_str)
-        sl.SetMetaData("0008|103e", "Exported from CT Viewer")
-        sl.SetMetaData("0010|0010", "Anonymous")
-        sl.SetMetaData("0010|0020", "ANON001")
-        sl.SetMetaData("0020|000d", study_uid)
-        sl.SetMetaData("0020|000e", series_uid)
-        sl.SetMetaData("0020|0052", frame_uid)
-        sl.SetMetaData("0020|0013", str(k + 1))
-        sl.SetMetaData("0020|0032", f"{ipp[0]}\\{ipp[1]}\\{ipp[2]}")
-        sl.SetMetaData("0020|0037", "1\\0\\0\\0\\1\\0")
-        sl.SetMetaData("0020|1041", str(ipp[2]))
-        sl.SetMetaData("0018|0050", str(sp[2]))
-        sl.SetMetaData("0028|0030", f"{sp[1]}\\{sp[0]}")
-        sl.SetMetaData("0028|1052", "0.0")
-        sl.SetMetaData("0028|1053", "1.0")
-        sl.SetMetaData("0028|1054", "HU")
-
-        writer.SetFileName(os.path.join(output_dir, f"CT.{k:04d}.dcm"))
-        writer.Execute(sl)
-
-    print(f"  Wrote {n_slices} slices → {output_dir}/")
-    print(f'  TOPAS: s:Ge/Patient/DicomDirectory = "{os.path.abspath(output_dir)}"')
+        ds = pydicom.dataset.FileDataset(
+            None, {}, file_meta=file_meta, preamble=b"\x00" * 128
+        )
+        ds.is_implicit_VR, ds.is_little_endian = False, True
+        ds.SOPClassUID = file_meta.MediaStorageSOPClassUID
+        ds.SOPInstanceUID = file_meta.MediaStorageSOPInstanceUID
+        ds.Modality = "CT"
+        ds.StudyDate = now.strftime("%Y%m%d")
+        ds.StudyTime = now.strftime("%H%M%S.%f")
+        ds.SeriesDescription = "Exported from CT Viewer"
+        ds.PatientName = "Anonymous"
+        ds.PatientID = "ANON001"
+        ds.StudyInstanceUID = study_uid
+        ds.SeriesInstanceUID = series_uid
+        ds.FrameOfReferenceUID = frame_uid
+        ds.InstanceNumber = str(k + 1)
+        ds.ImagePositionPatient = [str(v) for v in ipp]
+        ds.ImageOrientationPatient = ["1", "0", "0", "0", "1", "0"]
+        ds.SliceLocation = str(ipp[2])
+        ds.SliceThickness = str(sp[2])
+        ds.PixelSpacing = [str(sp[1]), str(sp[0])]
+        ds.RescaleIntercept = "0.0"
+        ds.RescaleSlope = "1.0"
+        ds.RescaleType = "HU"
+        ds.SamplesPerPixel = 1
+        ds.PhotometricInterpretation = "MONOCHROME2"
+        ds.Rows, ds.Columns = rows, cols
+        ds.BitsAllocated, ds.BitsStored, ds.HighBit = 16, 16, 15
+        ds.PixelRepresentation = 1
+        ds.PixelData = vol[k].tobytes()
+        pydicom.dcmwrite(os.path.join(output_dir, f"CT.{k:04d}.dcm"), ds)
 
 
 def _vtk_to_numpy_dtype(vtk_type):
