@@ -287,29 +287,34 @@ Gradient opacity on (surface enhancement), shading on.
 
 ## DVH panel
 
-A real DVH plot via [dicompyler-core](https://dicompyler-core.readthedocs.io/).
+DVHs are computed directly from the **already-scaled** dose array that
+the CT viewer displays — `_dose_raw × dose_scale_spin.value()` — so
+DVH dose values are guaranteed to match the wash and isodose contours
+without any separate code path that can drift out of sync.
 
-Pulls structures + retained pydicom Datasets from `CTViewerPanel` on
-tab show:
+Per structure, the panel:
+1. Resamples `structure["vtk_mask"]` onto the dose grid via
+   `vtkImageReslice` (nearest neighbour). Same path for both
+   RTSTRUCT- and NIfTI-loaded structures.
+2. Pulls scaled dose values `_dose_raw[mask] * eff_scale`.
+3. Histograms onto a dense bin grid sized to the actual scaled max,
+   then converts to cumulative volume %.
+4. Computes statistics (volume_cc, mean, max, min, D95, D50, D5)
+   directly from the masked voxel values (more accurate than from
+   the binned curve).
 
-- For RTSTRUCT-loaded structures (with a stored `roi_number`),
-  `dicompylercore.dvhcalc.get_dvh(_rtstruct_ds, _dose_ds, roi_number)`
-  computes a contour-based cumulative DVH.
-- For NIfTI-seg-loaded structures (no `roi_number`), a fallback in
-  `DVHPanel._compute_dvh_from_mask` resamples the structure mask onto
-  the dose grid (nearest-neighbour `vtkImageReslice`), histograms
-  `_dose_raw[mask]`, and wraps the result in
-  `dicompylercore.dvh.DVH(counts=…, bins=…)` so the plot/metrics code
-  is uniform.
+Architecture inspired by `to_refactor/dvh_panel.py` (the wxPython
+predecessor). dicompyler-core was tried for contour-based DVH first
+but its raw-RTDose bin scheme combined badly with our downstream
+ref-point normalization — the mask-based approach is robust to
+arbitrary `eff_scale` values.
 
-The effective dose scale (`dose_scale_spin × ref_dose_scale_factor`,
-folded into the spinner by the Reference Point feature) is applied by
-multiplying the DVH bins. The relative-dose toggle uses the
-prescription value. The metrics table shows Volume, Mean, Max, D95,
-D2cc, V_Rx per structure.
-
-Auto-refresh on `showEvent` (tab activation). Cross-panel Qt signals
-for live refresh on dose/Rx changes are deferred to TODO.md.
+UI: matplotlib `FigureCanvasQTAgg` + `NavigationToolbar2QT` (pan /
+zoom / save), structure-list sidebar with checkboxes, side metrics
+table, hover annotation showing `Dose / Volume` at the cursor.
+Auto-refresh on `showEvent`; manual Refresh button. Sub-clinical
+noise is suppressed via a 0.01 Gy threshold (mirrors the older
+framework).
 
 ## Dependencies
 

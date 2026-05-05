@@ -1,16 +1,23 @@
-"""DVH panel — dose-volume histograms via dicompyler-core.
+"""DVH panel — dose-volume histograms.
 
-Pulls structures + retained pydicom Datasets from CTViewerPanel on tab
-show. Uses ``dicompylercore.dvhcalc.get_dvh(rtstruct_ds, dose_ds, roi_number)``
-for RTSTRUCT-loaded structures (contour-based DVH, more accurate) and a
-numpy ``vtkImageReslice`` → ``np.histogram`` fallback for NIfTI seg
-structures (no RTSTRUCT to feed dicompyler-core). Both paths produce a
-``dicompylercore.dvh.DVH`` object so the plot + metrics code is uniform.
+Strategy (after iteration): compute DVH curves directly from the same
+dose array the CT viewer displays — `CTViewerPanel._dose_raw × dose_scale_spin`
+(the scale spinner already includes the Reference Point fold-in).
+This guarantees DVH dose values *literally equal* the doses shown in
+the wash and isodose contours; there's no separate code path that can
+drift out of sync.
 
-The effective dose scale (``dose_scale_spin × ref_dose_scale_factor``,
-both folded into ``dose_scale_spin`` after the Reference Point feature)
-is applied by multiplying the DVH bins. Relative-dose mode reuses the
-prescription value.
+The contour-based DVH from `dicompylercore.dvhcalc.get_dvh` was tried
+first but has a subtle pitfall: it bins against the **raw** RTDose
+file, and our normalization can multiply the eff_scale by 10⁴–10⁷
+when the Reference Point lands on a near-zero raw voxel. Multiplying
+the resulting bin edges by such a scale gives mathematically correct
+but visually unreadable curves. The mask-based approach used here
+sidesteps that — bin edges are derived from the scaled data itself.
+
+Architecture borrowed from `to_refactor/dvh_panel.py` (the wxPython
+predecessor): pre-computed `{dose, volume_pct, color, …}` per
+structure, plot dose-vs-volume directly, side stats panel.
 """
 
 import csv
@@ -39,13 +46,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+from matplotlib.backends.backend_qtagg import (
+    FigureCanvasQTAgg,
+    NavigationToolbar2QT,
+)
 from matplotlib.figure import Figure
 
-from dicompylercore import dvhcalc
-from dicompylercore.dvh import DVH
-
 from panels.base import BasePanel
+
+
+DOSE_THRESHOLD_GY = 0.01    # ignore bins below this in plots (suppresses noise)
 
 
 class DVHPanel(BasePanel):
@@ -107,14 +117,23 @@ class DVHPanel(BasePanel):
 
         # ── Right (plot + metrics table) ──────────────────────────────
         right = QSplitter(Qt.Vertical)
+
+        plot_container = QWidget()
+        plot_layout = QVBoxLayout(plot_container)
+        plot_layout.setContentsMargins(0, 0, 0, 0)
+        plot_layout.setSpacing(0)
         self.figure = Figure(figsize=(8, 5))
         self.canvas = FigureCanvasQTAgg(self.figure)
-        right.addWidget(self.canvas)
+        plot_layout.addWidget(self.canvas, 1)
+        self.toolbar = NavigationToolbar2QT(self.canvas, plot_container)
+        plot_layout.addWidget(self.toolbar)
+        right.addWidget(plot_container)
 
-        self.metrics_table = QTableWidget(0, 7)
+        self.metrics_table = QTableWidget(0, 8)
         self.metrics_table.setHorizontalHeaderLabels([
-            "Structure", "Volume (cm³)", "Mean (Gy)", "Max (Gy)",
-            "D95 (Gy)", "D2cc (Gy)", "V_Rx (cm³)",
+            "Structure", "Volume (cm³)",
+            "Mean (Gy)", "Max (Gy)", "Min (Gy)",
+            "D95 (Gy)", "D50 (Gy)", "D5 (Gy)",
         ])
         self.metrics_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.metrics_table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -122,18 +141,21 @@ class DVHPanel(BasePanel):
             QHeaderView.Stretch
         )
         right.addWidget(self.metrics_table)
-        right.setSizes([600, 220])
+        right.setSizes([600, 200])
         root.addWidget(right, 1)
 
-        self._dvhs = {}              # structure name → DVH (post-scaling)
+        # State
+        self._dvhs = {}              # name → dict(dose, volume_pct, volume_cc, stats…)
         self._block_refresh = False
+
+        # Hover annotation (set up after first plot)
+        self._annot = None
+        self.canvas.mpl_connect("motion_notify_event", self._on_hover)
 
     # ── Lifecycle ────────────────────────────────────────────────────
 
     def showEvent(self, event):
         super().showEvent(event)
-        # Pull fresh state from the CT viewer every time the user lands
-        # on this tab — cheap to compute on small phantoms.
         self._populate_structure_list()
         self._recompute_all()
 
@@ -142,7 +164,6 @@ class DVHPanel(BasePanel):
     def _populate_structure_list(self):
         ct = self.app.ct_panel
         self._block_refresh = True
-        # Preserve check state of structures still present.
         prev_checked = set()
         had_any = self.struct_list.count() > 0
         for i in range(self.struct_list.count()):
@@ -153,8 +174,6 @@ class DVHPanel(BasePanel):
         for name, s in ct.structures.items():
             it = QListWidgetItem(name)
             it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
-            # First time we see a structure → check it. After that, only
-            # remember explicit user toggles.
             checked = name in prev_checked or not had_any
             it.setCheckState(Qt.Checked if checked else Qt.Unchecked)
             r, g, b = (int(c * 255) for c in s.get("color", (1, 1, 1)))
@@ -167,7 +186,6 @@ class DVHPanel(BasePanel):
     def _on_selection_changed(self, _item):
         if self._block_refresh:
             return
-        # Toggling visibility is just a plot/metric refresh — no recompute.
         self._refresh_plot()
         self._refresh_metrics_table()
 
@@ -178,51 +196,31 @@ class DVHPanel(BasePanel):
             if self.struct_list.item(i).checkState() == Qt.Checked
         ]
 
-    # ── DVH computation ──────────────────────────────────────────────
+    # ── DVH computation (mask-based, on the *scaled* dose) ──────────
 
     def _recompute_all(self):
         ct = self.app.ct_panel
-        if not getattr(ct, "_dose_ds", None) or not hasattr(ct, "_dose_raw"):
+        if not hasattr(ct, "_dose_raw") or ct._dose_raw is None:
             self._dvhs = {}
             self._status_lbl.setText("Load an RTDose to see DVHs.")
             self._refresh_plot()
             self._refresh_metrics_table()
             return
         eff_scale = float(ct.dose_scale_spin.value())
-        rx = float(ct.prescription_dose) if ct.prescription_dose > 0 else 1.0
-
         new_dvhs = {}
         skipped = []
         for name in self._selected_structure_names():
-            s = ct.structures.get(name)
-            if not s:
-                continue
             try:
-                if s.get("roi_number") is not None and ct._rtstruct_ds is not None:
-                    raw = dvhcalc.get_dvh(
-                        ct._rtstruct_ds, ct._dose_ds, s["roi_number"]
-                    )
-                else:
-                    raw = self._compute_dvh_from_mask(name, ct)
-                if raw is None or raw.counts.size == 0:
-                    skipped.append(name)
-                    continue
-                # Apply the effective scale (dose_scale_spin already includes
-                # the ref-point fold-in) to the bin edges. Counts are volumes,
-                # they don't change.
-                bins = np.asarray(raw.bins, dtype=np.float64) * eff_scale
-                color = s.get("color", (1, 1, 1))
-                new_dvhs[name] = DVH(
-                    counts=np.asarray(raw.counts, dtype=np.float64),
-                    bins=bins,
-                    dvh_type="cumulative",
-                    dose_units="Gy", volume_units="cm3",
-                    rx_dose=rx, name=name, color=tuple(color),
-                )
+                dvh = self._compute_dvh(name, ct, eff_scale)
             except Exception as exc:
                 skipped.append(f"{name} ({exc.__class__.__name__})")
+                continue
+            if dvh is None:
+                skipped.append(name)
+                continue
+            new_dvhs[name] = dvh
         self._dvhs = new_dvhs
-        msg = f"{len(new_dvhs)} DVH(s) computed"
+        msg = f"{len(new_dvhs)} DVH(s) computed (eff scale ×{eff_scale:.3f})"
         if skipped:
             msg += f"  •  skipped: {', '.join(skipped[:3])}"
             if len(skipped) > 3:
@@ -231,17 +229,16 @@ class DVHPanel(BasePanel):
         self._refresh_plot()
         self._refresh_metrics_table()
 
-    def _compute_dvh_from_mask(self, name, ct):
-        """Mask-based DVH for NIfTI structures (no RTSTRUCT). Resamples the
-        structure mask onto the dose grid via vtkImageReslice (nearest
-        neighbour), histograms `_dose_raw` inside the mask, converts the
-        differential histogram into a cumulative DVH, and wraps in
-        dicompylercore.dvh.DVH. Reuses the same pattern as
-        CTViewerPanel._compute_dvh_stat."""
+    def _compute_dvh(self, name, ct, eff_scale):
+        """Compute a cumulative DVH for one structure against the
+        currently-scaled dose. Returns a dict with dose/volume curves
+        and pre-computed statistics, or None if no overlap."""
         s = ct.structures[name]
         mask_vtk = s.get("vtk_mask")
         if mask_vtk is None:
             return None
+
+        # 1) Resample structure mask onto the dose grid (nearest neighbour).
         reslicer = vtk.vtkImageReslice()
         reslicer.SetInputData(mask_vtk)
         reslicer.SetOutputOrigin(*ct._dose_origin_lps)
@@ -253,32 +250,65 @@ class DVHPanel(BasePanel):
         )
         reslicer.SetInterpolationModeToNearestNeighbor()
         reslicer.Update()
-        mask_arr = vtk_to_numpy(reslicer.GetOutput().GetPointData().GetScalars())
-        mask_arr = mask_arr.reshape(
+        mask = vtk_to_numpy(reslicer.GetOutput().GetPointData().GetScalars())
+        mask = mask.reshape(
             (ct._dose_dims[2], ct._dose_dims[1], ct._dose_dims[0])
         ).astype(bool)
-        if not mask_arr.any():
+        if not mask.any():
             return None
-        values = ct._dose_raw[mask_arr]
-        voxel_volume_cc = (
+
+        # 2) Sample the *scaled* dose inside the mask.
+        values = ct._dose_raw[mask].astype(np.float64) * eff_scale
+        n_voxels = int(values.size)
+        voxel_cc = (
             ct._dose_spacing[0] * ct._dose_spacing[1] * ct._dose_spacing[2]
             / 1000.0    # mm³ → cm³
         )
-        rx = float(ct.prescription_dose) if ct.prescription_dose > 0 else 1.0
-        max_dose = max(float(values.max()) * 1.05, rx * 1.5, 1e-3)
-        n_bins = 1000
-        diff_counts, edges = np.histogram(
-            values, bins=n_bins, range=(0.0, max_dose)
-        )
-        diff_counts = diff_counts.astype(np.float64) * voxel_volume_cc
-        # Cumulative DVH: volume receiving ≥ each dose bin lower edge.
-        cum_counts = np.cumsum(diff_counts[::-1])[::-1]
-        return DVH(
-            counts=cum_counts, bins=edges,
-            dvh_type="cumulative",
-            dose_units="Gy", volume_units="cm3",
-            name=name,
-        )
+        volume_cc = n_voxels * voxel_cc
+
+        v_max = float(values.max())
+        v_min = float(values.min())
+        v_mean = float(values.mean())
+
+        if v_max <= 0:
+            # Structure receives no dose at all — flat zero DVH.
+            return {
+                "dose": np.array([0.0, 1e-9]),
+                "volume_pct": np.array([100.0, 100.0]),
+                "volume_cc": volume_cc,
+                "mean": 0.0, "max": 0.0, "min": 0.0,
+                "D95": 0.0, "D50": 0.0, "D5": 0.0,
+                "color": tuple(s.get("color", (1, 1, 1))),
+            }
+
+        # 3) Cumulative DVH on a dense, scaled-dose-driven bin grid.
+        n_bins = 1024
+        bin_edges = np.linspace(0.0, v_max * 1.02, n_bins + 1)
+        bin_centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
+        diff_counts, _ = np.histogram(values, bins=bin_edges)
+        # cum_counts[i] = # voxels with dose ≥ bin_edges[i] (lower edge).
+        cum_counts = np.concatenate([
+            np.cumsum(diff_counts[::-1])[::-1],
+            [0.0],
+        ])
+        # Use the lower edges so the curve starts at (0, 100 %).
+        dose_curve = bin_edges
+        volume_pct = 100.0 * cum_counts / max(n_voxels, 1)
+
+        # 4) Dose statistics — computed from raw voxel values (more
+        #    accurate than the binned cumulative curve).
+        d95 = float(np.percentile(values, 5.0))   # dose received by ≥ 95 % of vol
+        d50 = float(np.percentile(values, 50.0))
+        d5 = float(np.percentile(values, 95.0))   # dose received by ≥ 5 % of vol
+
+        return {
+            "dose": dose_curve,
+            "volume_pct": volume_pct,
+            "volume_cc": volume_cc,
+            "mean": v_mean, "max": v_max, "min": v_min,
+            "D95": d95, "D50": d50, "D5": d5,
+            "color": tuple(s.get("color", (1, 1, 1))),
+        }
 
     # ── Plot ─────────────────────────────────────────────────────────
 
@@ -286,92 +316,173 @@ class DVHPanel(BasePanel):
         self.figure.clear()
         ax = self.figure.add_subplot(111)
         ct = self.app.ct_panel
-        rx = float(ct.prescription_dose) if hasattr(ct, "prescription_dose") else 1.0
+        rx = float(ct.prescription_dose) if hasattr(ct, "prescription_dose") else 0.0
         rel_dose = self.dose_axis_combo.currentIndex() == 1
         rel_vol = self.vol_axis_combo.currentIndex() == 0
         differential = self.dvh_type_combo.currentIndex() == 1
+
         any_drawn = False
+        max_meaningful_dose = 0.0
+        self._plot_data = []   # for hover tooltips
         for name in self._selected_structure_names():
             d = self._dvhs.get(name)
             if d is None:
                 continue
-            d_view = d.differential if differential else d
-            x = np.asarray(d_view.bincenters, dtype=np.float64)
-            if rel_vol and d_view.volume > 0:
-                y = 100.0 * np.asarray(d_view.counts, dtype=np.float64) / d_view.volume
+            x = d["dose"]
+            if differential:
+                # Differential = -d(volume_pct)/d(dose). Use np.gradient.
+                if x.size < 2:
+                    continue
+                y = -np.gradient(d["volume_pct"], x)
+                # Express as cm³/Gy if abs volume.
+                if not rel_vol:
+                    y = y * d["volume_cc"] / 100.0
             else:
-                y = np.asarray(d_view.counts, dtype=np.float64)
-            if rel_dose and rx > 0:
-                x = 100.0 * x / rx
-            ax.plot(x, y, color=d.color, label=name, linewidth=1.6)
+                y = d["volume_pct"]
+                if not rel_vol:
+                    y = y * d["volume_cc"] / 100.0
+            # Suppress near-zero dose noise (mirrors the older framework).
+            mask = x >= DOSE_THRESHOLD_GY
+            xp, yp = x[mask], y[mask]
+            if xp.size == 0:
+                continue
+            x_disp = (100.0 * xp / rx) if (rel_dose and rx > 0) else xp
+            ax.plot(x_disp, yp, color=d["color"], linewidth=2.0, label=name)
             any_drawn = True
-        ax.set_xlabel("Dose (% of Rx)" if rel_dose else "Dose (Gy)")
-        ax.set_ylabel("Volume (%)" if rel_vol else "Volume (cm³)")
-        ax.grid(True, alpha=0.3)
-        ax.set_title("Differential DVH" if differential else "Cumulative DVH",
-                     fontsize=11)
+            max_meaningful_dose = max(max_meaningful_dose, float(xp.max()))
+            self._plot_data.append({
+                "name": name, "x": xp, "y": yp,
+                "x_disp": x_disp, "color": d["color"],
+            })
+
+        ax.set_xlabel("Dose (% of Rx)" if rel_dose else "Dose (Gy)", fontsize=12)
+        ax.set_ylabel(
+            ("Volume (%)" if rel_vol else "Volume (cm³)") +
+            ("/Gy" if differential else ""),
+            fontsize=12,
+        )
+        ax.set_title(
+            "Differential DVH" if differential else "Cumulative DVH",
+            fontsize=13,
+        )
+        ax.grid(True, alpha=0.35)
+        ax.tick_params(axis="both", labelsize=10)
+
         if any_drawn:
-            ax.legend(loc="best", fontsize=9)
+            ax.legend(loc="upper right", fontsize=9, framealpha=0.85)
+            # X-axis: matches old framework — based on actual data range,
+            # not Rx-anchored. Pad ×1.02.
+            x_max = max_meaningful_dose * 1.02
+            if rel_dose and rx > 0:
+                x_max = 100.0 * x_max / rx
+            if x_max > 0:
+                ax.set_xlim(0, x_max)
+            # Volume axis: relative → 0..101 (old framework convention).
+            if rel_vol and not differential:
+                ax.set_ylim(-1, 101)
+            else:
+                ax.set_ylim(bottom=0)
+            # Prescription line.
             if rx > 0:
-                ax.axvline(100.0 if rel_dose else rx,
-                           color="gray", linestyle="--",
-                           linewidth=0.8, alpha=0.6)
+                ax.axvline(
+                    100.0 if rel_dose else rx,
+                    color="red", linestyle="--",
+                    linewidth=1.0, alpha=0.6,
+                    label="_nolegend_",
+                )
         else:
-            ax.text(0.5, 0.5,
-                    "No DVH data — load CT + RTStruct + RTDose\n"
-                    "and switch to the DVH tab.",
-                    ha="center", va="center", fontsize=11,
-                    color="gray", transform=ax.transAxes)
+            ax.text(
+                0.5, 0.5,
+                "No DVH data\n\nLoad CT, structures, and RTDose to see histograms.",
+                ha="center", va="center", fontsize=12,
+                color="gray", transform=ax.transAxes,
+            )
             ax.set_xticks([]); ax.set_yticks([])
+
+        # Hover annotation — fresh per redraw.
+        self._annot = ax.annotate(
+            "", xy=(0, 0), xytext=(10, 10),
+            textcoords="offset points",
+            bbox=dict(boxstyle="round", fc="lightyellow", alpha=0.95),
+            arrowprops=dict(arrowstyle="->"),
+            fontsize=9,
+        )
+        self._annot.set_visible(False)
+
         self.figure.tight_layout()
         self.canvas.draw_idle()
 
     # ── Metrics table ────────────────────────────────────────────────
 
     def _refresh_metrics_table(self):
-        ct = self.app.ct_panel
-        rx = float(ct.prescription_dose) if hasattr(ct, "prescription_dose") else 0.0
         names = [n for n in self._selected_structure_names() if n in self._dvhs]
         self.metrics_table.setRowCount(len(names))
         for r, name in enumerate(names):
             d = self._dvhs[name]
             row = [
                 name,
-                f"{float(d.volume):.2f}",
-                f"{float(d.mean):.3f}",
-                f"{float(d.max):.3f}",
-                self._safe_dose_constraint(d, 95.0),       # D95
-                self._safe_d2cc(d),                         # D2cc
-                self._safe_volume_at_dose(d, rx) if rx > 0 else "—",
+                f"{d['volume_cc']:.2f}",
+                f"{d['mean']:.3f}",
+                f"{d['max']:.3f}",
+                f"{d['min']:.3f}",
+                f"{d['D95']:.3f}",
+                f"{d['D50']:.3f}",
+                f"{d['D5']:.3f}",
             ]
             for c, val in enumerate(row):
                 item = QTableWidgetItem(str(val))
                 if c == 0:
-                    r0, g0, b0 = (int(c0 * 255) for c0 in d.color)
-                    item.setForeground(QColor(r0, g0, b0))
+                    cr, cg, cb = (int(v * 255) for v in d["color"])
+                    item.setForeground(QColor(cr, cg, cb))
                 self.metrics_table.setItem(r, c, item)
 
-    def _safe_dose_constraint(self, dvh, volume_pct):
-        """D{volume_pct}: dose received by at least volume_pct% of the
-        structure volume, in Gy."""
-        try:
-            return f"{float(dvh.dose_constraint(volume_pct, 'Relative').value):.3f}"
-        except Exception:
-            return "—"
+    # ── Hover tooltip ────────────────────────────────────────────────
 
-    def _safe_d2cc(self, dvh):
-        """D2cc: dose received by the hottest 2 cm³ of the structure."""
-        try:
-            return f"{float(dvh.dose_constraint(2.0, 'cm3').value):.3f}"
-        except Exception:
-            return "—"
-
-    def _safe_volume_at_dose(self, dvh, dose_gy):
-        """Volume receiving ≥ dose_gy, in cm³."""
-        try:
-            return f"{float(dvh.volume_constraint(dose_gy, 'Gy').value):.2f}"
-        except Exception:
-            return "—"
+    def _on_hover(self, event):
+        if not getattr(self, "_plot_data", None) or self._annot is None:
+            return
+        ax = self.figure.axes[0] if self.figure.axes else None
+        if ax is None or event.inaxes is not ax:
+            if self._annot.get_visible():
+                self._annot.set_visible(False)
+                self.canvas.draw_idle()
+            return
+        # Find closest sample across all curves in NORMALISED screen
+        # coordinates so x and y range differences don't bias selection.
+        x0, x1 = ax.get_xlim()
+        y0, y1 = ax.get_ylim()
+        x_rng = max(x1 - x0, 1e-9)
+        y_rng = max(y1 - y0, 1e-9)
+        best = None
+        for c in self._plot_data:
+            xs = np.asarray(c["x_disp"], dtype=np.float64)
+            ys = np.asarray(c["y"], dtype=np.float64)
+            if xs.size == 0:
+                continue
+            dx = (xs - event.xdata) / x_rng
+            dy = (ys - event.ydata) / y_rng
+            d2 = dx * dx + dy * dy
+            i = int(np.argmin(d2))
+            if best is None or d2[i] < best[0]:
+                best = (d2[i], c, i)
+        if best is None or best[0] > 0.0004:    # ~2 % normalised distance
+            if self._annot.get_visible():
+                self._annot.set_visible(False)
+                self.canvas.draw_idle()
+            return
+        _, c, i = best
+        x = float(c["x_disp"][i])
+        y = float(c["y"][i])
+        self._annot.xy = (x, y)
+        rel_dose = self.dose_axis_combo.currentIndex() == 1
+        rel_vol = self.vol_axis_combo.currentIndex() == 0
+        x_unit = "% of Rx" if rel_dose else "Gy"
+        y_unit = "%" if rel_vol else "cm³"
+        self._annot.set_text(
+            f"{c['name']}\nDose: {x:.3f} {x_unit}\nVolume: {y:.2f} {y_unit}"
+        )
+        self._annot.set_visible(True)
+        self.canvas.draw_idle()
 
     # ── Export ───────────────────────────────────────────────────────
 
@@ -388,11 +499,9 @@ class DVHPanel(BasePanel):
             with open(path, "w", newline="") as f:
                 w = csv.writer(f)
                 for name, d in self._dvhs.items():
-                    w.writerow([f"{name} dose (Gy)", f"{name} volume (cm³)"])
-                    centers = np.asarray(d.bincenters, dtype=np.float64)
-                    counts = np.asarray(d.counts, dtype=np.float64)
-                    for b, v in zip(centers, counts):
-                        w.writerow([f"{b:.4f}", f"{v:.4f}"])
+                    w.writerow([f"{name} dose (Gy)", f"{name} volume (%)"])
+                    for x, y in zip(d["dose"], d["volume_pct"]):
+                        w.writerow([f"{x:.4f}", f"{y:.4f}"])
                     w.writerow([])
         except OSError as exc:
             QMessageBox.critical(
