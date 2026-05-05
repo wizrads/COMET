@@ -743,7 +743,7 @@ class MonteCarloPanel(BasePanel):
         self._update_output_filenames(param_path=param_for_run)
 
         env = os.environ.copy()
-        env["TOPAS_G4_DATA_DIR"] = "/Applications/G4Data"
+        env["TOPAS_G4_DATA_DIR"] = '/Applications/GEANT4/G4DATA'
         env["QT_QPA_PLATFORM_PLUGIN_PATH"] = "/Applications/topas/Frameworks"
         param_dir = os.path.dirname(param_for_run) or os.getcwd()
 
@@ -886,7 +886,7 @@ class MonteCarloPanel(BasePanel):
         self._qt_preview_file = preview_path
 
         env = os.environ.copy()
-        env["TOPAS_G4_DATA_DIR"] = "/Applications/G4Data"
+        env["TOPAS_G4_DATA_DIR"] = '/Applications/GEANT4/G4DATA'
         env["QT_QPA_PLATFORM_PLUGIN_PATH"] = "/Applications/topas/Frameworks"
         env["QT_LOGGING_RULES"] = "qt.qpa.window=false"
         try:
