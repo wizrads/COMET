@@ -32,7 +32,6 @@ from vtkmodules.util.numpy_support import numpy_to_vtk
 import utils
 from panels.base import BasePanel
 
-
 WINDOWING_PRESETS = {
     "Soft Tissue": (40, 400),
     "Lung": (-600, 1500),
@@ -93,6 +92,7 @@ class CTViewerPanel(BasePanel):
         self.dose_reslices = {}
         self.dose_actors = {}
         self.isodose_actors = {}
+        self.isodose_legend_actors = {}   # view_name → [vtkTextActor, ...]
         self._max_dose = 1.0
         # Per-instance isodose state: levels (% of max → colour) plus an
         # optional body-mask reslice that clips contours to inside a chosen
@@ -100,6 +100,20 @@ class CTViewerPanel(BasePanel):
         self._isodose_levels = list(self._ISODOSE_LEVELS)
         self._isodose_body_name: str | None = None
         self._isodose_body_reslices: dict = {}
+
+        # Reference Point / Dose Normalization state
+        self.ref_anchor_mode = "click"          # "click" | "centroid" | "dvh_stat"
+        self.ref_structure_name = None
+        self.ref_dvh_stat = "D95"
+        self.ref_target_pct = 100.0
+        self.ref_point_world = None
+        self.ref_point_voxel = None
+        self.ref_point_actor = None
+        self.ref_dose_scale_factor = 1.0
+        self.ref_point_radius_mm = 2.0
+        self.ref_point_anchor_value = None
+        self.prescription_dose = 2.0
+
         self.dicom_series_path = None
 
         # ---- Layout ----
@@ -186,63 +200,64 @@ class CTViewerPanel(BasePanel):
         sb.addWidget(btn_dicom)
         sb.addWidget(self._separator())
 
-        _, rt = self._collapsible_section("RT Overlays", sb)
+        from PySide6.QtWidgets import QComboBox, QDoubleSpinBox, QLineEdit
+
+        # ── Contours (RTStruct / NIfTI seg) ─────────────────────────────────
+        _, ct = self._collapsible_section("Contours", sb)
 
         btn_rtstruct = QPushButton("Load RTStruct (.dcm)")
         btn_rtstruct.clicked.connect(self._on_load_rtstruct)
-        rt.addWidget(btn_rtstruct)
+        ct.addWidget(btn_rtstruct)
         btn_nifti_seg = QPushButton("Load NIfTI Seg (.nii/.nii.gz)")
         btn_nifti_seg.clicked.connect(self._on_load_nifti_seg)
-        rt.addWidget(btn_nifti_seg)
-        btn_rtdose = QPushButton("Load RTDose (.dcm)")
-        btn_rtdose.clicked.connect(self._on_load_rtdose)
-        rt.addWidget(btn_rtdose)
-        rt.addWidget(self._separator())
+        ct.addWidget(btn_nifti_seg)
+        ct.addWidget(self._separator())
 
-        rt.addWidget(QLabel("Structures"))
+        ct.addWidget(QLabel("Structures"))
         self.struct_list = QListWidget()
         self.struct_list.setMaximumHeight(120)
         self.struct_list.itemChanged.connect(self._on_struct_item_changed)
-        rt.addWidget(self.struct_list)
+        ct.addWidget(self.struct_list)
         self.struct_opacity_slider = self._make_slider(0, 100, 50)
         self.struct_opacity_slider.valueChanged.connect(self._on_struct_opacity_changed)
-        rt.addLayout(self._labeled_slider("Opacity %:", self.struct_opacity_slider))
+        ct.addLayout(self._labeled_slider("Opacity %:", self.struct_opacity_slider))
         self.struct_fill_cb = QCheckBox("Show fill")
         self.struct_fill_cb.setChecked(True)
         self.struct_fill_cb.toggled.connect(self._on_struct_fill_toggled)
-        rt.addWidget(self.struct_fill_cb)
-        rt.addWidget(self._separator())
+        ct.addWidget(self.struct_fill_cb)
 
-        from PySide6.QtWidgets import QDoubleSpinBox, QLineEdit, QComboBox
+        # ── Dose (RTDose, display, isodose contours) ────────────────────────
+        _, ds = self._collapsible_section("Dose", sb)
+
+        btn_rtdose = QPushButton("Load RTDose (.dcm)")
+        btn_rtdose.clicked.connect(self._on_load_rtdose)
+        ds.addWidget(btn_rtdose)
+        ds.addWidget(self._separator())
 
         # Mutually-exclusive dose display: off, colour wash, or isodose lines.
-        display_row = QHBoxLayout()
-        display_row.addWidget(QLabel("Dose display:"))
+        ds.addWidget(QLabel("Dose display"))
         self.dose_display_combo = QComboBox()
         self.dose_display_combo.addItems(["Off", "Color wash", "Isodose contours"])
         self.dose_display_combo.currentIndexChanged.connect(
             self._on_dose_display_changed
         )
-        display_row.addWidget(self.dose_display_combo)
-        rt.addLayout(display_row)
+        ds.addWidget(self.dose_display_combo)
 
         self.dose_opacity_slider = self._make_slider(0, 100, 40)
         self.dose_opacity_slider.valueChanged.connect(self._on_dose_opacity_changed)
-        rt.addLayout(self._labeled_slider("Dose Opacity:", self.dose_opacity_slider))
+        ds.addLayout(self._labeled_slider("Opacity %:", self.dose_opacity_slider))
 
-        scale_row = QHBoxLayout()
-        scale_row.addWidget(QLabel("Dose Scale:"))
+        ds.addWidget(QLabel("Dose Scale (×)"))
         self.dose_scale_spin = QDoubleSpinBox()
         self.dose_scale_spin.setRange(0.0, 1.0e9)
         self.dose_scale_spin.setDecimals(3)
         self.dose_scale_spin.setSingleStep(1.0)
         self.dose_scale_spin.setValue(1.0)
         self.dose_scale_spin.valueChanged.connect(self._on_dose_scale_changed)
-        scale_row.addWidget(self.dose_scale_spin)
-        rt.addLayout(scale_row)
+        ds.addWidget(self.dose_scale_spin)
 
-        levels_row = QHBoxLayout()
-        levels_row.addWidget(QLabel("Levels (% of max):"))
+        ds.addWidget(self._separator())
+        ds.addWidget(QLabel("Isodose Levels (% of max)"))
         self.isodose_levels_edit = QLineEdit("20, 50, 80, 95, 100, 110")
         self.isodose_levels_edit.setToolTip(
             "Comma-separated list of isodose levels as percentages of the "
@@ -251,11 +266,9 @@ class CTViewerPanel(BasePanel):
         self.isodose_levels_edit.editingFinished.connect(
             self._on_isodose_levels_changed
         )
-        levels_row.addWidget(self.isodose_levels_edit)
-        rt.addLayout(levels_row)
+        ds.addWidget(self.isodose_levels_edit)
 
-        body_row = QHBoxLayout()
-        body_row.addWidget(QLabel("Clip to body:"))
+        ds.addWidget(QLabel("Clip to body"))
         self.isodose_body_combo = QComboBox()
         self.isodose_body_combo.addItem("(none)")
         self.isodose_body_combo.setToolTip(
@@ -264,13 +277,11 @@ class CTViewerPanel(BasePanel):
         self.isodose_body_combo.currentIndexChanged.connect(
             self._on_isodose_body_changed
         )
-        body_row.addWidget(self.isodose_body_combo)
-        rt.addLayout(body_row)
+        ds.addWidget(self.isodose_body_combo)
 
-        # Line width (px) and smoothness (Gaussian sigma) sliders.
         self.isodose_width_slider = self._make_slider(1, 20, 4)
         self.isodose_width_slider.valueChanged.connect(self._on_isodose_width_changed)
-        rt.addLayout(self._labeled_slider("Line width:", self.isodose_width_slider))
+        ds.addLayout(self._labeled_slider("Line width:", self.isodose_width_slider))
 
         # Slider value × 0.1 → sigma in pixels (so 0..50 maps to 0.0..5.0).
         self.isodose_smooth_slider = self._make_slider(0, 50, 10)
@@ -281,7 +292,114 @@ class CTViewerPanel(BasePanel):
         self.isodose_smooth_slider.valueChanged.connect(
             self._on_isodose_smooth_changed
         )
-        rt.addLayout(self._labeled_slider("Smoothness:", self.isodose_smooth_slider))
+        ds.addLayout(self._labeled_slider("Smoothness:", self.isodose_smooth_slider))
+
+        # ── Dose Normalization (own collapsible section) ────────────────────
+        _, dn = self._collapsible_section("Dose Normalization", sb)
+
+        dn.addWidget(QLabel("Prescription Dose (Gy)"))
+        self.prescription_dose_spin = QDoubleSpinBox()
+        self.prescription_dose_spin.setRange(0.0, 1.0e6)
+        self.prescription_dose_spin.setDecimals(3)
+        self.prescription_dose_spin.setSingleStep(0.5)
+        self.prescription_dose_spin.setValue(self.prescription_dose)
+        self.prescription_dose_spin.valueChanged.connect(
+            self._on_prescription_dose_changed
+        )
+        dn.addWidget(self.prescription_dose_spin)
+
+        dn.addWidget(QLabel("Target (% of Rx)"))
+        self.ref_target_spin = QDoubleSpinBox()
+        self.ref_target_spin.setRange(0.0, 1000.0)
+        self.ref_target_spin.setDecimals(1)
+        self.ref_target_spin.setSingleStep(1.0)
+        self.ref_target_spin.setSuffix(" %")
+        self.ref_target_spin.setValue(self.ref_target_pct)
+        self.ref_target_spin.setToolTip(
+            "Anchor value as a percentage of Rx (e.g. 95 → D95 = 95 % of Rx)"
+        )
+        self.ref_target_spin.valueChanged.connect(self._on_ref_target_changed)
+        dn.addWidget(self.ref_target_spin)
+
+        dn.addWidget(QLabel("Anchor"))
+        self.ref_anchor_combo = QComboBox()
+        self.ref_anchor_combo.addItems([
+            "Click point",
+            "Structure centroid",
+            "Structure DVH stat",
+        ])
+        self.ref_anchor_combo.currentIndexChanged.connect(
+            self._on_ref_anchor_mode_changed
+        )
+        dn.addWidget(self.ref_anchor_combo)
+
+        # Structure picker (centroid + DVH-stat modes)
+        self._ref_structure_row = QWidget()
+        sr = QVBoxLayout(self._ref_structure_row)
+        sr.setContentsMargins(0, 0, 0, 0)
+        sr.setSpacing(2)
+        sr.addWidget(QLabel("Structure"))
+        self.ref_structure_combo = QComboBox()
+        self.ref_structure_combo.addItem("(none)")
+        self.ref_structure_combo.currentIndexChanged.connect(
+            self._on_ref_structure_changed
+        )
+        sr.addWidget(self.ref_structure_combo)
+        dn.addWidget(self._ref_structure_row)
+
+        # DVH stat picker (DVH-stat mode only)
+        self._ref_dvh_row = QWidget()
+        dr = QVBoxLayout(self._ref_dvh_row)
+        dr.setContentsMargins(0, 0, 0, 0)
+        dr.setSpacing(2)
+        dr.addWidget(QLabel("DVH stat"))
+        self.ref_dvh_stat_combo = QComboBox()
+        self.ref_dvh_stat_combo.addItems([
+            "D5", "D10", "D25", "D50", "D75", "D90", "D95", "D98", "D99", "Mean"
+        ])
+        self.ref_dvh_stat_combo.setCurrentText(self.ref_dvh_stat)
+        self.ref_dvh_stat_combo.currentIndexChanged.connect(
+            self._on_ref_dvh_stat_changed
+        )
+        dr.addWidget(self.ref_dvh_stat_combo)
+        dn.addWidget(self._ref_dvh_row)
+
+        # Click toggle + ROI radius (click + centroid modes) — own widget so
+        # it can be hidden as a unit. Stacks vertically: button, then radius.
+        self._ref_click_row_widget = QWidget()
+        cwl = QVBoxLayout(self._ref_click_row_widget)
+        cwl.setContentsMargins(0, 0, 0, 0)
+        cwl.setSpacing(4)
+        self.ref_point_btn = QPushButton("Set / Move Ref Point")
+        self.ref_point_btn.setCheckable(True)
+        self.ref_point_btn.setToolTip(
+            "Toggle ON, then click any MPR view to place or move the "
+            "reference point. Toggle OFF when finished."
+        )
+        self.ref_point_btn.toggled.connect(self._on_ref_point_toggle)
+        cwl.addWidget(self.ref_point_btn)
+        cwl.addWidget(QLabel("ROI Radius"))
+        self.ref_point_radius_spin = QDoubleSpinBox()
+        self.ref_point_radius_spin.setRange(0.5, 20.0)
+        self.ref_point_radius_spin.setDecimals(1)
+        self.ref_point_radius_spin.setSingleStep(0.5)
+        self.ref_point_radius_spin.setSuffix(" mm")
+        self.ref_point_radius_spin.setValue(self.ref_point_radius_mm)
+        self.ref_point_radius_spin.setToolTip(
+            "Sphere radius for ROI averaging (modes: Click, Centroid)"
+        )
+        self.ref_point_radius_spin.valueChanged.connect(
+            self._on_ref_point_radius_changed
+        )
+        cwl.addWidget(self.ref_point_radius_spin)
+        dn.addWidget(self._ref_click_row_widget)
+
+        self.ref_point_lbl = QLabel("Click: not set")
+        self.ref_point_lbl.setWordWrap(True)
+        self.ref_point_lbl.setStyleSheet("color: #888; font-size: 11px;")
+        dn.addWidget(self.ref_point_lbl)
+
+        self._apply_ref_anchor_visibility()
 
         sb.addStretch()
 
@@ -315,6 +433,7 @@ class CTViewerPanel(BasePanel):
             ("LeftButtonReleaseEvent", self._on_button_release),
             ("RightButtonReleaseEvent", self._on_button_release),
             ("MiddleButtonReleaseEvent", self._on_button_release),
+            ("EndInteractionEvent", self._on_interaction_end),
         ]
         for event, callback in observers:
             self._obs_tags[event] = self.iren.AddObserver(event, callback, 100.0)
@@ -776,8 +895,22 @@ class CTViewerPanel(BasePanel):
         x, y = self.iren.GetEventPosition()
         self._drag_renderer = self.iren.FindPokedRenderer(x, y)
         self._last_xy = (x, y)
+        # Defensive: a fresh press may follow a release that landed outside
+        # the window (Qt drops the release in that case). Clear both flags
+        # before setting the one for this event — otherwise a stale
+        # _drag_right from an MPR zoom can keep dollying the 3D camera on
+        # every hover until the user explicitly right-clicks there.
+        self._drag_left = False
+        self._drag_right = False
         if "Left" in event:
             self._drag_left = True
+            if (getattr(self, "ref_point_btn", None) is not None
+                    and self.ref_point_btn.isChecked()
+                    and self._drag_renderer is not None
+                    and self._drag_renderer is not self.ren_3d):
+                self._capture_ref_point(x, y, self._drag_renderer)
+                self._abort_event(event)
+                return
         elif "Right" in event:
             self._drag_right = True
         if self._drag_renderer is self.ren_3d:
@@ -796,6 +929,8 @@ class CTViewerPanel(BasePanel):
     def _on_mouse_move_3d(self, obj, event):
         if self._drag_renderer is not self.ren_3d:
             return
+        if not self._drag_left and not self._drag_right:
+            return                          # hover with no button held
         x, y = self.iren.GetEventPosition()
         lx, ly = self._last_xy
         dx, dy = x - lx, y - ly
@@ -813,6 +948,39 @@ class CTViewerPanel(BasePanel):
         self.ren_3d.ResetCameraClippingRange()
         self.render_window.Render()
         self._abort_event(event)
+
+    def _on_interaction_end(self, obj, event):
+        """After a zoom/pan interaction on an MPR view, propagate the
+        ParallelScale (i.e. the zoom level) to the other 2 MPR cameras
+        so all three slice planes stay in lockstep. The 3D view is
+        excluded — it uses perspective projection and its own camera."""
+        if not self.views:
+            return
+        ren = self.iren.FindPokedRenderer(*self.iren.GetEventPosition())
+        src_name = None
+        for name, d in self.views.items():
+            if d.get("renderer") is ren:
+                src_name = name
+                break
+        if src_name is None:
+            return
+        src_cam = ren.GetActiveCamera()
+        if not src_cam.GetParallelProjection():
+            return
+        scale = src_cam.GetParallelScale()
+        changed = False
+        for name, d in self.views.items():
+            if name == src_name:
+                continue
+            cam = d["renderer"].GetActiveCamera()
+            if not cam.GetParallelProjection():
+                continue
+            if abs(cam.GetParallelScale() - scale) > 1e-9:
+                cam.SetParallelScale(scale)
+                d["renderer"].ResetCameraClippingRange()
+                changed = True
+        if changed:
+            self.render_window.Render()
 
     def _on_scroll_forward(self, obj, event):
         self._handle_scroll(event, +1, 1.15)
@@ -1196,6 +1364,12 @@ class CTViewerPanel(BasePanel):
                 for a in actors:
                     ren.RemoveActor(a)
         self.isodose_actors.clear()
+        for view_name, actors in self.isodose_legend_actors.items():
+            ren = self._ren_map.get(view_name)
+            if ren:
+                for a in actors:
+                    ren.RemoveActor(a)
+        self.isodose_legend_actors.clear()
         self.dose_image = None
         self._max_dose = 1.0
         if hasattr(self, "struct_list"):
@@ -1205,6 +1379,18 @@ class CTViewerPanel(BasePanel):
         self._isodose_body_name = None
         self._isodose_body_reslices = {}
         self._refresh_isodose_body_combo()
+        # Reference-point cleanup
+        self.ref_point_world = None
+        self.ref_point_voxel = None
+        self.ref_point_anchor_value = None
+        self.ref_structure_name = None
+        self.ref_dose_scale_factor = 1.0
+        if self.ref_point_actor is not None:
+            for ren in self._all_renderers():
+                ren.RemoveActor(self.ref_point_actor)
+            self.ref_point_actor = None
+        self._refresh_ref_structure_combo()
+        self._refresh_ref_point_label()
 
     def _on_load_rtstruct(self):
         self.vtk_widget.clearFocus()
@@ -1307,6 +1493,7 @@ class CTViewerPanel(BasePanel):
         # Keep the isodose "Clip to body" dropdown in sync with the loaded
         # structure list.
         self._refresh_isodose_body_combo()
+        self._refresh_ref_structure_combo()
 
     def _build_mask_vtk_image_from_rtutils(self, mask):
         vol = np.ascontiguousarray(mask.transpose(2, 0, 1).astype(np.uint8))
@@ -1556,6 +1743,11 @@ class CTViewerPanel(BasePanel):
         self.dose_scale_spin.blockSignals(True)
         self.dose_scale_spin.setValue(1.0)
         self.dose_scale_spin.blockSignals(False)
+        # Re-anchor ref point against the new dose grid (origin/spacing
+        # may differ from any previous dose).
+        if (self.ref_anchor_mode != "click"
+                or self.ref_point_world is not None):
+            self._update_ref_point_dose()
         self._setup_dose_overlays()
         # Default to colour wash on dose load — user can switch to isodose
         # via the "Dose display" combo.
@@ -1568,8 +1760,9 @@ class CTViewerPanel(BasePanel):
         self.app.statusBar().showMessage(f"RTDose loaded: max {self._max_dose:.3f} Gy — {path}")
 
     def _rebuild_dose_vtk(self):
-        """Build self.dose_image from self._dose_raw * dose_scale_spin."""
+        """Build self.dose_image from self._dose_raw * dose_scale_spin * ref_dose_scale_factor."""
         scale = self.dose_scale_spin.value() if hasattr(self, "dose_scale_spin") else 1.0
+        scale *= getattr(self, "ref_dose_scale_factor", 1.0)
         scaled = self._dose_raw * scale
         self._max_dose = float(scaled.max()) if scaled.max() > 0 else 1.0
         arr = np.ascontiguousarray(scaled)
@@ -1586,13 +1779,23 @@ class CTViewerPanel(BasePanel):
             return
         self._rebuild_dose_vtk()
         self._setup_dose_overlays()
+        if self._dose_display_mode() == "iso":
+            for view_name in self.isodose_actors:
+                self._update_isodose_overlay(view_name)
         self.render_window.Render()
         self.app.statusBar().showMessage(f"Dose scale ×{_value:.3f} — max {self._max_dose:.3f} Gy")
 
     def _make_dose_lut(self):
         lut = vtk.vtkLookupTable()
         lut.SetNumberOfTableValues(256)
-        lut.SetRange(0, self._max_dose)
+        # When ref-point normalization is active, anchor the colormap to the
+        # prescription dose (range 0..1.2×Rx) so the rescale is *visible*:
+        # voxels at exactly Rx land at ~83 % of the colour ramp every time,
+        # regardless of the absolute scale factor.
+        if self._is_dose_normalized():
+            lut.SetRange(0, self.prescription_dose * 1.2)
+        else:
+            lut.SetRange(0, self._max_dose)
         lut.SetTableValue(0, 0, 0, 0, 0)
         colors = [
             (0.0, 0.0, 0.5), (0.0, 0.0, 1.0), (0.0, 0.5, 1.0),
@@ -1660,14 +1863,35 @@ class CTViewerPanel(BasePanel):
             return
         ren_map = self._ren_map
         show = self._dose_display_mode() == "iso"
+        # When normalized, isodose levels are % of Rx (so 95 % means
+        # "the 95 % of Rx isodose"). Otherwise they're % of max dose.
+        basis = (
+            self.prescription_dose if self._is_dose_normalized()
+            else self._max_dose
+        )
+        basis_label = "Rx" if self._is_dose_normalized() else "max"
 
         for view_name in ("Axial", "Coronal", "Sagittal"):
             for a in self.isodose_actors.get(view_name, []):
                 ren_map[view_name].RemoveActor(a)
             self.isodose_actors[view_name] = []
+            # Tear down any previous legend before rebuilding.
+            for a in self.isodose_legend_actors.get(view_name, []):
+                ren_map[view_name].RemoveActor(a)
+            self.isodose_legend_actors[view_name] = []
 
-            for fraction, color in self._isodose_levels:
-                level_gy = fraction * self._max_dose
+            # Header line for the legend.
+            header = self._text(
+                f"Isodose (% of {basis_label})",
+                0.98, 0.97, size=11, color=(1, 1, 1),
+                h_align="right", v_align="top", bold=True,
+            )
+            header.SetVisibility(show)
+            ren_map[view_name].AddActor2D(header)
+            self.isodose_legend_actors[view_name].append(header)
+
+            for i, (fraction, color) in enumerate(self._isodose_levels):
+                level_gy = fraction * basis
                 actor = vtk.vtkActor()
                 actor.GetProperty().SetColor(*color)
                 actor.GetProperty().SetLineWidth(self.isodose_width_slider.value())
@@ -1676,6 +1900,20 @@ class CTViewerPanel(BasePanel):
                 ren_map[view_name].AddActor(actor)
                 actor._isodose_level = level_gy
                 self.isodose_actors[view_name].append(actor)
+
+                # Legend entry: "95 % — 1.90 Gy", coloured to match the contour.
+                # Stack from just under the header, ~0.035 of viewport per row.
+                ny = 0.93 - i * 0.035
+                if ny < 0.05:
+                    continue                       # ran out of vertical room
+                legend = self._text(
+                    f"{fraction*100:g} %  —  {level_gy:.2f} Gy",
+                    0.98, ny, size=11, color=color,
+                    h_align="right", v_align="top", bold=True,
+                )
+                legend.SetVisibility(show)
+                ren_map[view_name].AddActor2D(legend)
+                self.isodose_legend_actors[view_name].append(legend)
 
     def _update_dose_overlay(self, view_name):
         if view_name not in self.dose_reslices or view_name not in self.views:
@@ -1781,6 +2019,9 @@ class CTViewerPanel(BasePanel):
         for actors in self.isodose_actors.values():
             for a in actors:
                 a.SetVisibility(iso)
+        for actors in self.isodose_legend_actors.values():
+            for a in actors:
+                a.SetVisibility(iso)
         self.render_window.Render()
 
     def _on_dose_opacity_changed(self, value):
@@ -1876,6 +2117,385 @@ class CTViewerPanel(BasePanel):
         idx = self.isodose_body_combo.findText(current)
         self.isodose_body_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.isodose_body_combo.blockSignals(False)
+
+    # ------------------------------------------------------------------
+    # Reference Point / Dose Normalization
+    # ------------------------------------------------------------------
+
+    def _refresh_ref_structure_combo(self):
+        """Repopulate the ref-point structure dropdown, preserving selection."""
+        if not hasattr(self, "ref_structure_combo"):
+            return
+        current = self.ref_structure_combo.currentText()
+        self.ref_structure_combo.blockSignals(True)
+        self.ref_structure_combo.clear()
+        self.ref_structure_combo.addItem("(none)")
+        for name in self.structures:
+            self.ref_structure_combo.addItem(name)
+        idx = self.ref_structure_combo.findText(current)
+        self.ref_structure_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.ref_structure_combo.blockSignals(False)
+
+    def _apply_ref_anchor_visibility(self):
+        """Show/hide ref-point widgets based on the current anchor mode."""
+        if not hasattr(self, "ref_anchor_combo"):
+            return
+        mode = self.ref_anchor_mode
+        self._ref_structure_row.setVisible(mode in ("centroid", "dvh_stat"))
+        self._ref_dvh_row.setVisible(mode == "dvh_stat")
+        self._ref_click_row_widget.setVisible(mode in ("click", "centroid"))
+
+    def _all_renderers(self):
+        """The 3 MPR renderers + the 3D renderer."""
+        return [self.views[v]["renderer"] for v in ("Axial", "Coronal", "Sagittal")] + [self.ren_3d]
+
+    def _is_dose_normalized(self):
+        """True when a reference point has been set and produced a valid
+        anchor value. Drives prescription-relative LUT range and isodose
+        thresholds so the rescale is visible in the wash AND the contours."""
+        return (
+            getattr(self, "ref_point_anchor_value", None) is not None
+            and getattr(self, "prescription_dose", 0.0) > 0.0
+        )
+
+    # ── Click capture ────────────────────────────────────────────────────
+
+    def _on_ref_point_toggle(self, checked):
+        # Sticky: while checked, every click on an MPR captures a new point.
+        # User explicitly clicks the button again (or presses Esc) to stop.
+        self.ref_point_btn.setText(
+            "Click MPR, Toggle"
+            if checked else "Set / Move Ref Point"
+        )
+
+    def _capture_ref_point(self, x_pixel, y_pixel, renderer):
+        """Convert click pixel coords → world LPS (mm), drop a sphere, normalize.
+
+        vtkPropPicker on a 2D vtkImageReslice → vtkImageActor pipeline
+        returns the position in the *reslicer's output frame* (out_x, out_y, 0)
+        — NOT in world LPS. We must transform back through the reslice axes
+        matrix to recover the actual slice-axis component (otherwise axial
+        clicks come out at world Z=0, the marker floats in space in the 3D
+        view, and the dose ROI bbox falls outside the dose grid).
+        """
+        # 1) Identify which view was clicked.
+        view_name = None
+        for name, d in self.views.items():
+            if d.get("renderer") is renderer:
+                view_name = name
+                break
+        if view_name is None:
+            return
+        d = self.views[view_name]
+
+        # 2) Pick on the actor to get position in the output (reslice) frame.
+        picker = vtk.vtkPropPicker()
+        if picker.Pick(x_pixel, y_pixel, 0, renderer):
+            out_pt = picker.GetPickPosition()
+        else:
+            wp = vtk.vtkWorldPointPicker()
+            wp.Pick(x_pixel, y_pixel, 0, renderer)
+            out_pt = wp.GetPickPosition()
+
+        # 3) Transform output-frame → world LPS via the reslice axes matrix.
+        axes = d["reslice"].GetResliceAxes()
+        if axes is None:
+            self.ref_point_world = tuple(out_pt)
+        else:
+            in_h = [out_pt[0], out_pt[1], out_pt[2], 1.0]
+            lps_h = [0.0, 0.0, 0.0, 1.0]
+            axes.MultiplyPoint(in_h, lps_h)
+            # 4) Snap the slice-axis component to the actual slice plane —
+            #    the picker's "0" along the slice normal means "on the focal
+            #    plane", which equals the slice plane's world position along
+            #    that axis.
+            plane_origin = d["reslice"].GetResliceAxesOrigin()
+            axis = d.get("axis", 2)
+            lps_world = [lps_h[0], lps_h[1], lps_h[2]]
+            lps_world[axis] = plane_origin[axis]
+            self.ref_point_world = tuple(lps_world)
+
+        self._compute_ref_point_voxel()
+        self._place_ref_point_marker()
+        self._update_ref_point_dose()
+        # Toggle stays ON so the user can keep clicking to refine the
+        # position. They turn it off explicitly when satisfied.
+        self.render_window.Render()
+
+    def _compute_ref_point_voxel(self):
+        """Map ref_point_world (mm) → center voxel index into _dose_raw, clamped."""
+        if self.ref_point_world is None or not hasattr(self, "_dose_raw"):
+            self.ref_point_voxel = None
+            return
+        wx, wy, wz = self.ref_point_world
+        ox, oy, oz = self._dose_origin_lps
+        sx, sy, sz = self._dose_spacing
+        nx, ny, nz = self._dose_dims                        # VTK order (X, Y, Z)
+        ix = int(round((wx - ox) / sx)); ix = max(0, min(nx - 1, ix))
+        iy = int(round((wy - oy) / sy)); iy = max(0, min(ny - 1, iy))
+        iz = int(round((wz - oz) / sz)); iz = max(0, min(nz - 1, iz))
+        self.ref_point_voxel = (ix, iy, iz)
+
+    def _ref_point_mean_dose(self):
+        """Mean of self._dose_raw inside the spherical ROI centered on
+        self.ref_point_world. Returns (mean_dose_gy, n_voxels) or None."""
+        if self.ref_point_world is None or not hasattr(self, "_dose_raw"):
+            return None
+        wx, wy, wz = self.ref_point_world
+        ox, oy, oz = self._dose_origin_lps
+        sx, sy, sz = self._dose_spacing
+        nx, ny, nz = self._dose_dims
+        r = float(self.ref_point_radius_mm)
+        ix0 = max(0, int(np.floor((wx - r - ox) / sx)))
+        ix1 = min(nx, int(np.ceil((wx + r - ox) / sx)) + 1)
+        iy0 = max(0, int(np.floor((wy - r - oy) / sy)))
+        iy1 = min(ny, int(np.ceil((wy + r - oy) / sy)) + 1)
+        iz0 = max(0, int(np.floor((wz - r - oz) / sz)))
+        iz1 = min(nz, int(np.ceil((wz + r - oz) / sz)) + 1)
+        if ix0 >= ix1 or iy0 >= iy1 or iz0 >= iz1:
+            return None
+        zs = np.arange(iz0, iz1) * sz + oz
+        ys = np.arange(iy0, iy1) * sy + oy
+        xs = np.arange(ix0, ix1) * sx + ox
+        Z, Y, X = np.meshgrid(zs, ys, xs, indexing="ij")
+        mask = (X - wx) ** 2 + (Y - wy) ** 2 + (Z - wz) ** 2 <= r * r
+        if not mask.any():
+            if self.ref_point_voxel is None:
+                return None
+            ix, iy, iz = self.ref_point_voxel
+            return float(self._dose_raw[iz, iy, ix]), 1
+        sub = self._dose_raw[iz0:iz1, iy0:iy1, ix0:ix1]
+        return float(sub[mask].mean()), int(mask.sum())
+
+    def _place_ref_point_marker(self):
+        """Render a translucent yellow sphere at ref_point_world in all 4 views."""
+        if self.ref_point_actor is not None:
+            for ren in self._all_renderers():
+                ren.RemoveActor(self.ref_point_actor)
+            self.ref_point_actor = None
+        if self.ref_point_world is None:
+            return
+        src = vtk.vtkSphereSource()
+        src.SetRadius(self.ref_point_radius_mm)
+        src.SetCenter(*self.ref_point_world)
+        src.SetThetaResolution(24)
+        src.SetPhiResolution(24)
+        mapper = vtk.vtkPolyDataMapper()
+        mapper.SetInputConnection(src.GetOutputPort())
+        actor = vtk.vtkActor()
+        actor.SetMapper(mapper)
+        actor.GetProperty().SetColor(1.0, 1.0, 0.0)
+        actor.GetProperty().SetOpacity(0.55)
+        self.ref_point_actor = actor
+        for ren in self._all_renderers():
+            ren.AddActor(actor)
+
+    # ── Mode-dispatch & param-change handlers ────────────────────────────
+
+    def _update_ref_point_dose(self):
+        """Compute the anchor value for the active mode, set scale factor,
+        rebuild dose pipeline."""
+        if not hasattr(self, "_dose_raw"):
+            self.ref_dose_scale_factor = 1.0
+            self.ref_point_anchor_value = None
+            self._refresh_ref_point_label()
+            return
+
+        anchor_value, n_voxels, summary = None, None, ""
+        mode = self.ref_anchor_mode
+
+        if mode == "click":
+            if self.ref_point_world is None:
+                self._refresh_ref_point_label()
+                return
+            result = self._ref_point_mean_dose()
+            if result is None:
+                self._refresh_ref_point_label()
+                return
+            anchor_value, n_voxels = result
+            summary = f"ROI mean (r={self.ref_point_radius_mm:.1f} mm, n={n_voxels})"
+
+        elif mode == "centroid":
+            if not self.ref_structure_name:
+                self._refresh_ref_point_label()
+                return
+            centroid = self._compute_structure_centroid_mm(self.ref_structure_name)
+            if centroid is None:
+                self._refresh_ref_point_label()
+                return
+            self.ref_point_world = centroid
+            self._compute_ref_point_voxel()
+            self._place_ref_point_marker()
+            result = self._ref_point_mean_dose()
+            if result is None:
+                self._refresh_ref_point_label()
+                return
+            anchor_value, n_voxels = result
+            summary = (
+                f"Centroid of '{self.ref_structure_name}' "
+                f"(r={self.ref_point_radius_mm:.1f} mm, n={n_voxels})"
+            )
+
+        elif mode == "dvh_stat":
+            if not self.ref_structure_name:
+                self._refresh_ref_point_label()
+                return
+            anchor_value, n_voxels = self._compute_dvh_stat(
+                self.ref_structure_name, self.ref_dvh_stat
+            )
+            if anchor_value is None:
+                self._refresh_ref_point_label()
+                return
+            centroid = self._compute_structure_centroid_mm(self.ref_structure_name)
+            if centroid is not None:
+                self.ref_point_world = centroid
+                self._place_ref_point_marker()
+            summary = (
+                f"{self.ref_dvh_stat} of '{self.ref_structure_name}' (n={n_voxels})"
+            )
+
+        self.ref_point_anchor_value = anchor_value
+        if anchor_value is None or anchor_value <= 0.0:
+            self.ref_dose_scale_factor = 1.0
+            self._refresh_ref_point_label(summary=summary, zero=True)
+            return
+
+        target_dose = self.prescription_dose * (self.ref_target_pct / 100.0)
+        new_scale = target_dose / anchor_value
+        # Fold the normalization into the Dose Scale spinner so the user
+        # sees the actual effective scale and there's a single source of
+        # truth. ref_dose_scale_factor stays at 1.0 (no-op multiplier).
+        self.ref_dose_scale_factor = 1.0
+        if hasattr(self, "dose_scale_spin"):
+            self.dose_scale_spin.blockSignals(True)
+            self.dose_scale_spin.setValue(new_scale)
+            self.dose_scale_spin.blockSignals(False)
+        self._refresh_ref_point_label(summary=summary)
+        self._rebuild_dose_vtk()
+        self._setup_dose_overlays()
+        # _setup_dose_overlays recreates the actors with new levels but
+        # doesn't build the contour pipeline — that's per-view.
+        if self._dose_display_mode() == "iso":
+            for view_name in self.isodose_actors:
+                self._update_isodose_overlay(view_name)
+        self.render_window.Render()
+
+    def _refresh_ref_point_label(self, summary="", zero=False):
+        if not hasattr(self, "ref_point_lbl"):
+            return
+        head = {"click": "Click", "centroid": "Centroid", "dvh_stat": "DVH"}[
+            self.ref_anchor_mode
+        ]
+        if self.ref_point_anchor_value is None:
+            self.ref_point_lbl.setText(f"{head}: not set")
+            return
+        target_dose = self.prescription_dose * (self.ref_target_pct / 100.0)
+        coord = ""
+        if self.ref_point_world is not None and self.ref_anchor_mode != "dvh_stat":
+            wx, wy, wz = self.ref_point_world
+            coord = f"[{wx:.1f}, {wy:.1f}, {wz:.1f}] mm\n"
+        if zero:
+            self.ref_point_lbl.setText(f"{coord}{summary}\nValue: 0 Gy (cannot normalize)")
+        else:
+            # The effective scale lives in dose_scale_spin (we fold the
+            # ref-point factor in there so the user can see + tweak it).
+            eff_scale = (
+                self.dose_scale_spin.value()
+                if hasattr(self, "dose_scale_spin") else 1.0
+            )
+            self.ref_point_lbl.setText(
+                f"{coord}{summary}\n"
+                f"Raw {self.ref_point_anchor_value:.3f} Gy → "
+                f"{target_dose:.2f} Gy "
+                f"({self.ref_target_pct:.1f}% × Rx, ×{eff_scale:.3f})"
+            )
+
+    def _on_prescription_dose_changed(self, value):
+        self.prescription_dose = float(value)
+        self._update_ref_point_dose()
+
+    def _on_ref_point_radius_changed(self, value):
+        self.ref_point_radius_mm = float(value)
+        self._place_ref_point_marker()
+        self._update_ref_point_dose()
+
+    def _on_ref_anchor_mode_changed(self, idx):
+        self.ref_anchor_mode = ("click", "centroid", "dvh_stat")[idx]
+        self._apply_ref_anchor_visibility()
+        self._update_ref_point_dose()
+
+    def _on_ref_structure_changed(self, _idx):
+        name = self.ref_structure_combo.currentText()
+        self.ref_structure_name = None if name == "(none)" else name
+        self._update_ref_point_dose()
+
+    def _on_ref_dvh_stat_changed(self, _idx):
+        self.ref_dvh_stat = self.ref_dvh_stat_combo.currentText()
+        self._update_ref_point_dose()
+
+    def _on_ref_target_changed(self, value):
+        self.ref_target_pct = float(value)
+        self._update_ref_point_dose()
+
+    # ── Structure helpers ────────────────────────────────────────────────
+
+    def _compute_structure_centroid_mm(self, name):
+        """Center-of-mass of the structure mask in world (mm), or None."""
+        from vtkmodules.util.numpy_support import vtk_to_numpy
+        s = self.structures.get(name) or {}
+        mask_vtk = s.get("vtk_mask")
+        if mask_vtk is None:
+            return None
+        dims = mask_vtk.GetDimensions()                   # (nx, ny, nz)
+        spacing = mask_vtk.GetSpacing()
+        origin = mask_vtk.GetOrigin()
+        arr = vtk_to_numpy(mask_vtk.GetPointData().GetScalars())
+        arr = arr.reshape((dims[2], dims[1], dims[0]))    # (nz, ny, nx)
+        idx = np.argwhere(arr > 0)
+        if idx.size == 0:
+            return None
+        cz, cy, cx = idx.mean(axis=0)
+        return (
+            origin[0] + cx * spacing[0],
+            origin[1] + cy * spacing[1],
+            origin[2] + cz * spacing[2],
+        )
+
+    def _compute_dvh_stat(self, name, stat):
+        """Resample the structure mask onto the dose grid, mask _dose_raw,
+        return (value_gy, n_voxels). `stat` ∈ {D5..D99, Mean}."""
+        from vtkmodules.util.numpy_support import vtk_to_numpy
+        s = self.structures.get(name) or {}
+        mask_vtk = s.get("vtk_mask")
+        if mask_vtk is None or not hasattr(self, "_dose_raw"):
+            return None, None
+
+        reslicer = vtk.vtkImageReslice()
+        reslicer.SetInputData(mask_vtk)
+        reslicer.SetOutputOrigin(*self._dose_origin_lps)
+        reslicer.SetOutputSpacing(*self._dose_spacing)
+        reslicer.SetOutputExtent(
+            0, self._dose_dims[0] - 1,
+            0, self._dose_dims[1] - 1,
+            0, self._dose_dims[2] - 1,
+        )
+        reslicer.SetInterpolationModeToNearestNeighbor()
+        reslicer.Update()
+        out = reslicer.GetOutput()
+        mask_arr = vtk_to_numpy(out.GetPointData().GetScalars())
+        mask_arr = mask_arr.reshape(
+            (self._dose_dims[2], self._dose_dims[1], self._dose_dims[0])
+        ).astype(bool)
+        if not mask_arr.any():
+            return None, 0
+        values = self._dose_raw[mask_arr]
+        n = int(values.size)
+        if stat == "Mean":
+            return float(values.mean()), n
+        if not stat.startswith("D"):
+            return None, n
+        pct = float(stat[1:])                # D95 → 95
+        return float(np.percentile(values, 100.0 - pct)), n
 
     # ------------------------------------------------------------------
     # Lifecycle

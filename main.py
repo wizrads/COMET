@@ -12,6 +12,7 @@ os.environ["QT_API"] = "pyside6"
 
 # Force QOpenGLWidget base — QWidget has no GL context on macOS.
 import vtkmodules.qt
+
 vtkmodules.qt.QVTKRWIBase = "QOpenGLWidget"
 
 from PySide6.QtCore import QTimer, qInstallMessageHandler
@@ -32,6 +33,7 @@ def main():
             print("Usage: python main.py <path> --vtk")
             sys.exit(1)
         from archive.vtk_ct_view import CTViewer
+
         CTViewer(sys.argv[1]).run()
         return
 

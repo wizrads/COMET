@@ -81,17 +81,18 @@ the corresponding tab via `MainWindow.navigate_to(key)`.
 
 ## Home panel layout
 
-- Title: **FLASH TPS** (centered, 28pt bold)
-- **Workspace Status** group: 4 rows — CT Volume, Dose, Structures, AI Model
-- **Recent Files** group: 3 columns — CT Data, Dose Files, RT Structs
-  (categories `ct`, `dose`, `rtstruct` in `RecentFilesManager`)
-- **Quick Actions** group: 4×2 grid
-  - Load Recent Session, Load CT…
-  - Load Dose…, Load RTSTRUCT…
-  - Open CT Viewer, Open Collimator
-  - Open Monte Carlo, Open AI Panel
+Stacked top-to-bottom:
 
-Status labels and recent-file buttons refresh via
+- Title: **FLASH TPS** (centered, 28pt bold)
+- **Workspace Status** group: 3 rows — CT Volume, Dose, Structures
+- **Recent Files** group (takes vertical stretch): 3 columns — CT Data, Dose
+  Files, RT Structs. Categories `ct`, `dose`, `rtstruct` in
+  `RecentFilesManager`. Up to **10** entries per column
+  (`RecentFilesManager(max_items=10)` in [main_window.py](main_window.py)).
+- **Action row**: Load Recent Session · Load CT… · Load Dose… · Load RTSTRUCT…
+
+Tab navigation (`Ctrl+1`…`Ctrl+6`) replaces the old "Open <tab>" quick-action
+buttons. Status labels and recent-file buttons refresh via
 `HomePanel.refresh_status()`. CT/RT/dose loaders call this after every state
 change so the home page stays in sync.
 
@@ -136,7 +137,31 @@ All sections are collapsible (`QToolButton` toggle, `▶`/`▼`).
 - **Export**: Save NIfTI, Save DICOM
 - **RT Overlays** (collapsible): Load RTStruct / NIfTI Seg / RTDose,
   structure list, opacity, fill toggle, dose overlay toggle + opacity,
-  isodose toggle
+  isodose toggle, **Dose Normalization** (see below)
+
+### Dose Normalization (Reference Point)
+
+Three-mode anchor combo at the bottom of the RT Overlays section:
+
+1. **Click point (ROI mean)** — toggle `Set Ref Point`, click an MPR
+   view, mean dose in a sphere of `Radius (mm)` (default 2.0) becomes
+   the anchor.
+2. **Structure centroid (ROI mean)** — pick a structure; the same
+   spherical ROI is centered on the structure's centroid.
+3. **Structure DVH stat** — pick a structure + DVH statistic
+   (D5…D99 or Mean); the structure mask is resampled onto the dose
+   grid (nearest-neighbour `vtkImageReslice`) and the chosen percentile
+   becomes the anchor.
+
+The `Target = N % of Rx` spinner sets the desired dose at the anchor
+(e.g. `D95 = 95 % of Rx` → set Target to 95 %, DVH stat to D95). The
+scale factor `prescription_dose × target_pct/100 / anchor_value` is
+folded into `_rebuild_dose_vtk()` so all downstream wash + isodose
+display the normalized dose. A translucent yellow sphere marker
+(radius = ROI radius) is rendered in all four viewports for click +
+centroid modes, and at the structure centroid as a visual cue for
+DVH-stat mode. `_dose_raw` is never modified — only the displayable
+`dose_image` carries the scale.
 
 ## CTViewerPanel architecture
 
@@ -169,6 +194,65 @@ All sections are collapsible (`QToolButton` toggle, `▶`/`▼`).
   `_on_load_nifti_seg_path(path)`, `_on_load_rtdose_path(path)`
 - `_on_load_rtdose()` — opens file dialog (used by HomePanel "Load Dose…")
 - `cleanup()` — disables slice planes, finalizes VTK widget
+
+## Monte Carlo panel — beam source modes
+
+The MC sidebar has a top-level **Beam Source** radio toggle:
+
+| Mode | Sidebar widgets | Run target |
+| --- | --- | --- |
+| Parameter File (default) | `_btn_param`, `_lbl_param`, `_btn_edit_param` | `self.parameter_file` (unchanged) |
+| Phase Space File | `_btn_phsp`/`_lbl_phsp`, `_cb_histories`/`_lbl_histories`, `_btn_template`/`_lbl_template` | rendered temp file `<template_stem>_phasespace_run.txt` next to the template |
+
+Both mode containers (`_param_mode_widget`, `_phsp_mode_widget`) are siblings;
+`_on_beam_source_changed` toggles their visibility. State (`beam_source_mode`,
+`phsp_file`, `template_file`, `num_histories`) is persisted in
+`~/.ct_viewer/mc_config.json`.
+
+Histories presets in `_cb_histories`: Default 1e6, Quick 100, Fine 1e7,
+Custom… (opens `QInputDialog.getInt`, reverts combo on cancel via
+`blockSignals`).
+
+### Phase space template rendering
+
+`_render_phsp_template()` reads the template, line-substitutes:
+
+- `# PHASESPACE_FILE_PLACEHOLDER` → 4-line block:
+  `s:So/PhaseSpaceSource/Component/Type` + `PhaseSpaceFileName` (absolute
+  path **without** `.phsp` extension per TOPAS convention) + uncertainty
+  scoring flag.
+- `# HISTORIES_PLACEHOLDER` → `i:So/PhaseSpaceSource/NumberOfHistoriesInRun = N`.
+
+Both placeholders are required. The temp file is written next to the
+template so TOPAS resolves relative includes (HU LUT, apertures) the way
+the template expects. It is deleted in `_on_sim_finished` (and on early
+failure paths in `_on_run_mc`).
+
+### Active-param routing for shared editors
+
+`_active_param_path()` returns the template in phsp mode, the parameter
+file otherwise. `_inject_aperture`, `_relative_to_param`, `_apply_aperture`,
+and `_ensure_param_copy` route through it so aperture injection in phsp
+mode persists into the **template** (and the next render picks it up).
+`_update_dicom_directory` and `_update_output_filenames` accept an optional
+`param_path` and operate on the run-time path passed by `_on_run_mc`.
+
+Example template lives at
+[data/topas_templates/phsp_template_default.txt](data/topas_templates/phsp_template_default.txt).
+
+### Preview Geometry (Qt)
+
+`_btn_preview` ("Preview Geometry (Qt)") sits directly above the Run
+button and launches TOPAS's built-in Qt visualizer with ~20 histories so
+users can eyeball geometry/beam/aperture before committing to a full
+simulation. `_on_preview_geometry` reads the active parameter file (or
+the rendered phsp run-file in PHSP mode), prepends `b:Ts/UseQt = "true"`
++ `b:Ts/PauseBeforeQuit = "true"`, replaces (or appends)
+`i:Ts/NumberOfHistoriesInRun = 20`, and writes the result next to the
+source as `<stem>_qt_preview.txt`. The preview is a fire-and-forget
+`subprocess.Popen` stored on `self.preview_process`; the button is
+disabled while `self.topas_process` is active. Re-clicking while a
+preview is already running prompts to kill and relaunch.
 
 ## MPR direction cosines
 

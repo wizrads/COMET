@@ -57,7 +57,7 @@ class BasePanel(QWidget):
         body = QWidget()
         body.setVisible(False)
         body_layout = QVBoxLayout(body)
-        body_layout.setContentsMargins(8, 0, 0, 4)
+        body_layout.setContentsMargins(8, 0, 8, 4)
         body_layout.setSpacing(4)
         parent_layout.addWidget(body)
 

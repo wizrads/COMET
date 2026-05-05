@@ -139,7 +139,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("FLASH TPS")
         self.resize(1400, 900)
 
-        self.recents = RecentFilesManager()
+        self.recents = RecentFilesManager(max_items=10)
 
         self._build_ui()
         self._build_menubar()

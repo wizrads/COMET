@@ -33,9 +33,6 @@ class HomePanel(BasePanel):
         title.setFont(f)
         root.addWidget(title)
 
-        mid = QHBoxLayout()
-        mid.setSpacing(16)
-
         status_box = QGroupBox("Workspace Status")
         sg = QGridLayout(status_box)
         sg.setHorizontalSpacing(12)
@@ -45,7 +42,6 @@ class HomePanel(BasePanel):
             ("CT Volume:",  "_ct_status",     "Not loaded"),
             ("Dose:",       "_dose_status",   "Not loaded"),
             ("Structures:", "_struct_status", "Not loaded"),
-            ("AI Model:",   "_ai_status",     "No model"),
         )
         for r, (caption, attr, default_text) in enumerate(rows):
             cap = QLabel(caption)
@@ -57,8 +53,7 @@ class HomePanel(BasePanel):
             setattr(self, attr, value)
             sg.addWidget(value, r, 1)
         sg.setColumnStretch(1, 1)
-        sg.setRowStretch(len(rows), 1)
-        mid.addWidget(status_box, 1)
+        root.addWidget(status_box)
 
         recent_box = QGroupBox("Recent Files")
         rh = QHBoxLayout(recent_box)
@@ -93,37 +88,20 @@ class HomePanel(BasePanel):
             col.addStretch()
             self._recent_btn_lists[category] = btns
             rh.addLayout(col, 1)
+        root.addWidget(recent_box, 1)
 
-        mid.addWidget(recent_box, 2)
-        root.addLayout(mid)
-
-        actions_box = QGroupBox("Quick Actions")
-        ag = QGridLayout(actions_box)
-        ag.setHorizontalSpacing(12)
-        ag.setVerticalSpacing(8)
-
-        def _go(key):
-            return lambda: self.app.navigate_to(key)
-
-        action_buttons = (
-            (0, 0, "Load Recent Session", self._load_recent_session),
-            (0, 1, "Load CT…",            self._load_ct),
-            (1, 0, "Load Dose…",          self._load_dose),
-            (1, 1, "Load RTSTRUCT…",      self._load_rtstruct),
-            (2, 0, "Open CT Viewer",      _go("ct")),
-            (2, 1, "Open Collimator",     _go("cc")),
-            (3, 0, "Open Monte Carlo",    _go("mc")),
-            (3, 1, "Open AI Panel",       _go("ai")),
-        )
-        for r, c, text, slot in action_buttons:
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        for text, slot in (
+            ("Load Recent Session", self._load_recent_session),
+            ("Load CT…",            self._load_ct),
+            ("Load Dose…",          self._load_dose),
+            ("Load RTSTRUCT…",      self._load_rtstruct),
+        ):
             b = QPushButton(text)
             b.clicked.connect(slot)
-            ag.addWidget(b, r, c)
-        ag.setColumnStretch(0, 1)
-        ag.setColumnStretch(1, 1)
-
-        root.addWidget(actions_box)
-        root.addStretch()
+            actions.addWidget(b, 1)
+        root.addLayout(actions)
 
         self.refresh_status()
 
@@ -162,9 +140,6 @@ class HomePanel(BasePanel):
         else:
             self._struct_status.setText("Not loaded")
             self._struct_status.setStyleSheet(empty_style)
-
-        self._ai_status.setText("No model")
-        self._ai_status.setStyleSheet(empty_style)
 
         for category, btns in self._recent_btn_lists.items():
             entries = self.app.recents.get(category)
