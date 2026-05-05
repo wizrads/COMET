@@ -88,6 +88,8 @@ class CTViewerPanel(BasePanel):
 
         self.structures = {}
         self.rtstruct_path = None
+        self._rtdose_path = None
+        self._nifti_seg_path = None
         self._rtstruct_ds = None              # retained pydicom RTSTRUCT Dataset (DVH input)
         self._dose_ds = None                  # retained pydicom RTDose Dataset (DVH input)
         self.dose_image = None
@@ -219,6 +221,7 @@ class CTViewerPanel(BasePanel):
         self.struct_list = QListWidget()
         self.struct_list.setMaximumHeight(120)
         self.struct_list.itemChanged.connect(self._on_struct_item_changed)
+        self.struct_list.itemClicked.connect(self._on_struct_item_clicked)
         ct.addWidget(self.struct_list)
         self.struct_opacity_slider = self._make_slider(0, 100, 50)
         self.struct_opacity_slider.valueChanged.connect(self._on_struct_opacity_changed)
@@ -228,13 +231,134 @@ class CTViewerPanel(BasePanel):
         self.struct_fill_cb.toggled.connect(self._on_struct_fill_toggled)
         ct.addWidget(self.struct_fill_cb)
 
-        # ── Dose (RTDose, display, isodose contours) ────────────────────────
+        # ── Dose (Import → Normalize → Visualize) ───────────────────────────
         _, ds = self._collapsible_section("Dose", sb)
+
+        # ---- Import --------------------------------------------------------
+        _lbl_import = QLabel("Import")
+        _lbl_import.setStyleSheet("font-weight: bold; color: #aaa; margin-top: 2px;")
+        ds.addWidget(_lbl_import)
 
         btn_rtdose = QPushButton("Load RTDose (.dcm)")
         btn_rtdose.clicked.connect(self._on_load_rtdose)
         ds.addWidget(btn_rtdose)
+
         ds.addWidget(self._separator())
+
+        # ---- Normalize -----------------------------------------------------
+        _lbl_norm = QLabel("Normalize")
+        _lbl_norm.setStyleSheet("font-weight: bold; color: #aaa; margin-top: 2px;")
+        ds.addWidget(_lbl_norm)
+
+        ds.addWidget(QLabel("Prescription Dose (Gy)"))
+        self.prescription_dose_spin = QDoubleSpinBox()
+        self.prescription_dose_spin.setRange(0.0, 1.0e6)
+        self.prescription_dose_spin.setDecimals(3)
+        self.prescription_dose_spin.setSingleStep(0.5)
+        self.prescription_dose_spin.setValue(self.prescription_dose)
+        self.prescription_dose_spin.valueChanged.connect(
+            self._on_prescription_dose_changed
+        )
+        ds.addWidget(self.prescription_dose_spin)
+
+        ds.addWidget(QLabel("Target (% of Rx)"))
+        self.ref_target_spin = QDoubleSpinBox()
+        self.ref_target_spin.setRange(0.0, 1000.0)
+        self.ref_target_spin.setDecimals(1)
+        self.ref_target_spin.setSingleStep(1.0)
+        self.ref_target_spin.setSuffix(" %")
+        self.ref_target_spin.setValue(self.ref_target_pct)
+        self.ref_target_spin.setToolTip(
+            "Anchor value as a percentage of Rx (e.g. 95 → D95 = 95 % of Rx)"
+        )
+        self.ref_target_spin.valueChanged.connect(self._on_ref_target_changed)
+        ds.addWidget(self.ref_target_spin)
+
+        ds.addWidget(QLabel("Anchor"))
+        self.ref_anchor_combo = QComboBox()
+        self.ref_anchor_combo.addItems([
+            "Click point",
+            "Structure centroid",
+            "Structure DVH stat",
+        ])
+        self.ref_anchor_combo.currentIndexChanged.connect(
+            self._on_ref_anchor_mode_changed
+        )
+        ds.addWidget(self.ref_anchor_combo)
+
+        # Structure picker (centroid + DVH-stat modes)
+        self._ref_structure_row = QWidget()
+        sr = QVBoxLayout(self._ref_structure_row)
+        sr.setContentsMargins(0, 0, 0, 0)
+        sr.setSpacing(2)
+        sr.addWidget(QLabel("Structure"))
+        self.ref_structure_combo = QComboBox()
+        self.ref_structure_combo.addItem("(none)")
+        self.ref_structure_combo.currentIndexChanged.connect(
+            self._on_ref_structure_changed
+        )
+        sr.addWidget(self.ref_structure_combo)
+        ds.addWidget(self._ref_structure_row)
+
+        # DVH stat picker (DVH-stat mode only)
+        self._ref_dvh_row = QWidget()
+        dr = QVBoxLayout(self._ref_dvh_row)
+        dr.setContentsMargins(0, 0, 0, 0)
+        dr.setSpacing(2)
+        dr.addWidget(QLabel("DVH stat"))
+        self.ref_dvh_stat_combo = QComboBox()
+        self.ref_dvh_stat_combo.addItems([
+            "D5", "D10", "D25", "D50", "D75", "D90", "D95", "D98", "D99", "Mean"
+        ])
+        self.ref_dvh_stat_combo.setCurrentText(self.ref_dvh_stat)
+        self.ref_dvh_stat_combo.currentIndexChanged.connect(
+            self._on_ref_dvh_stat_changed
+        )
+        dr.addWidget(self.ref_dvh_stat_combo)
+        ds.addWidget(self._ref_dvh_row)
+
+        # Click toggle + ROI radius (click + centroid modes)
+        self._ref_click_row_widget = QWidget()
+        cwl = QVBoxLayout(self._ref_click_row_widget)
+        cwl.setContentsMargins(0, 0, 0, 0)
+        cwl.setSpacing(4)
+        self.ref_point_btn = QPushButton("Set / Move Ref Point")
+        self.ref_point_btn.setCheckable(True)
+        self.ref_point_btn.setToolTip(
+            "Toggle ON, then click any MPR view to place or move the "
+            "reference point. Toggle OFF when finished."
+        )
+        self.ref_point_btn.toggled.connect(self._on_ref_point_toggle)
+        cwl.addWidget(self.ref_point_btn)
+        cwl.addWidget(QLabel("ROI Radius"))
+        self.ref_point_radius_spin = QDoubleSpinBox()
+        self.ref_point_radius_spin.setRange(0.1, 20.0)
+        self.ref_point_radius_spin.setDecimals(2)
+        self.ref_point_radius_spin.setSingleStep(0.1)
+        self.ref_point_radius_spin.setSuffix(" mm")
+        self.ref_point_radius_spin.setValue(self.ref_point_radius_mm)
+        self.ref_point_radius_spin.setToolTip(
+            "Sphere radius for ROI averaging (modes: Click, Centroid)"
+        )
+        self.ref_point_radius_spin.valueChanged.connect(
+            self._on_ref_point_radius_changed
+        )
+        cwl.addWidget(self.ref_point_radius_spin)
+        ds.addWidget(self._ref_click_row_widget)
+
+        self.ref_point_lbl = QLabel("Click: not set")
+        self.ref_point_lbl.setWordWrap(True)
+        self.ref_point_lbl.setStyleSheet("color: #888; font-size: 11px;")
+        ds.addWidget(self.ref_point_lbl)
+
+        self._apply_ref_anchor_visibility()
+
+        ds.addWidget(self._separator())
+
+        # ---- Visualize -----------------------------------------------------
+        _lbl_vis = QLabel("Visualize")
+        _lbl_vis.setStyleSheet("font-weight: bold; color: #aaa; margin-top: 2px;")
+        ds.addWidget(_lbl_vis)
 
         # Mutually-exclusive dose display: off, colour wash, or isodose lines.
         ds.addWidget(QLabel("Dose display"))
@@ -295,113 +419,6 @@ class CTViewerPanel(BasePanel):
             self._on_isodose_smooth_changed
         )
         ds.addLayout(self._labeled_slider("Smoothness:", self.isodose_smooth_slider))
-
-        # ── Dose Normalization (own collapsible section) ────────────────────
-        _, dn = self._collapsible_section("Dose Normalization", sb)
-
-        dn.addWidget(QLabel("Prescription Dose (Gy)"))
-        self.prescription_dose_spin = QDoubleSpinBox()
-        self.prescription_dose_spin.setRange(0.0, 1.0e6)
-        self.prescription_dose_spin.setDecimals(3)
-        self.prescription_dose_spin.setSingleStep(0.5)
-        self.prescription_dose_spin.setValue(self.prescription_dose)
-        self.prescription_dose_spin.valueChanged.connect(
-            self._on_prescription_dose_changed
-        )
-        dn.addWidget(self.prescription_dose_spin)
-
-        dn.addWidget(QLabel("Target (% of Rx)"))
-        self.ref_target_spin = QDoubleSpinBox()
-        self.ref_target_spin.setRange(0.0, 1000.0)
-        self.ref_target_spin.setDecimals(1)
-        self.ref_target_spin.setSingleStep(1.0)
-        self.ref_target_spin.setSuffix(" %")
-        self.ref_target_spin.setValue(self.ref_target_pct)
-        self.ref_target_spin.setToolTip(
-            "Anchor value as a percentage of Rx (e.g. 95 → D95 = 95 % of Rx)"
-        )
-        self.ref_target_spin.valueChanged.connect(self._on_ref_target_changed)
-        dn.addWidget(self.ref_target_spin)
-
-        dn.addWidget(QLabel("Anchor"))
-        self.ref_anchor_combo = QComboBox()
-        self.ref_anchor_combo.addItems([
-            "Click point",
-            "Structure centroid",
-            "Structure DVH stat",
-        ])
-        self.ref_anchor_combo.currentIndexChanged.connect(
-            self._on_ref_anchor_mode_changed
-        )
-        dn.addWidget(self.ref_anchor_combo)
-
-        # Structure picker (centroid + DVH-stat modes)
-        self._ref_structure_row = QWidget()
-        sr = QVBoxLayout(self._ref_structure_row)
-        sr.setContentsMargins(0, 0, 0, 0)
-        sr.setSpacing(2)
-        sr.addWidget(QLabel("Structure"))
-        self.ref_structure_combo = QComboBox()
-        self.ref_structure_combo.addItem("(none)")
-        self.ref_structure_combo.currentIndexChanged.connect(
-            self._on_ref_structure_changed
-        )
-        sr.addWidget(self.ref_structure_combo)
-        dn.addWidget(self._ref_structure_row)
-
-        # DVH stat picker (DVH-stat mode only)
-        self._ref_dvh_row = QWidget()
-        dr = QVBoxLayout(self._ref_dvh_row)
-        dr.setContentsMargins(0, 0, 0, 0)
-        dr.setSpacing(2)
-        dr.addWidget(QLabel("DVH stat"))
-        self.ref_dvh_stat_combo = QComboBox()
-        self.ref_dvh_stat_combo.addItems([
-            "D5", "D10", "D25", "D50", "D75", "D90", "D95", "D98", "D99", "Mean"
-        ])
-        self.ref_dvh_stat_combo.setCurrentText(self.ref_dvh_stat)
-        self.ref_dvh_stat_combo.currentIndexChanged.connect(
-            self._on_ref_dvh_stat_changed
-        )
-        dr.addWidget(self.ref_dvh_stat_combo)
-        dn.addWidget(self._ref_dvh_row)
-
-        # Click toggle + ROI radius (click + centroid modes) — own widget so
-        # it can be hidden as a unit. Stacks vertically: button, then radius.
-        self._ref_click_row_widget = QWidget()
-        cwl = QVBoxLayout(self._ref_click_row_widget)
-        cwl.setContentsMargins(0, 0, 0, 0)
-        cwl.setSpacing(4)
-        self.ref_point_btn = QPushButton("Set / Move Ref Point")
-        self.ref_point_btn.setCheckable(True)
-        self.ref_point_btn.setToolTip(
-            "Toggle ON, then click any MPR view to place or move the "
-            "reference point. Toggle OFF when finished."
-        )
-        self.ref_point_btn.toggled.connect(self._on_ref_point_toggle)
-        cwl.addWidget(self.ref_point_btn)
-        cwl.addWidget(QLabel("ROI Radius"))
-        self.ref_point_radius_spin = QDoubleSpinBox()
-        self.ref_point_radius_spin.setRange(0.5, 20.0)
-        self.ref_point_radius_spin.setDecimals(1)
-        self.ref_point_radius_spin.setSingleStep(0.5)
-        self.ref_point_radius_spin.setSuffix(" mm")
-        self.ref_point_radius_spin.setValue(self.ref_point_radius_mm)
-        self.ref_point_radius_spin.setToolTip(
-            "Sphere radius for ROI averaging (modes: Click, Centroid)"
-        )
-        self.ref_point_radius_spin.valueChanged.connect(
-            self._on_ref_point_radius_changed
-        )
-        cwl.addWidget(self.ref_point_radius_spin)
-        dn.addWidget(self._ref_click_row_widget)
-
-        self.ref_point_lbl = QLabel("Click: not set")
-        self.ref_point_lbl.setWordWrap(True)
-        self.ref_point_lbl.setStyleSheet("color: #888; font-size: 11px;")
-        dn.addWidget(self.ref_point_lbl)
-
-        self._apply_ref_anchor_visibility()
 
         sb.addStretch()
 
@@ -1059,6 +1076,7 @@ class CTViewerPanel(BasePanel):
         utils.update_rulers(d["bottom_axis"], d["left_axis"], bounds)
         self._update_crosshairs()
         self._update_rt_overlays(view)
+        self._update_ref_point_marker_visibility()
         self.render_window.Render()
 
     def _on_key_press(self, _obj, _event):
@@ -1224,6 +1242,7 @@ class CTViewerPanel(BasePanel):
         self._sync_slice_plane(view_name)
         self._update_crosshairs()
         self._update_rt_overlays(view_name)
+        self._update_ref_point_marker_visibility()
         self.render_window.Render()
 
     def _slider_for_view(self, view_name):
@@ -1354,6 +1373,8 @@ class CTViewerPanel(BasePanel):
                             ren.RemoveActor(ov[key])
         self.structures.clear()
         self.rtstruct_path = None
+        self._rtdose_path = None
+        self._nifti_seg_path = None
         for view_name, actor in self.dose_actors.items():
             ren = self._ren_map.get(view_name)
             if ren:
@@ -1610,6 +1631,10 @@ class CTViewerPanel(BasePanel):
             if ov:
                 ov["reslice"].SetOutputSpacing(*sp)
 
+    def _on_struct_item_clicked(self, item):
+        new_state = Qt.Unchecked if item.checkState() == Qt.Checked else Qt.Checked
+        item.setCheckState(new_state)
+
     def _on_struct_item_changed(self, item):
         name = item.text()
         if name not in self.structures:
@@ -1702,6 +1727,7 @@ class CTViewerPanel(BasePanel):
             return
 
         self._add_structures_to_list(new_structures)
+        self._nifti_seg_path = path
         self.render_window.Render()
         self.app.home_panel.refresh_status()
         self.app.statusBar().showMessage(f"Loaded {len(new_structures)} label(s) from {path}")
@@ -1773,6 +1799,7 @@ class CTViewerPanel(BasePanel):
         # Default to colour wash on dose load — user can switch to isodose
         # via the "Dose display" combo.
         self.dose_display_combo.blockSignals(True)
+        self._rtdose_path = path
         self.dose_display_combo.setCurrentIndex(1)
         self.dose_display_combo.blockSignals(False)
         self._on_dose_display_changed(1)
@@ -2289,13 +2316,22 @@ class CTViewerPanel(BasePanel):
         return float(sub[mask].mean()), int(mask.sum())
 
     def _place_ref_point_marker(self):
-        """Render a translucent yellow sphere at ref_point_world in all 4 views."""
+        """Render a yellow sphere at ref_point_world in the 3D view, and
+        per-slice ring markers in each MPR view using reslice-output coords."""
+        # Clear old 3D sphere
         if self.ref_point_actor is not None:
-            for ren in self._all_renderers():
-                ren.RemoveActor(self.ref_point_actor)
+            self.ren_3d.RemoveActor(self.ref_point_actor)
             self.ref_point_actor = None
+        # Clear old per-MPR ring actors
+        for name in ("Axial", "Coronal", "Sagittal"):
+            d = self.views.get(name)
+            if d and d.get("ref_point_actor_2d") is not None:
+                d["renderer"].RemoveActor(d["ref_point_actor_2d"])
+                d["ref_point_actor_2d"] = None
         if self.ref_point_world is None:
             return
+
+        # 3D world-space sphere
         src = vtk.vtkSphereSource()
         src.SetRadius(self.ref_point_radius_mm)
         src.SetCenter(*self.ref_point_world)
@@ -2308,8 +2344,59 @@ class CTViewerPanel(BasePanel):
         actor.GetProperty().SetColor(1.0, 1.0, 0.0)
         actor.GetProperty().SetOpacity(0.55)
         self.ref_point_actor = actor
-        for ren in self._all_renderers():
-            ren.AddActor(actor)
+        self.ren_3d.AddActor(actor)
+
+        # Per-MPR ring markers in reslice-output coords so they render
+        # correctly regardless of view orientation or flip.
+        wx, wy, wz = self.ref_point_world
+        r = self.ref_point_radius_mm
+        for name in ("Axial", "Coronal", "Sagittal"):
+            d = self.views.get(name)
+            if d is None:
+                continue
+            reslice = d["reslice"]
+            axes = reslice.GetResliceAxes()
+            if axes is None:
+                continue
+            inv = vtk.vtkMatrix4x4()
+            vtk.vtkMatrix4x4.Invert(axes, inv)
+            out_h = [0.0, 0.0, 0.0, 1.0]
+            inv.MultiplyPoint([wx, wy, wz, 1.0], out_h)
+            out_x, out_y = out_h[0], out_h[1]
+
+            disk = vtk.vtkRegularPolygonSource()
+            disk.SetNumberOfSides(40)
+            disk.SetRadius(r)
+            disk.SetCenter(out_x, out_y, 0.0)
+            disk.GeneratePolygonOff()
+            m = vtk.vtkPolyDataMapper()
+            m.SetInputConnection(disk.GetOutputPort())
+            a = vtk.vtkActor()
+            a.SetMapper(m)
+            a.GetProperty().SetColor(1.0, 1.0, 0.0)
+            a.GetProperty().SetLineWidth(2.0)
+            a.GetProperty().SetOpacity(0.9)
+            d["ref_point_actor_2d"] = a
+            d["renderer"].AddActor(a)
+
+        self._update_ref_point_marker_visibility()
+
+    def _update_ref_point_marker_visibility(self):
+        """Show/hide per-MPR ref-point rings based on whether the ref point
+        falls within ±½ voxel of the current slice plane."""
+        if self.ref_point_world is None:
+            return
+        wx, wy, wz = self.ref_point_world
+        world = (wx, wy, wz)
+        for name in ("Axial", "Coronal", "Sagittal"):
+            d = self.views.get(name)
+            if d is None or d.get("ref_point_actor_2d") is None:
+                continue
+            axis = d.get("axis", 2)
+            plane_origin = d["reslice"].GetResliceAxesOrigin()
+            sp = d["spacing"] if d.get("spacing") else 1.0
+            visible = abs(world[axis] - plane_origin[axis]) <= abs(sp) * 0.5
+            d["ref_point_actor_2d"].SetVisibility(visible)
 
     # ── Mode-dispatch & param-change handlers ────────────────────────────
 

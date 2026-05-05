@@ -1,0 +1,55 @@
+title: MousePhantomCT_test1
+saved_at: '2026-05-05T09:34:49'
+files:
+  ct: /Users/joeys/Desktop/FLASH_orient/data/MousePhantomCT
+  nifti_seg: /Users/joeys/Desktop/FLASH_orient/data/testContours.nii.gz
+  rtdose: /Users/joeys/Desktop/FLASH_orient/data/dose_20260504_155516.dcm
+ct:
+  wl_window: 1866
+  wl_level: -67
+  slice_axial: 110
+  slice_coronal: 256
+  slice_sagittal: 256
+  iso_3d: 800
+  opacity_3d: 20
+  show_rulers: true
+structures:
+  opacity_pct: 50
+  fill: true
+  visibility:
+    testContours_L1: true
+    testContours_L2: true
+dose:
+  display: Color wash
+  opacity_pct: 40
+  scale: 1.0
+  isodose_levels: 20, 50, 80, 95, 100, 110
+  isodose_body: (none)
+  isodose_width: 4
+  isodose_smooth: 10
+normalization:
+  prescription_dose: 2.0
+  target_pct: 100.0
+  anchor_mode: click
+  structure: (none)
+  dvh_stat: D95
+  ref_point_world: null
+  roi_radius_mm: 2.0
+collimator:
+  roi: testContours_L1
+  margin: 0.0
+  simplify: None
+  tolerance: 1.0
+  hull: true
+  push_cax: true
+mc:
+  beam_source: param
+  parameter_file: /Users/joeys/Desktop/FLASH_orient/data/beam_model_aperture.txt
+  phsp_file: ''
+  template_file: /Users/joeys/Desktop/FLASH_orient/data/topas_templates/phsp_template_default.txt
+  histories: 1000000
+dvh:
+  dose_axis: 0
+  vol_axis: 0
+  dvh_type: 0
+  visibility: {}

@@ -140,6 +140,7 @@ class MainWindow(QMainWindow):
         self.resize(1400, 900)
 
         self.recents = RecentFilesManager(max_items=10)
+        self._current_study_path = None   # set after save or load; enables quick re-save
 
         self._build_ui()
         self._build_menubar()
@@ -223,6 +224,26 @@ class MainWindow(QMainWindow):
 
         file_menu.addSeparator()
 
+        act = QAction("Save Study", self)
+        act.setShortcut(QKeySequence("Ctrl+Shift+W"))
+        act.triggered.connect(self._on_save_study)
+        file_menu.addAction(act)
+
+        act = QAction("Save Study As…", self)
+        act.triggered.connect(self._on_save_study_as)
+        file_menu.addAction(act)
+
+        act = QAction("Open Study…", self)
+        act.setShortcut(QKeySequence("Ctrl+Shift+O"))
+        act.triggered.connect(self._on_open_study)
+        file_menu.addAction(act)
+
+        act = QAction("Set Studies Folder…", self)
+        act.triggered.connect(self._on_set_studies_folder)
+        file_menu.addAction(act)
+
+        file_menu.addSeparator()
+
         act = QAction("Quit", self)
         act.setShortcut(QKeySequence("Ctrl+Q"))
         act.triggered.connect(self.close)
@@ -275,6 +296,86 @@ class MainWindow(QMainWindow):
         if key in self._tab_index:
             self.tabs.setCurrentIndex(self._tab_index[key])
             QApplication.processEvents()
+
+    # ------------------------------------------------------------------
+    # Study save / open
+    # ------------------------------------------------------------------
+
+    def _on_save_study(self):
+        """Quick save — overwrites the current study file if one is open,
+        otherwise falls through to Save As to pick a title first."""
+        from PySide6.QtWidgets import QMessageBox
+        import session as _session
+
+        if not getattr(self.ct_panel, "image", None):
+            QMessageBox.information(self, "Save Study", "Load a CT scan first.")
+            return
+
+        if self._current_study_path:
+            try:
+                from pathlib import Path
+                import yaml, re
+                title = (yaml.safe_load(Path(self._current_study_path).read_text()) or {}).get(
+                    "title", Path(self._current_study_path).stem
+                )
+                _session.save_study(title, self)
+                self.statusBar().showMessage(f"Study saved: {self._current_study_path}")
+            except Exception as exc:
+                QMessageBox.critical(self, "Save Study", f"Could not save study:\n{exc}")
+        else:
+            self._on_save_study_as()
+
+    def _on_save_study_as(self):
+        """Save study with a new title — always prompts."""
+        from pathlib import Path
+        from PySide6.QtWidgets import QInputDialog, QMessageBox
+        import session as _session
+
+        ct = self.ct_panel
+        if not getattr(ct, "image", None):
+            QMessageBox.information(self, "Save Study", "Load a CT scan first.")
+            return
+
+        default_title = Path(ct.dicom_series_path).name if getattr(ct, "dicom_series_path", None) else ""
+        title, ok = QInputDialog.getText(self, "Save Study As", "Study title:", text=default_title)
+        if not ok or not title.strip():
+            return
+
+        try:
+            out = _session.save_study(title.strip(), self)
+            self._current_study_path = str(out)
+            self.setWindowTitle(f"FLASH TPS — {title.strip()}")
+            self.statusBar().showMessage(f"Study saved: {out}")
+        except Exception as exc:
+            QMessageBox.critical(self, "Save Study", f"Could not save study:\n{exc}")
+
+    def _on_open_study(self):
+        from PySide6.QtWidgets import QFileDialog
+        import session as _session
+
+        studies_dir = str(_session.get_studies_dir())
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Open Study", studies_dir, "Study files (*.yaml);;All files (*)"
+        )
+        if not path:
+            return
+        try:
+            _session.load_study(path, self)
+            self._current_study_path = path
+        except Exception as exc:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.critical(self, "Open Study", f"Could not load study:\n{exc}")
+
+    def _on_set_studies_folder(self):
+        from PySide6.QtWidgets import QFileDialog
+        import session as _session
+
+        current = str(_session.get_studies_dir())
+        chosen = QFileDialog.getExistingDirectory(self, "Set Studies Folder", current)
+        if not chosen:
+            return
+        _session.set_studies_dir(chosen)
+        self.statusBar().showMessage(f"Studies folder: {chosen}")
 
     # ------------------------------------------------------------------
     # Lifecycle

@@ -11,6 +11,9 @@ rt-utils>=1.2
 # DVH panel — dose-volume histogram plotting
 matplotlib>=3.7
 
+# Study save / load
+pyyaml>=6.0
+
 # Optional — used by the Collimator (CC) panel for polygon post-processing.
 # The panel works without these; missing options are simply unavailable
 # (you'll see a warning in the summary line).

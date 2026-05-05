@@ -93,10 +93,11 @@ class HomePanel(BasePanel):
         actions = QHBoxLayout()
         actions.setSpacing(8)
         for text, slot in (
-            ("Load Recent Session", self._load_recent_session),
-            ("Load CT…",            self._load_ct),
-            ("Load Dose…",          self._load_dose),
-            ("Load RTSTRUCT…",      self._load_rtstruct),
+            ("Save Study…",  self._save_study),
+            ("Open Study…",  self._open_study),
+            ("Load CT…",     self._load_ct),
+            ("Load Dose…",   self._load_dose),
+            ("Load RTSTRUCT…", self._load_rtstruct),
         ):
             b = QPushButton(text)
             b.clicked.connect(slot)
@@ -180,27 +181,11 @@ class HomePanel(BasePanel):
 
     # ── Quick action slots ──────────────────────────────────────────────
 
-    def _load_recent_session(self):
-        ct_entries = self.app.recents.get("ct")
-        if not ct_entries:
-            QMessageBox.information(self, "No recent session", "No recent CT files found.")
-            return
-        ct = self.app.ct_panel
-        # Navigate first so the CT panel lays out before any rendering.
-        self.app.navigate_to("ct")
-        ct._load_path(ct_entries[0])
+    def _save_study(self):
+        self.app._on_save_study()   # quick-save if study is open, else prompts
 
-        rt_entries = self.app.recents.get("rtstruct")
-        if rt_entries:
-            path = rt_entries[0]
-            if path.endswith((".nii", ".nii.gz")):
-                ct._on_load_nifti_seg_path(path)
-            else:
-                ct._on_load_rtstruct_path(path)
-
-        dose_entries = self.app.recents.get("dose")
-        if dose_entries:
-            ct._on_load_rtdose_path(dose_entries[0])
+    def _open_study(self):
+        self.app._on_open_study()
 
     def _load_ct(self):
         self.app.activateWindow()

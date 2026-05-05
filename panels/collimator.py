@@ -200,13 +200,13 @@ class BEVPreview(QWidget):
 
         # polygon
         poly = QPolygonF([to_pixel(x, y) for x, y in self._points])
-        p.setPen(QPen(QColor(120, 220, 255), 2))
-        p.setBrush(QBrush(QColor(120, 220, 255, 60)))
+        p.setPen(QPen(QColor(255, 215, 0), 2))
+        p.setBrush(QBrush(QColor(255, 215, 0, 60)))
         p.drawPolygon(poly)
 
         # vertices
         p.setPen(Qt.NoPen)
-        p.setBrush(QBrush(QColor(200, 240, 255)))
+        p.setBrush(QBrush(QColor(255, 240, 100)))
         for x, y in self._points:
             pt = to_pixel(x, y)
             p.drawEllipse(pt, 2.5, 2.5)
@@ -351,7 +351,8 @@ def cross_section_polygon_from_mask(vtk_mask, proj_axis_ijk):
             adj[a].append(b)
             adj[b].append(a)
 
-    # Walk adjacency to find closed loops; keep the largest by polygon area.
+    # Walk adjacency to find all closed loops; keep all of them so disjoint
+    # structures (e.g. bilateral organs) are fully represented.
     visited: set[int] = set()
     loops: list[list[int]] = []
     for start in range(n_pts):
@@ -372,23 +373,18 @@ def cross_section_polygon_from_mask(vtk_mask, proj_axis_ijk):
     if not loops:
         return []
 
-    def loop_area(loop):
-        xy = np.array([pts[i][:2] for i in loop])
-        x, y = xy[:, 0], xy[:, 1]
-        return abs(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))) * 0.5
-
-    best_loop = max(loops, key=loop_area)
-
-    # Reconstruct 3D image-world coords for each loop point.
+    # Reconstruct 3D image-world coords for ALL loop points (disjoint regions
+    # are all included; downstream convex-hull / margin handles the union).
     base = best_idx * spacing[proj_axis_ijk]
     out = []
-    for i in best_loop:
-        x_mm, y_mm, _ = pts[i]
-        offset = np.zeros(3)
-        offset[proj_axis_ijk] = base
-        offset[cols_ijk] = x_mm
-        offset[rows_ijk] = y_mm
-        out.append(tuple((origin + offset).tolist()))
+    for loop in loops:
+        for i in loop:
+            x_mm, y_mm, _ = pts[i]
+            offset = np.zeros(3)
+            offset[proj_axis_ijk] = base
+            offset[cols_ijk] = x_mm
+            offset[rows_ijk] = y_mm
+            out.append(tuple((origin + offset).tolist()))
     return out
 
 
@@ -462,17 +458,6 @@ class CollimatorPanel(BasePanel):
         sb = QVBoxLayout(sidebar_inner)
         sb.setContentsMargins(8, 8, 8, 8)
 
-        btn_use_ct = QPushButton("Use CT structures")
-        btn_use_ct.clicked.connect(self._on_use_ct_structures)
-        sb.addWidget(btn_use_ct)
-        btn_browse = QPushButton("Browse RTStruct…")
-        btn_browse.clicked.connect(self._on_browse_rtstruct)
-        sb.addWidget(btn_browse)
-
-        self.path_edit = QLineEdit()
-        self.path_edit.setReadOnly(True)
-        self.path_edit.setPlaceholderText("No ROIs loaded")
-        sb.addWidget(self.path_edit)
         sb.addWidget(self._separator())
 
         sb.addWidget(QLabel("ROI"))
@@ -482,18 +467,6 @@ class CollimatorPanel(BasePanel):
         sb.addWidget(self._separator())
 
         _, ap = self._collapsible_section("Aperture", sb)
-        margin_row = QHBoxLayout()
-        margin_row.addWidget(QLabel("Margin:"))
-        self.margin_spin = QDoubleSpinBox()
-        self.margin_spin.setRange(0.0, 50.0)
-        self.margin_spin.setSingleStep(0.5)
-        self.margin_spin.setDecimals(1)
-        self.margin_spin.setValue(0.0)
-        self.margin_spin.setSuffix(" mm")
-        margin_row.addWidget(self.margin_spin)
-        margin_row.addStretch()
-        ap.addLayout(margin_row)
-
         simp_row = QHBoxLayout()
         simp_row.addWidget(QLabel("Simplify:"))
         self.simplify_combo = QComboBox()
@@ -518,6 +491,18 @@ class CollimatorPanel(BasePanel):
         self.hull_cb = QCheckBox("Apply convex hull")
         self.hull_cb.setChecked(True)
         ap.addWidget(self.hull_cb)
+
+        margin_row = QHBoxLayout()
+        margin_row.addWidget(QLabel("Margin:"))
+        self.margin_spin = QDoubleSpinBox()
+        self.margin_spin.setRange(0.0, 50.0)
+        self.margin_spin.setSingleStep(0.5)
+        self.margin_spin.setDecimals(1)
+        self.margin_spin.setValue(0.0)
+        self.margin_spin.setSuffix(" mm")
+        margin_row.addWidget(self.margin_spin)
+        margin_row.addStretch()
+        ap.addLayout(margin_row)
 
         # Aperture polygon is always centred on the ROI centroid (so the
         # exported (0,0) is the beam-eye CAX). The corresponding offset of
@@ -704,7 +689,6 @@ class CollimatorPanel(BasePanel):
         self.bev_contours = contours
         self.roi_display_names = list(contours.keys())
 
-        self.path_edit.setText(descriptor)
         self.roi_combo.blockSignals(True)
         self.roi_combo.clear()
         self.roi_combo.addItems(self.roi_display_names)
@@ -740,7 +724,7 @@ class CollimatorPanel(BasePanel):
         if not self.bev_contours:
             QMessageBox.warning(
                 self, "No ROIs",
-                "No ROIs loaded. Click 'Use CT structures' or 'Browse RTStruct…' first.",
+                "No ROIs loaded. Load an RTStruct or NIfTI segmentation in the CT tab first.",
             )
             return
         idx = self.roi_combo.currentIndex()
@@ -767,7 +751,7 @@ class CollimatorPanel(BasePanel):
             )
             n_source_pts = len(pts_3d)
             origin_text = (
-                f"largest A/P cross-section: {n_source_pts} contour points"
+                f"A/P cross-section (all regions): {n_source_pts} contour points"
             )
         else:
             # RTStruct browse: pick the source plane with the most points
