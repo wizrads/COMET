@@ -1,21 +1,25 @@
 # FLASH TPS — conda environment
 # Create with:  conda env create -f environment.yml
 # Activate:     conda activate flash-tps
+#
+# IMPORTANT — DO NOT install vtk / qt / pyside* via conda.
+# conda-forge's `vtk` pulls in `qt6-main` as a transitive dep, which
+# ends up coexisting with PySide6's bundled Qt frameworks in the same
+# process. On macOS (especially Apple Silicon) this triggers
+# duplicate Objective-C class registrations like:
+#   "Class QT_ROOT_LEVEL_POOL__... is implemented in both
+#    .../PySide6/Qt/lib/QtCore.framework/.../QtCore and
+#    .../envs/flash-tps/lib/libQt6Core.6.11.0.dylib"
+# followed by "Could not load the Qt platform plugin 'cocoa'" and an
+# abort. The cleanest cross-platform fix is to let conda provide only
+# Python + pip, and install everything else from PyPI (where the wheels
+# are self-contained and known to coexist with PySide6).
 
 name: flash-tps
 channels:
   - conda-forge
 dependencies:
-  - python>=3.10,<3.13
-  - numpy>=1.24
-  - pydicom>=2.4
-  - vtk>=9.2
-  # Optional — used by the Collimator (CC) panel for polygon post-processing.
-  # Safe to remove if you don't need convex hull / RDP / Visvalingam-Whyatt.
-  - scipy>=1.10
+  - python=3.12.2
   - pip
   - pip:
-      - PySide6>=6.5
-      - rt-utils>=1.2
-      - rdp>=0.8
-      - simplification>=0.7
+      - -r requirements.txt
