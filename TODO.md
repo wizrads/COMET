@@ -2,8 +2,8 @@
 
 Consolidated checklist of user-side items from the most recent work
 (Reference Point + Dose Normalization, sidebar cleanup, isodose legend,
-linked MPR zoom, camera-angle readout, stuck-flag fix). Detailed
-follow-ups for each feature live in the per-feature sections below.
+linked MPR zoom, camera-angle readout, stuck-flag fix, UHDR/dose-rate map).
+Detailed follow-ups for each feature live in the per-feature sections below.
 
 ## Decisions you need to make
 
@@ -411,3 +411,108 @@ need your attention:
 - [ ] Update [CLAUDE.md](CLAUDE.md) "Monte Carlo panel" with the new
       Collimator/Aperture group: two sources, the six premade entries,
       and the pre-negated X convention.
+
+---
+
+# TODO — UHDR / Dose Rate Map follow-ups
+
+The DRVH panel and dose-rate CT display are implemented in
+[panels/dvh.py](panels/dvh.py) and [panels/ct_viewer.py](panels/ct_viewer.py).
+
+## Formulas implemented — verify against your data
+
+### Mean Dose Rate (MDR) — primary UHDR metric
+
+```
+T_total = (N_p − 1) / PRF + τ          [seconds]
+MDR(x)  = D(x) / T_total               [Gy/s per voxel]
+```
+
+- Reference: Farr et al. 2022, Med. Phys., doi:10.1002/mp.15659 (PMC9544515)
+- **UHDR threshold**: MDR ≥ 40 Gy/s (consensus; see also Montay-Gruel 2021)
+- **Single-pulse case** (N_p = 1): T_total = τ, so MDR = DPP / τ = IDR ✓
+
+### Instantaneous Dose Rate (IDR) — reported in status label only
+
+```
+DPP(x) = D(x) / N_p                    [Gy per pulse per voxel]
+IDR(x) = DPP(x) / τ                    [Gy/s; typically kGy/s range]
+```
+
+IDR is NOT used for UHDR classification — MDR is. IDR is shown in the
+DRVH status label for reference.
+
+### Isodose contour basis in dose-rate mode
+
+```
+Rx_DR = prescription_dose / T_total    [Gy/s]
+```
+
+Contour levels (e.g. 95 %) are expressed as % of Rx_DR, so `95 % — X Gy/s`
+means "voxels receiving 95 % of the prescribed dose rate".
+
+## Units used throughout — confirm these match your workflow
+
+| Parameter | Unit | Widget | Default | Typical range |
+|-----------|------|--------|---------|---------------|
+| PRF | Hz | `_prf_spin` | 10 Hz | 5–200 Hz |
+| Pulse duration τ | **µs** | `_pulse_us_spin` | 3.0 µs | 0.5–4 µs |
+| No. pulses N_p | — | `_n_pulses_spin` | 1 | 1–1000s |
+| UHDR threshold | Gy/s | `_uhdr_spin` | 40 Gy/s | 40 Gy/s (consensus) |
+| MDR per voxel | Gy/s | computed | — | 0–600 Gy/s |
+| V_UHDR | % | metrics table | — | 0–100 % |
+
+- [ ] **Confirm τ = 3 µs default** matches your LINAC (Mobetron: 0.5–4 µs,
+      typical 3 µs; eRT6: similar).
+- [ ] **Confirm PRF default** of 10 Hz is appropriate (Mobetron: 5–90 Hz).
+- [ ] **Confirm UHDR threshold** of 40 Gy/s. Some groups use 100 Gy/s
+      or site-specific thresholds — the `_uhdr_spin` is user-adjustable.
+
+## Smoke tests
+
+- [ ] **DRVH computation.** Load CT + RTDose + RTStruct, compute DVH, then
+      set PRF=100 Hz, τ=3 µs, N_p=1. Click "Compute DRVH".
+  - T_total should = (1-1)/100 + 3e-6 = 3 µs = 3×10⁻⁶ s.
+  - MDR = dose / 3e-6. For a 2 Gy voxel: MDR = 666,667 Gy/s.
+  - V_UHDR should be near 100 % for any dose-loaded structure.
+  - Status label should show `τ 3.00 µs`.
+- [ ] **Multi-pulse check.** Set PRF=100, τ=3 µs, N_p=10.
+  - T_total = 9/100 + 3e-6 ≈ 0.09 s.
+  - MDR = dose / 0.09. For 2 Gy: MDR ≈ 22.2 Gy/s (below UHDR).
+  - V_UHDR should drop to near 0 % for typical phantom doses.
+- [ ] **Dose Rate – Wash display.** Select "Dose Rate – Wash" in CT viewer
+      dose combo. Confirm color wash reflects dose rate values (Gy/s), not
+      dose (Gy). Switching back to "Color wash" should restore Gy values.
+- [ ] **Dose Rate – Isodose display.** Select "Dose Rate – Isodose".
+  - Legend header should read `Dose Rate (% of Rx DR)`.
+  - Each entry should read `XX % — YYY.YY Gy/s`.
+  - Contour positions should differ from the dose isodose contours.
+- [ ] **PDF export includes DRVH page.** After computing DRVH, click
+      "Export PDF…". Open the PDF — page 1 = DVH, page 2 = DRVH with
+      UHDR threshold line and shaded region, correct `Gy/s` axis labels,
+      and `V_UHDR` in legend.
+
+## Known limitations / open questions
+
+- [ ] **Spatial dose rate heterogeneity.** The current model assumes the
+      entire dose distribution is delivered in the same T_total. In reality,
+      scanning or moving fields have position-dependent delivery times — not
+      relevant for broad-beam electron FLASH but worth noting for future work.
+- [ ] **IDR not histogrammed.** IDR values are computed per-structure mean
+      only (shown in status label). If you need a per-voxel IDR distribution,
+      a separate IDRVH would be needed. Low priority for electron FLASH where
+      MDR is the primary metric.
+- [ ] **DPP not displayed per-voxel.** Dose per pulse is shown as a mean in
+      the status label. Per-voxel DPP distribution follows the same spatial
+      pattern as dose (DPP = dose / N_p), so no separate panel is needed.
+- [ ] **Session save/load.** DRVH beam parameters (PRF, τ, N_p, threshold)
+      are NOT currently saved in study YAML files. Add to `session.py`
+      `save_study` / `load_study` if you want these to persist across sessions.
+
+## Documentation
+
+- [ ] Add a "DRVH / Dose Rate" section to [CLAUDE.md](CLAUDE.md) describing
+      the MDR formula, the beam parameter inputs, and the two CT display modes.
+- [ ] Add the UHDR threshold reference (Favaudon 2014, Vozenin 2019) to any
+      in-app tooltip or help text so collaborators understand where 40 Gy/s
+      comes from.

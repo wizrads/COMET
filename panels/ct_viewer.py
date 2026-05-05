@@ -30,7 +30,7 @@ from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
 from vtkmodules.util.numpy_support import numpy_to_vtk
 
 import utils
-from panels.base import BasePanel
+from panels.base import BasePanel, NoScrollDoubleSpinBox
 
 WINDOWING_PRESETS = {
     "Soft Tissue": (40, 400),
@@ -68,6 +68,15 @@ class CTViewerPanel(BasePanel):
         (0.50, (0.0, 1.0, 1.0)),
         (0.20, (0.0, 0.0, 1.0)),
     ]
+    # Absolute Gy/s contour levels for dose-rate iso mode.
+    # 40 Gy/s = FLASH threshold; colors match the two-zone LUT.
+    _ISODOSE_DR_DEFAULTS = [
+        (10,  (0.10, 0.10, 0.80)),   # deep blue  (sub-FLASH)
+        (40,  (0.00, 0.80, 0.20)),   # green      (FLASH threshold)
+        (100, (1.00, 1.00, 0.00)),   # yellow
+        (200, (1.00, 0.40, 0.00)),   # orange
+        (400, (1.00, 0.00, 0.50)),   # magenta
+    ]
 
     # ------------------------------------------------------------------
     # Build
@@ -90,6 +99,7 @@ class CTViewerPanel(BasePanel):
         self.rtstruct_path = None
         self._rtdose_path = None
         self._nifti_seg_path = None
+        self._dose_rate_Ttotal = None   # set by DVH panel when DRVH is computed
         self._rtstruct_ds = None              # retained pydicom RTSTRUCT Dataset (DVH input)
         self._dose_ds = None                  # retained pydicom RTDose Dataset (DVH input)
         self.dose_image = None
@@ -102,6 +112,7 @@ class CTViewerPanel(BasePanel):
         # optional body-mask reslice that clips contours to inside a chosen
         # structure. Both are user-editable through the right sidebar.
         self._isodose_levels = list(self._ISODOSE_LEVELS)
+        self._isodose_dr_levels = list(self._ISODOSE_DR_DEFAULTS)
         self._isodose_body_name: str | None = None
         self._isodose_body_reslices: dict = {}
 
@@ -251,23 +262,25 @@ class CTViewerPanel(BasePanel):
         ds.addWidget(_lbl_norm)
 
         ds.addWidget(QLabel("Prescription Dose (Gy)"))
-        self.prescription_dose_spin = QDoubleSpinBox()
+        self.prescription_dose_spin = NoScrollDoubleSpinBox()
         self.prescription_dose_spin.setRange(0.0, 1.0e6)
         self.prescription_dose_spin.setDecimals(3)
         self.prescription_dose_spin.setSingleStep(0.5)
         self.prescription_dose_spin.setValue(self.prescription_dose)
+        self.prescription_dose_spin.setMaximumWidth(130)
         self.prescription_dose_spin.valueChanged.connect(
             self._on_prescription_dose_changed
         )
         ds.addWidget(self.prescription_dose_spin)
 
         ds.addWidget(QLabel("Target (% of Rx)"))
-        self.ref_target_spin = QDoubleSpinBox()
+        self.ref_target_spin = NoScrollDoubleSpinBox()
         self.ref_target_spin.setRange(0.0, 1000.0)
         self.ref_target_spin.setDecimals(1)
         self.ref_target_spin.setSingleStep(1.0)
         self.ref_target_spin.setSuffix(" %")
         self.ref_target_spin.setValue(self.ref_target_pct)
+        self.ref_target_spin.setMaximumWidth(130)
         self.ref_target_spin.setToolTip(
             "Anchor value as a percentage of Rx (e.g. 95 → D95 = 95 % of Rx)"
         )
@@ -331,11 +344,12 @@ class CTViewerPanel(BasePanel):
         self.ref_point_btn.toggled.connect(self._on_ref_point_toggle)
         cwl.addWidget(self.ref_point_btn)
         cwl.addWidget(QLabel("ROI Radius"))
-        self.ref_point_radius_spin = QDoubleSpinBox()
+        self.ref_point_radius_spin = NoScrollDoubleSpinBox()
         self.ref_point_radius_spin.setRange(0.1, 20.0)
         self.ref_point_radius_spin.setDecimals(2)
         self.ref_point_radius_spin.setSingleStep(0.1)
         self.ref_point_radius_spin.setSuffix(" mm")
+        self.ref_point_radius_spin.setMaximumWidth(130)
         self.ref_point_radius_spin.setValue(self.ref_point_radius_mm)
         self.ref_point_radius_spin.setToolTip(
             "Sphere radius for ROI averaging (modes: Click, Centroid)"
@@ -351,6 +365,15 @@ class CTViewerPanel(BasePanel):
         self.ref_point_lbl.setStyleSheet("color: #888; font-size: 11px;")
         ds.addWidget(self.ref_point_lbl)
 
+        self._btn_normalize = QPushButton("Normalize")
+        self._btn_normalize.setEnabled(False)
+        self._btn_normalize.setToolTip(
+            "Apply normalization: compute scale factor from the current "
+            "anchor value and update the dose display."
+        )
+        self._btn_normalize.clicked.connect(self._update_ref_point_dose)
+        ds.addWidget(self._btn_normalize)
+
         self._apply_ref_anchor_visibility()
 
         ds.addWidget(self._separator())
@@ -363,7 +386,10 @@ class CTViewerPanel(BasePanel):
         # Mutually-exclusive dose display: off, colour wash, or isodose lines.
         ds.addWidget(QLabel("Dose display"))
         self.dose_display_combo = QComboBox()
-        self.dose_display_combo.addItems(["Off", "Color wash", "Isodose contours"])
+        self.dose_display_combo.addItems([
+            "Off", "Color wash", "Isodose contours",
+            "Dose Rate – Wash", "Dose Rate – Isodose",
+        ])
         self.dose_display_combo.currentIndexChanged.connect(
             self._on_dose_display_changed
         )
@@ -373,17 +399,20 @@ class CTViewerPanel(BasePanel):
         self.dose_opacity_slider.valueChanged.connect(self._on_dose_opacity_changed)
         ds.addLayout(self._labeled_slider("Opacity %:", self.dose_opacity_slider))
 
-        ds.addWidget(QLabel("Dose Scale (×)"))
-        self.dose_scale_spin = QDoubleSpinBox()
+        self._dose_scale_lbl = QLabel("Dose Scale (×)")
+        ds.addWidget(self._dose_scale_lbl)
+        self.dose_scale_spin = NoScrollDoubleSpinBox()
         self.dose_scale_spin.setRange(0.0, 1.0e9)
         self.dose_scale_spin.setDecimals(3)
         self.dose_scale_spin.setSingleStep(1.0)
         self.dose_scale_spin.setValue(1.0)
+        self.dose_scale_spin.setMaximumWidth(130)
         self.dose_scale_spin.valueChanged.connect(self._on_dose_scale_changed)
         ds.addWidget(self.dose_scale_spin)
 
         ds.addWidget(self._separator())
-        ds.addWidget(QLabel("Isodose Levels (% of max)"))
+        self._isodose_label = QLabel("Isodose Levels (% of max)")
+        ds.addWidget(self._isodose_label)
         self.isodose_levels_edit = QLineEdit("20, 50, 80, 95, 100, 110")
         self.isodose_levels_edit.setToolTip(
             "Comma-separated list of isodose levels as percentages of the "
@@ -969,37 +998,7 @@ class CTViewerPanel(BasePanel):
         self._abort_event(event)
 
     def _on_interaction_end(self, obj, event):
-        """After a zoom/pan interaction on an MPR view, propagate the
-        ParallelScale (i.e. the zoom level) to the other 2 MPR cameras
-        so all three slice planes stay in lockstep. The 3D view is
-        excluded — it uses perspective projection and its own camera."""
-        if not self.views:
-            return
-        ren = self.iren.FindPokedRenderer(*self.iren.GetEventPosition())
-        src_name = None
-        for name, d in self.views.items():
-            if d.get("renderer") is ren:
-                src_name = name
-                break
-        if src_name is None:
-            return
-        src_cam = ren.GetActiveCamera()
-        if not src_cam.GetParallelProjection():
-            return
-        scale = src_cam.GetParallelScale()
-        changed = False
-        for name, d in self.views.items():
-            if name == src_name:
-                continue
-            cam = d["renderer"].GetActiveCamera()
-            if not cam.GetParallelProjection():
-                continue
-            if abs(cam.GetParallelScale() - scale) > 1e-9:
-                cam.SetParallelScale(scale)
-                d["renderer"].ResetCameraClippingRange()
-                changed = True
-        if changed:
-            self.render_window.Render()
+        pass
 
     def _on_scroll_forward(self, obj, event):
         self._handle_scroll(event, +1, 1.15)
@@ -1791,7 +1790,9 @@ class CTViewerPanel(BasePanel):
         self.dose_scale_spin.setValue(1.0)
         self.dose_scale_spin.blockSignals(False)
         # Re-anchor ref point against the new dose grid (origin/spacing
-        # may differ from any previous dose).
+        # may differ from any previous dose), and enable the Normalize button.
+        if hasattr(self, "_btn_normalize"):
+            self._btn_normalize.setEnabled(True)
         if (self.ref_anchor_mode != "click"
                 or self.ref_point_world is not None):
             self._update_ref_point_dose()
@@ -1808,26 +1809,41 @@ class CTViewerPanel(BasePanel):
         self.app.statusBar().showMessage(f"RTDose loaded: max {self._max_dose:.3f} Gy — {path}")
 
     def _rebuild_dose_vtk(self):
-        """Build self.dose_image from self._dose_raw * dose_scale_spin * ref_dose_scale_factor."""
+        """Build self.dose_image by scaling _dose_raw.
+
+        In "dose_rate" mode the effective scale is divided by T_total so
+        each voxel shows MDR (Gy/s).  In-place scalar update lets the already-
+        connected VTK reslice/actor pipeline see the new values without
+        needing to reconnect anything.
+        """
         scale = self.dose_scale_spin.value() if hasattr(self, "dose_scale_spin") else 1.0
         scale *= getattr(self, "ref_dose_scale_factor", 1.0)
+        if (self._dose_display_mode() in ("dose_rate_wash", "dose_rate_iso")
+                and self._dose_rate_Ttotal and self._dose_rate_Ttotal > 0):
+            scale /= self._dose_rate_Ttotal
         scaled = self._dose_raw * scale
         self._max_dose = float(scaled.max()) if scaled.max() > 0 else 1.0
         arr = np.ascontiguousarray(scaled)
         vtk_arr = numpy_to_vtk(arr.ravel(), deep=True, array_type=vtk.VTK_FLOAT)
-        dose_vtk = vtk.vtkImageData()
-        dose_vtk.SetDimensions(*self._dose_dims)
-        dose_vtk.SetSpacing(*self._dose_spacing)
-        dose_vtk.SetOrigin(*self._dose_origin_lps)
-        dose_vtk.GetPointData().SetScalars(vtk_arr)
-        self.dose_image = dose_vtk
+        if self.dose_image is not None:
+            # Update scalars in-place — existing reslicers stay connected and
+            # pick up the new values automatically on the next Render().
+            self.dose_image.GetPointData().SetScalars(vtk_arr)
+            self.dose_image.Modified()
+        else:
+            dose_vtk = vtk.vtkImageData()
+            dose_vtk.SetDimensions(*self._dose_dims)
+            dose_vtk.SetSpacing(*self._dose_spacing)
+            dose_vtk.SetOrigin(*self._dose_origin_lps)
+            dose_vtk.GetPointData().SetScalars(vtk_arr)
+            self.dose_image = dose_vtk
 
     def _on_dose_scale_changed(self, _value):
         if not hasattr(self, "_dose_raw"):
             return
         self._rebuild_dose_vtk()
         self._setup_dose_overlays()
-        if self._dose_display_mode() == "iso":
+        if self._dose_display_mode() in ("iso", "dose_rate_iso"):
             for view_name in self.isodose_actors:
                 self._update_isodose_overlay(view_name)
         self.render_window.Render()
@@ -1836,31 +1852,71 @@ class CTViewerPanel(BasePanel):
     def _make_dose_lut(self):
         lut = vtk.vtkLookupTable()
         lut.SetNumberOfTableValues(256)
-        # When ref-point normalization is active, anchor the colormap to the
-        # prescription dose (range 0..1.2×Rx) so the rescale is *visible*:
-        # voxels at exactly Rx land at ~83 % of the colour ramp every time,
-        # regardless of the absolute scale factor.
-        if self._is_dose_normalized():
-            lut.SetRange(0, self.prescription_dose * 1.2)
+        is_rate_mode = self._dose_display_mode() == "dose_rate_wash"
+
+        if is_rate_mode:
+            # Two-zone FLASH colormap:
+            #   sub-FLASH (below threshold): dark blue → purple
+            #   FLASH zone (above threshold): green → yellow → red
+            dvh = getattr(self.app, "dvh_panel", None)
+            threshold = (float(dvh._uhdr_spin.value())
+                         if dvh and hasattr(dvh, "_uhdr_spin") else 40.0)
+            max_val = max(self._max_dose, threshold * 1.001)
+            lut.SetRange(0, max_val)
+            lut.SetTableValue(0, 0, 0, 0, 0)   # transparent at zero
+            sub_colors = [
+                (0.05, 0.05, 0.50),   # dark blue
+                (0.20, 0.00, 0.60),   # purple
+                (0.40, 0.00, 0.70),   # violet
+            ]
+            flash_colors = [
+                (0.00, 0.80, 0.20),   # green    (FLASH boundary)
+                (1.00, 1.00, 0.00),   # yellow
+                (1.00, 0.40, 0.00),   # orange
+                (1.00, 0.00, 0.00),   # red
+            ]
+            t_thresh = threshold / max_val          # 0–1 position of threshold
+            n_sub = max(1, int(t_thresh * 255))     # table entries below threshold
+            n_flash = 255 - n_sub                   # entries in FLASH zone
+
+            def _lerp(colors, t):
+                seg = t * (len(colors) - 1)
+                lo = int(seg)
+                hi = min(lo + 1, len(colors) - 1)
+                f = seg - lo
+                return tuple(colors[lo][c] * (1 - f) + colors[hi][c] * f for c in range(3))
+
+            for i in range(1, n_sub + 1):
+                t = (i - 1) / max(n_sub - 1, 1)
+                r, g, b = _lerp(sub_colors, t)
+                lut.SetTableValue(i, r, g, b, 0.8)
+            for i in range(n_sub + 1, 256):
+                t = (i - n_sub - 1) / max(n_flash - 1, 1)
+                r, g, b = _lerp(flash_colors, t)
+                lut.SetTableValue(i, r, g, b, 0.8)
         else:
-            lut.SetRange(0, self._max_dose)
-        lut.SetTableValue(0, 0, 0, 0, 0)
-        colors = [
-            (0.0, 0.0, 0.5), (0.0, 0.0, 1.0), (0.0, 0.5, 1.0),
-            (0.0, 1.0, 1.0), (0.5, 1.0, 0.5), (1.0, 1.0, 0.0),
-            (1.0, 0.5, 0.0), (1.0, 0.0, 0.0),
-        ]
-        n = 255
-        for i in range(1, 256):
-            t = (i - 1) / (n - 1)
-            seg = t * (len(colors) - 1)
-            lo = int(seg)
-            hi = min(lo + 1, len(colors) - 1)
-            f = seg - lo
-            r = colors[lo][0] * (1 - f) + colors[hi][0] * f
-            g = colors[lo][1] * (1 - f) + colors[hi][1] * f
-            b = colors[lo][2] * (1 - f) + colors[hi][2] * f
-            lut.SetTableValue(i, r, g, b, 0.8)
+            # Standard rainbow dose colormap (absolute dose wash / iso).
+            if self._is_dose_normalized():
+                lut.SetRange(0, self.prescription_dose * 1.2)
+            else:
+                lut.SetRange(0, self._max_dose)
+            lut.SetTableValue(0, 0, 0, 0, 0)
+            colors = [
+                (0.0, 0.0, 0.5), (0.0, 0.0, 1.0), (0.0, 0.5, 1.0),
+                (0.0, 1.0, 1.0), (0.5, 1.0, 0.5), (1.0, 1.0, 0.0),
+                (1.0, 0.5, 0.0), (1.0, 0.0, 0.0),
+            ]
+            n = 255
+            for i in range(1, 256):
+                t = (i - 1) / (n - 1)
+                seg = t * (len(colors) - 1)
+                lo = int(seg)
+                hi = min(lo + 1, len(colors) - 1)
+                f = seg - lo
+                r = colors[lo][0] * (1 - f) + colors[hi][0] * f
+                g = colors[lo][1] * (1 - f) + colors[hi][1] * f
+                b = colors[lo][2] * (1 - f) + colors[hi][2] * f
+                lut.SetTableValue(i, r, g, b, 0.8)
         lut.Build()
         return lut
 
@@ -1869,7 +1925,7 @@ class CTViewerPanel(BasePanel):
             return
         lut = self._make_dose_lut()
         opacity = self.dose_opacity_slider.value() / 100.0
-        show = self._dose_display_mode() == "wash"
+        show = self._dose_display_mode() in ("wash", "dose_rate_wash")
 
         ren_map = self._ren_map
         for view_name, d in self.views.items():
@@ -1910,27 +1966,37 @@ class CTViewerPanel(BasePanel):
         if not self.dose_image or not self.views:
             return
         ren_map = self._ren_map
-        show = self._dose_display_mode() == "iso"
-        # When normalized, isodose levels are % of Rx (so 95 % means
-        # "the 95 % of Rx isodose"). Otherwise they're % of max dose.
-        basis = (
-            self.prescription_dose if self._is_dose_normalized()
-            else self._max_dose
-        )
-        basis_label = "Rx" if self._is_dose_normalized() else "max"
+        mode = self._dose_display_mode()
+        show = mode in ("iso", "dose_rate_iso")
+        is_dr = mode == "dose_rate_iso"
+
+        if is_dr:
+            # Dose-rate mode: contours at absolute Gy/s values.
+            # dose_image scalars are already in Gy/s (divided by T_irr in
+            # _rebuild_dose_vtk), so levels map directly to image values.
+            level_list = self._isodose_dr_levels   # (gy_s, color)
+            header_txt = "Dose Rate (Gy/s)"
+        else:
+            # Absolute dose mode: contours are fractions of basis dose.
+            level_list = self._isodose_levels      # (fraction, color)
+            if self._is_dose_normalized():
+                basis = self.prescription_dose
+                basis_label = "Rx"
+            else:
+                basis = self._max_dose
+                basis_label = "max"
+            header_txt = f"Isodose (% of {basis_label})"
 
         for view_name in ("Axial", "Coronal", "Sagittal"):
             for a in self.isodose_actors.get(view_name, []):
                 ren_map[view_name].RemoveActor(a)
             self.isodose_actors[view_name] = []
-            # Tear down any previous legend before rebuilding.
             for a in self.isodose_legend_actors.get(view_name, []):
                 ren_map[view_name].RemoveActor(a)
             self.isodose_legend_actors[view_name] = []
 
-            # Header line for the legend.
             header = self._text(
-                f"Isodose (% of {basis_label})",
+                header_txt,
                 0.98, 0.97, size=11, color=(1, 1, 1),
                 h_align="right", v_align="top", bold=True,
             )
@@ -1938,8 +2004,12 @@ class CTViewerPanel(BasePanel):
             ren_map[view_name].AddActor2D(header)
             self.isodose_legend_actors[view_name].append(header)
 
-            for i, (fraction, color) in enumerate(self._isodose_levels):
-                level_gy = fraction * basis
+            for i, (val, color) in enumerate(level_list):
+                if is_dr:
+                    level_gy = float(val)          # already Gy/s
+                else:
+                    level_gy = float(val) * basis  # fraction × basis Gy
+
                 actor = vtk.vtkActor()
                 actor.GetProperty().SetColor(*color)
                 actor.GetProperty().SetLineWidth(self.isodose_width_slider.value())
@@ -1949,13 +2019,16 @@ class CTViewerPanel(BasePanel):
                 actor._isodose_level = level_gy
                 self.isodose_actors[view_name].append(actor)
 
-                # Legend entry: "95 % — 1.90 Gy", coloured to match the contour.
-                # Stack from just under the header, ~0.035 of viewport per row.
                 ny = 0.93 - i * 0.035
                 if ny < 0.05:
-                    continue                       # ran out of vertical room
+                    continue
+                if is_dr:
+                    flash_tag = "  ← FLASH" if abs(val - 40.0) < 1.0 else ""
+                    legend_txt = f"{val:g} Gy/s{flash_tag}"
+                else:
+                    legend_txt = f"{val*100:g} %  —  {level_gy:.2f} Gy"
                 legend = self._text(
-                    f"{fraction*100:g} %  —  {level_gy:.2f} Gy",
+                    legend_txt,
                     0.98, ny, size=11, color=color,
                     h_align="right", v_align="top", bold=True,
                 )
@@ -2050,18 +2123,62 @@ class CTViewerPanel(BasePanel):
         self._update_isodose_overlay(view_name)
 
     def _dose_display_mode(self):
-        """One of "off", "wash", "iso" — mutually-exclusive."""
+        """One of "off", "wash", "iso", "dose_rate_wash", "dose_rate_iso"."""
         idx = self.dose_display_combo.currentIndex() if hasattr(self, "dose_display_combo") else 0
-        return ("off", "wash", "iso")[idx if idx in (0, 1, 2) else 0]
+        modes = ("off", "wash", "iso", "dose_rate_wash", "dose_rate_iso")
+        return modes[idx] if 0 <= idx < len(modes) else "off"
 
     def _on_dose_display_changed(self, _idx):
         mode = self._dose_display_mode()
-        wash = mode == "wash"
-        iso = mode == "iso"
+        is_dose_rate = mode in ("dose_rate_wash", "dose_rate_iso")
+        if is_dose_rate and hasattr(self, "_dose_raw"):
+            dvh = getattr(self.app, "dvh_panel", None)
+            if dvh and hasattr(dvh, "_prf_spin"):
+                prf = dvh._prf_spin.value()
+                pulse_s = dvh._pulse_us_spin.value() / 1_000_000.0   # µs → s
+                n_p = dvh._n_pulses_spin.value()
+                self._dose_rate_Ttotal = max((n_p - 1) / prf + pulse_s, 1e-12)
+            elif not self._dose_rate_Ttotal:
+                self._dose_rate_Ttotal = 0.001
+            self._rebuild_dose_vtk()
+        elif hasattr(self, "_dose_raw") and not is_dose_rate:
+            self._dose_rate_Ttotal = None
+            self._rebuild_dose_vtk()
+        # Update sidebar label to reflect current units.
+        if hasattr(self, "_dose_scale_lbl"):
+            self._dose_scale_lbl.setText(
+                "Dose Scale (×)  →  DR (Gy/s)" if is_dose_rate else "Dose Scale (×)"
+            )
+        # Update isodose levels label + text field for the active mode.
+        if hasattr(self, "_isodose_label"):
+            if mode == "dose_rate_iso":
+                self._isodose_label.setText("DR Isodose Levels (Gy/s)")
+                self.isodose_levels_edit.setText(
+                    ", ".join(f"{v:g}" for v, _ in self._isodose_dr_levels)
+                )
+                self.isodose_levels_edit.setToolTip(
+                    "Absolute dose rate levels in Gy/s (e.g. '10, 40, 100, 200, 400'). "
+                    "40 Gy/s = FLASH threshold."
+                )
+            else:
+                self._isodose_label.setText("Isodose Levels (% of max)")
+                self.isodose_levels_edit.setText(
+                    ", ".join(f"{v*100:g}" for v, _ in self._isodose_levels)
+                )
+                self.isodose_levels_edit.setToolTip(
+                    "Comma-separated list of isodose levels as percentages of the "
+                    "maximum dose, e.g. '20, 50, 80, 95, 100, 110'."
+                )
+        if is_dose_rate and hasattr(self, "dose_image") and self.dose_image:
+            self._setup_dose_overlays()
+        wash = mode in ("wash", "dose_rate_wash")
+        iso = mode in ("iso", "dose_rate_iso")
         for actor in self.dose_actors.values():
             actor.SetVisibility(wash)
-        # Build the isodose contour pipeline lazily on first switch-on.
+        # Rebuild isodose actors + legend (basis and unit may have changed between
+        # Gy and Gy/s), then fill in contour geometry for each view.
         if iso:
+            self._setup_isodose_actors()
             for view_name in self.isodose_actors:
                 self._update_isodose_overlay(view_name)
         for actors in self.isodose_actors.values():
@@ -2085,7 +2202,7 @@ class CTViewerPanel(BasePanel):
         self.render_window.Render()
 
     def _on_isodose_smooth_changed(self, _value):
-        if self._dose_display_mode() != "iso":
+        if self._dose_display_mode() not in ("iso", "dose_rate_iso"):
             return
         for view_name in self.isodose_actors:
             self._update_isodose_overlay(view_name)
@@ -2094,33 +2211,47 @@ class CTViewerPanel(BasePanel):
     def _on_isodose_levels_changed(self):
         """Re-parse the levels textbox and rebuild the isodose actors."""
         text = self.isodose_levels_edit.text().strip()
+        is_dr = self._dose_display_mode() == "dose_rate_iso"
         try:
-            fractions = []
+            values = []
             for part in text.replace(";", ",").split(","):
                 part = part.strip()
                 if not part:
                     continue
-                fractions.append(float(part) / 100.0)
+                values.append(float(part))
         except ValueError:
             self.app.statusBar().showMessage(
                 f"Invalid isodose levels: {text!r}. Use comma-separated numbers."
             )
             return
-        if not fractions:
+        if not values:
             return
-        # Default isodose colours cycle through magenta→red→yellow→green→cyan→blue
-        # in the order the user typed them; if they list more, we just wrap.
-        palette = [
-            (1.0, 0.0, 0.5), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0),
-            (0.0, 1.0, 0.0), (0.0, 1.0, 1.0), (0.0, 0.0, 1.0),
-        ]
-        self._isodose_levels = [
-            (frac, palette[i % len(palette)]) for i, frac in enumerate(fractions)
-        ]
+        if is_dr:
+            # Dose-rate mode: values are absolute Gy/s.
+            # Colour palette consistent with the two-zone FLASH LUT.
+            dr_palette = [
+                (0.10, 0.10, 0.80),   # deep blue  (sub-FLASH)
+                (0.00, 0.80, 0.20),   # green      (FLASH threshold)
+                (1.00, 1.00, 0.00),   # yellow
+                (1.00, 0.40, 0.00),   # orange
+                (1.00, 0.00, 0.50),   # magenta
+            ]
+            self._isodose_dr_levels = [
+                (v, dr_palette[i % len(dr_palette)]) for i, v in enumerate(values)
+            ]
+        else:
+            # Absolute dose mode: values are percentages.
+            palette = [
+                (1.0, 0.0, 0.5), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0),
+                (0.0, 1.0, 0.0), (0.0, 1.0, 1.0), (0.0, 0.0, 1.0),
+            ]
+            self._isodose_levels = [
+                (v / 100.0, palette[i % len(palette)]) for i, v in enumerate(values)
+            ]
         if not self.dose_image:
             return
         self._setup_isodose_actors()
-        if self._dose_display_mode() == "iso":
+        if self._dose_display_mode() in ("iso", "dose_rate_iso"):
             for view_name in self.isodose_actors:
                 self._update_isodose_overlay(view_name)
         self.render_window.Render()
@@ -2146,7 +2277,7 @@ class CTViewerPanel(BasePanel):
                     r.SetInterpolationModeToNearestNeighbor()
                     r.SetAutoCropOutput(True)
                     self._isodose_body_reslices[view_name] = r
-        if self._dose_display_mode() == "iso":
+        if self._dose_display_mode() in ("iso", "dose_rate_iso"):
             for view_name in self.isodose_actors:
                 self._update_isodose_overlay(view_name)
             self.render_window.Render()
@@ -2265,7 +2396,6 @@ class CTViewerPanel(BasePanel):
 
         self._compute_ref_point_voxel()
         self._place_ref_point_marker()
-        self._update_ref_point_dose()
         # Toggle stays ON so the user can keep clicking to refine the
         # position. They turn it off explicitly when satisfied.
         self.render_window.Render()
@@ -2483,7 +2613,7 @@ class CTViewerPanel(BasePanel):
         self._setup_dose_overlays()
         # _setup_dose_overlays recreates the actors with new levels but
         # doesn't build the contour pipeline — that's per-view.
-        if self._dose_display_mode() == "iso":
+        if self._dose_display_mode() in ("iso", "dose_rate_iso"):
             for view_name in self.isodose_actors:
                 self._update_isodose_overlay(view_name)
         self.render_window.Render()
@@ -2520,30 +2650,24 @@ class CTViewerPanel(BasePanel):
 
     def _on_prescription_dose_changed(self, value):
         self.prescription_dose = float(value)
-        self._update_ref_point_dose()
 
     def _on_ref_point_radius_changed(self, value):
         self.ref_point_radius_mm = float(value)
         self._place_ref_point_marker()
-        self._update_ref_point_dose()
 
     def _on_ref_anchor_mode_changed(self, idx):
         self.ref_anchor_mode = ("click", "centroid", "dvh_stat")[idx]
         self._apply_ref_anchor_visibility()
-        self._update_ref_point_dose()
 
     def _on_ref_structure_changed(self, _idx):
         name = self.ref_structure_combo.currentText()
         self.ref_structure_name = None if name == "(none)" else name
-        self._update_ref_point_dose()
 
     def _on_ref_dvh_stat_changed(self, _idx):
         self.ref_dvh_stat = self.ref_dvh_stat_combo.currentText()
-        self._update_ref_point_dose()
 
     def _on_ref_target_changed(self, value):
         self.ref_target_pct = float(value)
-        self._update_ref_point_dose()
 
     # ── Structure helpers ────────────────────────────────────────────────
 

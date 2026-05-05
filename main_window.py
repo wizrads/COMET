@@ -21,7 +21,6 @@ from PySide6.QtWidgets import (
 )
 
 from panels import (
-    AIPanel,
     CollimatorPanel,
     CTViewerPanel,
     DVHPanel,
@@ -56,6 +55,7 @@ def install_qt_message_filter(handler):
     """Stash the previous handler so qt_message_filter can chain to it."""
     global _PREVIOUS_QT_MESSAGE_HANDLER
     _PREVIOUS_QT_MESSAGE_HANDLER = handler
+
 
 
 def activate_macos_app():
@@ -123,7 +123,7 @@ class MainWindow(QMainWindow):
     """Top-level FLASH TPS window."""
 
     # Tab order mirrors the FLASH TPS reference UI.
-    _TAB_ORDER = ("home", "ct", "cc", "mc", "dvh", "ai")
+    _TAB_ORDER = ("home", "ct", "cc", "mc", "dvh")
 
     _NAV_LABELS = {
         "home": "Home",
@@ -131,7 +131,6 @@ class MainWindow(QMainWindow):
         "cc":   "Collimator",
         "mc":   "Monte Carlo",
         "dvh":  "DVH",
-        "ai":   "AI Panel",
     }
 
     def __init__(self):
@@ -165,7 +164,6 @@ class MainWindow(QMainWindow):
         self.cc_panel = CollimatorPanel(self)
         self.mc_panel = MonteCarloPanel(self)
         self.dvh_panel = DVHPanel(self)
-        self.ai_panel = AIPanel(self)
 
         panels = {
             "home": self.home_panel,
@@ -173,7 +171,6 @@ class MainWindow(QMainWindow):
             "cc":   self.cc_panel,
             "mc":   self.mc_panel,
             "dvh":  self.dvh_panel,
-            "ai":   self.ai_panel,
         }
 
         self._tab_index = {}

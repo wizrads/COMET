@@ -18,7 +18,6 @@ from panels.ct_viewer import CTViewerPanel
 from panels.collimator import CollimatorPanel
 from panels.monte_carlo import MonteCarloPanel
 from panels.dvh import DVHPanel
-from panels.ai import AIPanel
 
 __all__ = [
     "BasePanel",
@@ -27,5 +26,4 @@ __all__ = [
     "CollimatorPanel",
     "MonteCarloPanel",
     "DVHPanel",
-    "AIPanel",
 ]

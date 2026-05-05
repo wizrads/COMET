@@ -48,7 +48,7 @@ from PySide6.QtWidgets import (
 )
 from vtk.util.numpy_support import numpy_to_vtk, vtk_to_numpy
 
-from panels.base import BasePanel
+from panels.base import BasePanel, NoScrollDoubleSpinBox
 
 
 SIMPLIFY_METHODS = ("None", "RDP", "Visvalingam-Whyatt")
@@ -477,7 +477,7 @@ class CollimatorPanel(BasePanel):
 
         tol_row = QHBoxLayout()
         tol_row.addWidget(QLabel("Tolerance:"))
-        self.tol_spin = QDoubleSpinBox()
+        self.tol_spin = NoScrollDoubleSpinBox()
         self.tol_spin.setRange(0.0, 50.0)
         self.tol_spin.setSingleStep(0.1)
         self.tol_spin.setDecimals(2)
@@ -494,7 +494,7 @@ class CollimatorPanel(BasePanel):
 
         margin_row = QHBoxLayout()
         margin_row.addWidget(QLabel("Margin:"))
-        self.margin_spin = QDoubleSpinBox()
+        self.margin_spin = NoScrollDoubleSpinBox()
         self.margin_spin.setRange(0.0, 50.0)
         self.margin_spin.setSingleStep(0.5)
         self.margin_spin.setDecimals(1)
@@ -878,13 +878,14 @@ class CollimatorPanel(BasePanel):
             QMessageBox.critical(self, "Failed", f"Could not write temp .ap:\n{exc}")
             return
 
-        dicom_shift_cm = None
+        mc = self.app.mc_panel
         if self.push_cax_cb.isChecked():
             dx_mm, dy_mm = self.last_dicom_shift_mm
-            dicom_shift_cm = (dx_mm / 10.0, dy_mm / 10.0)
+            mc._trans_x_spin.setValue(dx_mm / 10.0)
+            mc._trans_y_spin.setValue(dy_mm / 10.0)
 
         try:
-            self.app.mc_panel.set_aperture_file(tmp.name, dicom_shift_cm=dicom_shift_cm)
+            mc.set_aperture_file(tmp.name)
         except Exception as exc:
             QMessageBox.critical(self, "Monte Carlo error",
                                  f"Failed to push aperture into MC tab:\n{exc}")
@@ -892,9 +893,10 @@ class CollimatorPanel(BasePanel):
 
         self.app.navigate_to("mc")
         msg = f"Sent {len(self.bev_points)}-point aperture to Monte Carlo"
-        if dicom_shift_cm is not None:
-            msg += (f" (Patient/TransX={dicom_shift_cm[0]:.3f} cm, "
-                    f"Patient/TransY={dicom_shift_cm[1]:.3f} cm)")
+        if self.push_cax_cb.isChecked():
+            dx_mm, dy_mm = self.last_dicom_shift_mm
+            msg += (f" (Patient/TransX={dx_mm/10.0:.3f} cm, "
+                    f"Patient/TransY={dy_mm/10.0:.3f} cm)")
         self.app.statusBar().showMessage(msg)
 
     # ------------------------------------------------------------------

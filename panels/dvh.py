@@ -32,6 +32,8 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
     QFileDialog,
+    QFormLayout,
+    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -39,7 +41,9 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QSpinBox,
     QSplitter,
+    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -52,7 +56,7 @@ from matplotlib.backends.backend_qtagg import (
 )
 from matplotlib.figure import Figure
 
-from panels.base import BasePanel
+from panels.base import BasePanel, NoScrollDoubleSpinBox, NoScrollSpinBox
 
 
 DOSE_THRESHOLD_GY = 0.01    # ignore bins below this in plots (suppresses noise)
@@ -108,15 +112,101 @@ class DVHPanel(BasePanel):
         self._btn_export.clicked.connect(self._on_export_csv)
         sb.addWidget(self._btn_export)
 
+        self._btn_export_pdf = QPushButton("Export PDF…")
+        self._btn_export_pdf.setToolTip("Export publication-quality DVH figure as PDF.")
+        self._btn_export_pdf.clicked.connect(self._on_export_pdf)
+        sb.addWidget(self._btn_export_pdf)
+
+        self._btn_export_drvh_csv = QPushButton("Export DRVH CSV…")
+        self._btn_export_drvh_csv.setToolTip("Export dose rate histogram curves and metrics as CSV.")
+        self._btn_export_drvh_csv.clicked.connect(self._on_export_drvh_csv)
+        sb.addWidget(self._btn_export_drvh_csv)
+
         self._status_lbl = QLabel("")
         self._status_lbl.setWordWrap(True)
         self._status_lbl.setStyleSheet("color: #888; font-size: 11px;")
         sb.addWidget(self._status_lbl)
 
+        # ── DRVH controls ─────────────────────────────────────────────
+        drvh_box = QGroupBox("Dose Rate (DRVH)")
+        drvh_vbox = QVBoxLayout(drvh_box)
+        drvh_vbox.setContentsMargins(8, 8, 8, 8)
+        drvh_vbox.setSpacing(4)
+
+        # Machine preset selector
+        _PRESETS = [
+            ("TrueBeam 9 MeV FLASH",  180.0, 3.2),
+            ("TrueBeam 6 MeV FLASH",  180.0, 3.2),
+            ("TrueBeam 12 MeV",       120.0, 3.2),
+            ("TrueBeam 16 MeV",        90.0, 3.2),
+            ("Custom",                  None, None),
+        ]
+        self._machine_presets = _PRESETS
+        self._preset_combo = QComboBox()
+        for label, *_ in _PRESETS:
+            self._preset_combo.addItem(label)
+        self._preset_combo.currentIndexChanged.connect(self._on_machine_preset_changed)
+        drvh_vbox.addWidget(self._preset_combo)
+
+        drvh_form_widget = QWidget()
+        drvh_form = QFormLayout(drvh_form_widget)
+        drvh_form.setContentsMargins(0, 0, 0, 0)
+        drvh_form.setSpacing(4)
+        drvh_vbox.addWidget(drvh_form_widget)
+
+        self._prf_spin = NoScrollDoubleSpinBox()
+        self._prf_spin.setRange(0.1, 10000.0)
+        self._prf_spin.setDecimals(1)
+        self._prf_spin.setSingleStep(1.0)
+        self._prf_spin.setValue(180.0)             # TrueBeam FLASH 9 MeV default
+        self._prf_spin.setMaximumWidth(110)
+        drvh_form.addRow("Rep. Freq. (Hz):", self._prf_spin)
+
+        self._pulse_us_spin = NoScrollDoubleSpinBox()
+        self._pulse_us_spin.setRange(0.01, 10000.0)   # 0.01 µs – 10 ms
+        self._pulse_us_spin.setDecimals(2)
+        self._pulse_us_spin.setSingleStep(0.1)
+        self._pulse_us_spin.setValue(3.2)              # TrueBeam nominal pulse width
+        self._pulse_us_spin.setMaximumWidth(110)
+        drvh_form.addRow("Pulse Duration (µs):", self._pulse_us_spin)
+
+        self._n_pulses_spin = NoScrollSpinBox()
+        self._n_pulses_spin.setRange(1, 100000)
+        self._n_pulses_spin.setValue(1)
+        self._n_pulses_spin.setMaximumWidth(110)
+        drvh_form.addRow("No. Pulses:", self._n_pulses_spin)
+
+        self._uhdr_spin = NoScrollDoubleSpinBox()
+        self._uhdr_spin.setRange(0.1, 10000.0)
+        self._uhdr_spin.setDecimals(1)
+        self._uhdr_spin.setSingleStep(1.0)
+        self._uhdr_spin.setValue(40.0)
+        self._uhdr_spin.setMaximumWidth(110)
+        drvh_form.addRow("UHDR Threshold (Gy/s):", self._uhdr_spin)
+
+        self._btn_compute_drvh = QPushButton("Compute DRVH")
+        self._btn_compute_drvh.clicked.connect(self._recompute_drvh)
+        drvh_form.addRow(self._btn_compute_drvh)
+
+        self._drvh_status_lbl = QLabel("")
+        self._drvh_status_lbl.setWordWrap(True)
+        self._drvh_status_lbl.setStyleSheet("color: #888; font-size: 11px;")
+        drvh_form.addRow(self._drvh_status_lbl)
+
+        sb.addWidget(drvh_box)
+        # Lock PRF + τ spinners for the initial non-Custom preset.
+        self._on_machine_preset_changed(0)
+
         root.addWidget(sb_widget)
 
-        # ── Right (plot + metrics table) ──────────────────────────────
-        right = QSplitter(Qt.Vertical)
+        # ── Right: tabbed DVH / DRVH views ───────────────────────────
+        self._right_tabs = QTabWidget()
+
+        # -- DVH tab --
+        dvh_tab = QWidget()
+        dvh_tab_layout = QVBoxLayout(dvh_tab)
+        dvh_tab_layout.setContentsMargins(0, 0, 0, 0)
+        dvh_splitter = QSplitter(Qt.Vertical)
 
         plot_container = QWidget()
         plot_layout = QVBoxLayout(plot_container)
@@ -127,7 +217,7 @@ class DVHPanel(BasePanel):
         plot_layout.addWidget(self.canvas, 1)
         self.toolbar = NavigationToolbar2QT(self.canvas, plot_container)
         plot_layout.addWidget(self.toolbar)
-        right.addWidget(plot_container)
+        dvh_splitter.addWidget(plot_container)
 
         self.metrics_table = QTableWidget(0, 8)
         self.metrics_table.setHorizontalHeaderLabels([
@@ -137,20 +227,57 @@ class DVHPanel(BasePanel):
         ])
         self.metrics_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.metrics_table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.metrics_table.horizontalHeader().setSectionResizeMode(
-            QHeaderView.Stretch
-        )
-        right.addWidget(self.metrics_table)
-        right.setSizes([600, 200])
-        root.addWidget(right, 1)
+        self.metrics_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        dvh_splitter.addWidget(self.metrics_table)
+        dvh_splitter.setSizes([600, 200])
+        dvh_tab_layout.addWidget(dvh_splitter)
+        self._right_tabs.addTab(dvh_tab, "DVH")
+
+        # -- DRVH tab --
+        drvh_tab = QWidget()
+        drvh_tab_layout = QVBoxLayout(drvh_tab)
+        drvh_tab_layout.setContentsMargins(0, 0, 0, 0)
+        drvh_splitter = QSplitter(Qt.Vertical)
+
+        drvh_plot_container = QWidget()
+        drvh_plot_layout = QVBoxLayout(drvh_plot_container)
+        drvh_plot_layout.setContentsMargins(0, 0, 0, 0)
+        drvh_plot_layout.setSpacing(0)
+        self.drvh_figure = Figure(figsize=(8, 5))
+        self.drvh_canvas = FigureCanvasQTAgg(self.drvh_figure)
+        drvh_plot_layout.addWidget(self.drvh_canvas, 1)
+        self.drvh_toolbar = NavigationToolbar2QT(self.drvh_canvas, drvh_plot_container)
+        drvh_plot_layout.addWidget(self.drvh_toolbar)
+        drvh_splitter.addWidget(drvh_plot_container)
+
+        self.drvh_metrics_table = QTableWidget(0, 10)
+        self.drvh_metrics_table.setHorizontalHeaderLabels([
+            "Structure", "Vol (cm³)",
+            "MDR_mean (Gy/s)", "MDR_max (Gy/s)",
+            "MDR95 (Gy/s)", "MDR50 (Gy/s)", "MDR5 (Gy/s)", "V_UHDR (%)",
+            "DPP_mean (Gy)", "IDR_mean (Gy/s)",
+        ])
+        self.drvh_metrics_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.drvh_metrics_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.drvh_metrics_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        drvh_splitter.addWidget(self.drvh_metrics_table)
+        drvh_splitter.setSizes([600, 200])
+        drvh_tab_layout.addWidget(drvh_splitter)
+        self._right_tabs.addTab(drvh_tab, "DRVH")
+
+        root.addWidget(self._right_tabs, 1)
 
         # State
         self._dvhs = {}              # name → dict(dose, volume_pct, volume_cc, stats…)
+        self._drvhs = {}             # name → dict(dr, volume_pct, volume_cc, dr stats…)
+        self._drvh_plot_data = []
         self._block_refresh = False
 
-        # Hover annotation (set up after first plot)
+        # Hover annotations (set up after first plot)
         self._annot = None
         self.canvas.mpl_connect("motion_notify_event", self._on_hover)
+        self._drvh_annot = None
+        self.drvh_canvas.mpl_connect("motion_notify_event", self._on_drvh_hover)
 
     # ── Lifecycle ────────────────────────────────────────────────────
 
@@ -195,6 +322,21 @@ class DVHPanel(BasePanel):
             for i in range(self.struct_list.count())
             if self.struct_list.item(i).checkState() == Qt.Checked
         ]
+
+    # ── Machine preset ────────────────────────────────────────────────
+
+    def _on_machine_preset_changed(self, index):
+        _, prf, tau = self._machine_presets[index]
+        is_custom = prf is None
+        if not is_custom:
+            self._prf_spin.blockSignals(True)
+            self._pulse_us_spin.blockSignals(True)
+            self._prf_spin.setValue(prf)
+            self._pulse_us_spin.setValue(tau)
+            self._prf_spin.blockSignals(False)
+            self._pulse_us_spin.blockSignals(False)
+        self._prf_spin.setEnabled(is_custom)
+        self._pulse_us_spin.setEnabled(is_custom)
 
     # ── DVH computation (mask-based, on the *scaled* dose) ──────────
 
@@ -436,6 +578,195 @@ class DVHPanel(BasePanel):
                     item.setForeground(QColor(cr, cg, cb))
                 self.metrics_table.setItem(r, c, item)
 
+    # ── DRVH computation ──────────────────────────────────────────────
+
+    def _recompute_drvh(self):
+        ct = self.app.ct_panel
+        if not hasattr(ct, "_dose_raw") or ct._dose_raw is None:
+            self._drvhs = {}
+            self._drvh_plot_data = []
+            self._drvh_status_lbl.setText("Load an RTDose first.")
+            self._refresh_drvh_plot()
+            self._refresh_drvh_metrics_table()
+            return
+        eff_scale = float(ct.dose_scale_spin.value())
+        prf = self._prf_spin.value()          # Hz
+        pulse_s = self._pulse_us_spin.value() / 1_000_000.0   # µs → s
+        n_pulses = self._n_pulses_spin.value()
+        uhdr = self._uhdr_spin.value()
+
+        # Total irradiation time: from first pulse start to last pulse end
+        # T_total = (N_p - 1)/PRF + τ  (consensus formula, PMID 32539182)
+        T_total = max((n_pulses - 1) / prf + pulse_s, 1e-12) if n_pulses > 0 else pulse_s
+
+        # Push T_total to CT panel so "Dose Rate" display mode can use it
+        if hasattr(ct, "_dose_rate_Ttotal"):
+            ct._dose_rate_Ttotal = T_total
+
+        new_drvhs = {}
+        skipped = []
+        for name in self._selected_structure_names():
+            try:
+                d = self._compute_drvh(name, ct, eff_scale, pulse_s, n_pulses, T_total, uhdr)
+            except Exception as exc:
+                skipped.append(f"{name} ({exc.__class__.__name__})")
+                continue
+            if d is None:
+                skipped.append(name)
+                continue
+            new_drvhs[name] = d
+        self._drvhs = new_drvhs
+        dpp_mean = (eff_scale * float(ct._dose_raw.mean())) / n_pulses if n_pulses > 0 else 0
+        msg = (f"{len(new_drvhs)} DRVH(s) — MDR threshold {uhdr:.0f} Gy/s | "
+               f"PRF {prf:.0f} Hz, τ {pulse_s*1e6:.2f} µs, Np {n_pulses} | "
+               f"T_total {T_total*1000:.1f} ms")
+        if skipped:
+            msg += f"  •  skipped: {', '.join(skipped[:3])}"
+        self._drvh_status_lbl.setText(msg)
+        self._refresh_drvh_plot()
+        self._refresh_drvh_metrics_table()
+        self._right_tabs.setCurrentIndex(1)
+
+    def _compute_drvh(self, name, ct, eff_scale, pulse_s, n_pulses, T_total, uhdr_threshold):
+        """Compute DRVH for one structure using mean dose rate (MDR).
+
+        MDR (Gy/s) = D_total / T_total
+        T_total = (N_p - 1)/PRF + τ  (consensus formula)
+        IDR (Gy/s) = DPP / τ = (D_total/N_p) / τ  (reported separately)
+        DPP (Gy)   = D_total / N_p
+
+        UHDR threshold (≥40 Gy/s by convention) is applied to MDR.
+        Returns dict or None.
+        """
+        s = ct.structures[name]
+        mask_vtk = s.get("vtk_mask")
+        if mask_vtk is None:
+            return None
+
+        reslicer = vtk.vtkImageReslice()
+        reslicer.SetInputData(mask_vtk)
+        reslicer.SetOutputOrigin(*ct._dose_origin_lps)
+        reslicer.SetOutputSpacing(*ct._dose_spacing)
+        reslicer.SetOutputExtent(
+            0, ct._dose_dims[0] - 1,
+            0, ct._dose_dims[1] - 1,
+            0, ct._dose_dims[2] - 1,
+        )
+        reslicer.SetInterpolationModeToNearestNeighbor()
+        reslicer.Update()
+        mask = vtk_to_numpy(reslicer.GetOutput().GetPointData().GetScalars())
+        mask = mask.reshape((ct._dose_dims[2], ct._dose_dims[1], ct._dose_dims[0])) > 0
+
+        dose_values = ct._dose_raw[mask].astype(np.float64) * eff_scale
+        if dose_values.size == 0:
+            return None
+
+        sx, sy, sz = ct._dose_spacing
+        voxel_cc = (sx * sy * sz) / 1000.0
+        volume_cc = float(mask.sum()) * voxel_cc
+
+        # MDR: mean dose rate over the total irradiation time
+        mdr_values = dose_values / T_total   # Gy/s
+        # IDR and DPP for reporting (not histogrammed)
+        idr_mean = float(dose_values.mean()) / n_pulses / max(pulse_s, 1e-12)
+        dpp_mean = float(dose_values.mean()) / n_pulses
+
+        v_max = float(mdr_values.max())
+        if v_max < 1e-9:
+            return None
+        bins = np.linspace(0.0, v_max * 1.02, 1025)
+        counts, _ = np.histogram(mdr_values, bins=bins)
+        cum = np.cumsum(counts[::-1])[::-1]
+        total_count = cum[0] if cum[0] > 0 else 1
+        volume_pct = cum / total_count * 100.0
+
+        uhdr_mask = mdr_values >= uhdr_threshold
+        v_uhdr_pct = float(uhdr_mask.sum()) / mdr_values.size * 100.0
+
+        return {
+            "dr": bins[:-1],            # MDR axis (Gy/s)
+            "volume_pct": volume_pct,
+            "volume_cc": volume_cc,
+            "mean_mdr": float(mdr_values.mean()),
+            "max_mdr": float(mdr_values.max()),
+            "MDR95": float(np.percentile(mdr_values, 5.0)),
+            "MDR50": float(np.percentile(mdr_values, 50.0)),
+            "MDR5": float(np.percentile(mdr_values, 95.0)),
+            "idr_mean": idr_mean,       # Instantaneous DR (Gy/s)
+            "dpp_mean": dpp_mean,       # Dose per pulse (Gy)
+            "v_uhdr_pct": v_uhdr_pct,   # V_UHDR (%)
+            "color": s.get("color", (1, 1, 1)),
+        }
+
+    def _refresh_drvh_plot(self):
+        self.drvh_figure.clear()
+        ax = self.drvh_figure.add_subplot(111)
+        uhdr = self._uhdr_spin.value()
+        self._drvh_plot_data = []
+        names = [n for n in self._selected_structure_names() if n in self._drvhs]
+        for name in names:
+            d = self._drvhs[name]
+            xs = d["dr"]
+            ys = d["volume_pct"]
+            color = tuple(d["color"])
+            v_uhdr = d["v_uhdr_pct"]
+            label = f"{name} (V_UHDR={v_uhdr:.0f}%)"
+            ax.plot(xs, ys, color=color, label=label, linewidth=1.8)
+            self._drvh_plot_data.append({"name": name, "x_disp": xs, "y": ys, "color": d["color"]})
+
+        if names:
+            ax.axvline(uhdr, color="red", linestyle="--", linewidth=1.2,
+                       label=f"UHDR ({uhdr:.0f} Gy/s)")
+            x_max = ax.get_xlim()[1]
+            if x_max > uhdr:
+                ax.axvspan(uhdr, x_max, alpha=0.12, color="red")
+
+        ax.set_xlabel("Dose Rate (Gy/s)")
+        ax.set_ylabel("Volume (%)")
+        ax.set_xlim(left=0)
+        ax.set_ylim(0, 105)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        if names:
+            ax.legend(loc="upper right", fontsize=8, frameon=False)
+
+        # Hover annotation — fresh per redraw.
+        self._drvh_annot = ax.annotate(
+            "", xy=(0, 0), xytext=(10, 10),
+            textcoords="offset points",
+            bbox=dict(boxstyle="round", fc="lightyellow", alpha=0.95),
+            arrowprops=dict(arrowstyle="->"),
+            fontsize=9,
+        )
+        self._drvh_annot.set_visible(False)
+
+        self.drvh_figure.tight_layout()
+        self.drvh_canvas.draw_idle()
+
+    def _refresh_drvh_metrics_table(self):
+        names = [n for n in self._selected_structure_names() if n in self._drvhs]
+        self.drvh_metrics_table.setRowCount(len(names))
+        for r, name in enumerate(names):
+            d = self._drvhs[name]
+            row = [
+                name,
+                f"{d['volume_cc']:.2f}",
+                f"{d['mean_mdr']:.2f}",
+                f"{d['max_mdr']:.2f}",
+                f"{d['MDR95']:.2f}",
+                f"{d['MDR50']:.2f}",
+                f"{d['MDR5']:.2f}",
+                f"{d['v_uhdr_pct']:.1f}",
+                f"{d['dpp_mean']:.4f}",
+                f"{d['idr_mean']:.1f}",
+            ]
+            for c, val in enumerate(row):
+                item = QTableWidgetItem(str(val))
+                if c == 0:
+                    cr, cg, cb = (int(v * 255) for v in d["color"])
+                    item.setForeground(QColor(cr, cg, cb))
+                self.drvh_metrics_table.setItem(r, c, item)
+
     # ── Hover tooltip ────────────────────────────────────────────────
 
     def _on_hover(self, event):
@@ -484,6 +815,46 @@ class DVHPanel(BasePanel):
         self._annot.set_visible(True)
         self.canvas.draw_idle()
 
+    def _on_drvh_hover(self, event):
+        if not getattr(self, "_drvh_plot_data", None) or self._drvh_annot is None:
+            return
+        ax = self.drvh_figure.axes[0] if self.drvh_figure.axes else None
+        if ax is None or event.inaxes is not ax:
+            if self._drvh_annot.get_visible():
+                self._drvh_annot.set_visible(False)
+                self.drvh_canvas.draw_idle()
+            return
+        x0, x1 = ax.get_xlim()
+        y0, y1 = ax.get_ylim()
+        x_rng = max(x1 - x0, 1e-9)
+        y_rng = max(y1 - y0, 1e-9)
+        best = None
+        for c in self._drvh_plot_data:
+            xs = np.asarray(c["x_disp"], dtype=np.float64)
+            ys = np.asarray(c["y"], dtype=np.float64)
+            if xs.size == 0:
+                continue
+            dx = (xs - event.xdata) / x_rng
+            dy = (ys - event.ydata) / y_rng
+            d2 = dx * dx + dy * dy
+            i = int(np.argmin(d2))
+            if best is None or d2[i] < best[0]:
+                best = (d2[i], c, i)
+        if best is None or best[0] > 0.0004:
+            if self._drvh_annot.get_visible():
+                self._drvh_annot.set_visible(False)
+                self.drvh_canvas.draw_idle()
+            return
+        _, c, i = best
+        x = float(c["x_disp"][i])
+        y = float(c["y"][i])
+        self._drvh_annot.xy = (x, y)
+        self._drvh_annot.set_text(
+            f"{c['name']}\nDR: {x:.1f} Gy/s\nVolume: {y:.1f} %"
+        )
+        self._drvh_annot.set_visible(True)
+        self.drvh_canvas.draw_idle()
+
     # ── Export ───────────────────────────────────────────────────────
 
     def _on_export_csv(self):
@@ -509,3 +880,70 @@ class DVHPanel(BasePanel):
             )
             return
         self.app.statusBar().showMessage(f"DVH exported: {path}")
+
+    def _on_export_pdf(self):
+        if not self._dvhs:
+            QMessageBox.information(self, "No DVHs", "Nothing to export yet.")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export DVH PDF", "dvh.pdf", "PDF (*.pdf)"
+        )
+        if not path:
+            return
+        try:
+            from panels.figures import export_dvh_pdf
+            title = getattr(self.app, "_current_study_path", None)
+            if title:
+                from pathlib import Path as _Path
+                import yaml as _yaml
+                try:
+                    title = (_yaml.safe_load(_Path(title).read_text()) or {}).get(
+                        "title", _Path(title).stem
+                    )
+                except Exception:
+                    title = _Path(title).stem
+            export_dvh_pdf(
+                path, self._dvhs, self._plot_data,
+                drvhs=self._drvhs,
+                drvh_plot_data=self._drvh_plot_data,
+                uhdr_threshold=self._uhdr_spin.value(),
+                title=title or "",
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Export failed", f"Could not write PDF:\n{exc}")
+            return
+        self.app.statusBar().showMessage(f"DVH PDF exported: {path}")
+
+    def _on_export_drvh_csv(self):
+        if not self._drvhs:
+            QMessageBox.information(self, "No DRVH", "Compute DRVH first.")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export DRVH CSV", "drvh.csv", "CSV (*.csv)"
+        )
+        if not path:
+            return
+        prf = self._prf_spin.value()
+        tau_us = self._pulse_us_spin.value()
+        n_p = self._n_pulses_spin.value()
+        uhdr = self._uhdr_spin.value()
+        T_total = max((n_p - 1) / prf + tau_us / 1_000_000.0, 1e-12)
+        try:
+            with open(path, "w", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["# DRVH export — FLASH TPS"])
+                w.writerow(["# PRF (Hz)", prf])
+                w.writerow(["# Pulse duration (µs)", tau_us])
+                w.writerow(["# N pulses", n_p])
+                w.writerow([f"# T_irr (ms)", f"{T_total * 1000:.4f}"])
+                w.writerow([f"# UHDR threshold (Gy/s)", uhdr])
+                w.writerow([])
+                for name, d in self._drvhs.items():
+                    w.writerow([f"{name} DR (Gy/s)", f"{name} volume (%)"])
+                    for x, y in zip(d["dr"], d["volume_pct"]):
+                        w.writerow([f"{x:.4f}", f"{y:.4f}"])
+                    w.writerow([])
+        except OSError as exc:
+            QMessageBox.critical(self, "Export failed", f"Could not write CSV:\n{exc}")
+            return
+        self.app.statusBar().showMessage(f"DRVH exported: {path}")

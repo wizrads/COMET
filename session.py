@@ -11,6 +11,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
 import yaml
 
 from PySide6.QtCore import Qt
@@ -20,6 +21,28 @@ _CONFIG_FILE = Path.home() / ".ct_viewer" / "config.yaml"
 _PROJECT_STUDIES = Path(__file__).parent / "studies"
 _FALLBACK_STUDIES = Path.home() / ".ct_viewer" / "studies"
 log = logging.getLogger(__name__)
+
+
+def _to_python(obj):
+    """Recursively convert numpy scalars / arrays to native Python types.
+
+    yaml.safe_dump rejects numpy.float64/int64/ndarray — this strips them
+    before serialisation so studies with VTK-derived world coordinates save
+    without error.
+    """
+    if isinstance(obj, dict):
+        return {k: _to_python(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_to_python(x) for x in obj]
+    if isinstance(obj, np.floating):
+        return float(obj)
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    return obj
 
 
 def get_studies_dir() -> Path:
@@ -175,7 +198,7 @@ def save_study(title: str, app) -> Path:
     studies_dir.mkdir(parents=True, exist_ok=True)
     safe = re.sub(r"[^A-Za-z0-9_\-]", "_", title) or "study"
     out_path = studies_dir / f"{safe}.yaml"
-    out_path.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
+    out_path.write_text(yaml.safe_dump(_to_python(data), allow_unicode=True, sort_keys=False))
     return out_path
 
 

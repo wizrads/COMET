@@ -19,7 +19,9 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
+    QDoubleSpinBox,
     QFileDialog,
+    QFormLayout,
     QGroupBox,
     QHBoxLayout,
     QInputDialog,
@@ -34,7 +36,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from panels.base import BasePanel
+from panels.base import BasePanel, NoScrollDoubleSpinBox
 
 
 def _set_topas(content, key, rhs):
@@ -111,6 +113,11 @@ class MonteCarloPanel(BasePanel):
 
     _CFG_PATH = Path.home() / ".ct_viewer" / "mc_config.json"
 
+    _DEFAULT_TEMPLATE = (
+        Path(__file__).resolve().parent.parent
+        / "data" / "topas_templates" / "phsp_template_default.txt"
+    )
+
     def __init__(self, app):
         # Init state before _build() runs
         self._cfg = {
@@ -121,6 +128,9 @@ class MonteCarloPanel(BasePanel):
             "template_file": "",
             "num_histories": 1_000_000,
             "beam_source_mode": "param",
+            "trans_x": 0.0,
+            "trans_y": 0.0,
+            "trans_z": 0.0,
         }
         self._load_cfg()
         self.topas_path = self._cfg.get("topas_path", "")
@@ -131,7 +141,14 @@ class MonteCarloPanel(BasePanel):
         self.beam_source_mode = self._cfg.get("beam_source_mode", "param") or "param"
         self.phsp_file = self._cfg.get("phsp_file", "")
         self.template_file = self._cfg.get("template_file", "")
+        # Auto-load bundled default template when none has been set yet
+        if not self.template_file and self._DEFAULT_TEMPLATE.exists():
+            self.template_file = str(self._DEFAULT_TEMPLATE)
+            self._cfg["template_file"] = self.template_file
         self.num_histories = int(self._cfg.get("num_histories", 1_000_000) or 1_000_000)
+        self._trans_x = float(self._cfg.get("trans_x", 0.0))
+        self._trans_y = float(self._cfg.get("trans_y", 0.0))
+        self._trans_z = float(self._cfg.get("trans_z", 0.0))
         self._phsp_temp_run_file = None
         self.preview_process = None
         self._qt_preview_file = None
@@ -327,6 +344,33 @@ class MonteCarloPanel(BasePanel):
         self._rb_premade.setChecked(True)
         self._aperture_stack.setCurrentIndex(0)
 
+        # ---- Patient Position ----
+        pos_box = QGroupBox("Patient Position (cm)")
+        pos_form = QFormLayout(pos_box)
+        pos_form.setContentsMargins(8, 8, 8, 8)
+        pos_form.setSpacing(4)
+
+        def _trans_spin(init_val):
+            sp = NoScrollDoubleSpinBox()
+            sp.setRange(-50.0, 50.0)
+            sp.setDecimals(2)
+            sp.setSingleStep(0.1)
+            sp.setValue(init_val)
+            sp.setMaximumWidth(130)
+            return sp
+
+        self._trans_x_spin = _trans_spin(self._trans_x)
+        self._trans_y_spin = _trans_spin(self._trans_y)
+        self._trans_z_spin = _trans_spin(self._trans_z)
+        pos_form.addRow("TransX:", self._trans_x_spin)
+        pos_form.addRow("TransY:", self._trans_y_spin)
+        pos_form.addRow("TransZ:", self._trans_z_spin)
+        self._trans_x_spin.valueChanged.connect(self._on_trans_changed)
+        self._trans_y_spin.valueChanged.connect(self._on_trans_changed)
+        self._trans_z_spin.valueChanged.connect(self._on_trans_changed)
+        sb.addWidget(pos_box)
+        sb.addWidget(self._separator())
+
         sb.addWidget(QLabel("Simulation"))
         self._btn_preview = QPushButton("Preview Geometry")
         self._btn_preview.clicked.connect(self._on_preview_geometry)
@@ -470,6 +514,11 @@ class MonteCarloPanel(BasePanel):
             self.beam_source_mode = "phsp"
             self._param_mode_widget.setVisible(False)
             self._phsp_mode_widget.setVisible(True)
+            # Auto-load bundled default template on first switch to phsp mode
+            if not self.template_file and self._DEFAULT_TEMPLATE.exists():
+                self.template_file = str(self._DEFAULT_TEMPLATE)
+                self._cfg["template_file"] = self.template_file
+                self._update_labels()
         self._cfg["beam_source_mode"] = self.beam_source_mode
         self._save_cfg()
 
@@ -535,23 +584,26 @@ class MonteCarloPanel(BasePanel):
         self._save_cfg()
         self._update_labels()
 
-    def set_aperture_file(self, path, dicom_shift_cm=None):
+    def _on_trans_changed(self):
+        self._cfg["trans_x"] = self._trans_x_spin.value()
+        self._cfg["trans_y"] = self._trans_y_spin.value()
+        self._cfg["trans_z"] = self._trans_z_spin.value()
+        self._save_cfg()
+
+    def set_aperture_file(self, path):
         """Public entry point: register a .ap path, persist it, inject into TOPAS.
 
-        ``dicom_shift_cm`` (optional): (TransX, TransY) in cm written into
-        ``d:Ge/Patient/TransX`` and ``d:Ge/Patient/TransY`` so the DICOM
-        slides to align the ROI centroid with the (centred) aperture's CAX.
-        ``None`` keeps the existing values. The shift only affects where
-        the patient sits in TOPAS world for the simulation; DoseOnCTGrid
-        scores on the patient's voxel grid in the patient's own frame, so
-        the output RTDOSE's IPP/IOP match the source CT and overlay
-        directly with no compensation needed.
+        Patient translation (TransX/Y/Z) is taken from the Patient Position
+        spinboxes — set those before calling this method if you need to shift
+        the patient. The shift only affects where the patient sits in TOPAS
+        world; DoseOnCTGrid scores on the patient's voxel grid so the output
+        RTDOSE overlays the source CT directly with no compensation needed.
         """
         self.aperture_file = path
         self._cfg["aperture_file"] = path
         self._save_cfg()
         self._update_labels()
-        self._apply_aperture(path, dicom_shift_cm=dicom_shift_cm)
+        self._apply_aperture(path)
 
     # ── Simulation ────────────────────────────────────────────────────────
 
@@ -852,20 +904,9 @@ class MonteCarloPanel(BasePanel):
 
         self._console_sig.emit(
             f"=== Preview Launched (PID {self.preview_process.pid}) ===\n"
-            f"Preview file: {preview_path}\n{'=' * 60}\n\n"
-        )
-        QMessageBox.information(
-            self,
-            "Preview Launched",
-            "TOPAS Qt visualizer launched.\n\n"
-            "To close it cleanly:\n"
-            "  • Type 'exit' in the Session command box at the bottom of "
-            "the Qt window and press Enter, OR\n"
-            "  • Use the File → Quit menu in the Qt window.\n\n"
-            "Clicking the window's X button alone will leave the TOPAS "
-            "process running in the background — Geant4's command-line "
-            "session keeps it alive until 'exit' is sent.\n\n"
-            "The preview file will be deleted automatically on next launch.",
+            f"Preview file: {preview_path}\n"
+            f"To close: type 'exit' in the TOPAS command box, or use File → Quit.\n"
+            f"{'=' * 60}\n\n"
         )
 
     def _on_stop_mc(self):
@@ -906,7 +947,7 @@ class MonteCarloPanel(BasePanel):
 
     # ── Aperture injection ────────────────────────────────────────────────
 
-    def _apply_aperture(self, aperture_path, dicom_shift_cm=None):
+    def _apply_aperture(self, aperture_path):
         if not os.path.exists(aperture_path):
             QMessageBox.warning(self, "Invalid Aperture", "Aperture file not found.")
             return
@@ -938,7 +979,7 @@ class MonteCarloPanel(BasePanel):
             return
         self.aperture_radius_cm = radius_cm
         try:
-            names = self._inject_aperture(aperture_path, dicom_shift_cm=dicom_shift_cm)
+            names = self._inject_aperture(aperture_path)
         except RuntimeError as exc:
             QMessageBox.critical(self, "Insertion Failed", str(exc))
             return
@@ -1008,7 +1049,7 @@ class MonteCarloPanel(BasePanel):
         self._save_cfg()
         self._update_labels()
 
-    def _inject_aperture(self, aperture_path, dicom_shift_cm=None):
+    def _inject_aperture(self, aperture_path):
         """Update every TsAperture component in the .params to reference
         ``aperture_path``. Returns the list of component names touched.
 
@@ -1016,10 +1057,9 @@ class MonteCarloPanel(BasePanel):
         ``FileFormat = "XYCoordinates"`` (first line = N, then N lines of
         ``x,y`` in millimeters).
 
-        ``dicom_shift_cm`` (optional): (TransX, TransY) in cm written into
-        ``d:Ge/Patient/TransX`` and ``d:Ge/Patient/TransY`` so the DICOM
-        volume slides in the BEV plane to align the ROI centroid with the
-        aperture's CAX. The aperture geometry stays fixed at the origin.
+        Patient translation (TransX/Y/Z) is always written from the Patient
+        Position spinboxes so aperture injection and manual positioning stay
+        in sync.
         """
         target = self._active_param_path()
         with open(target, encoding="utf-8") as f:
@@ -1034,15 +1074,16 @@ class MonteCarloPanel(BasePanel):
         for name in names:
             content = _set_topas(content, f"s:Ge/{name}/InputFile", f'"{rel}"')
             content = _set_topas(content, f"s:Ge/{name}/FileFormat", '"XYCoordinates"')
-        if dicom_shift_cm is not None:
-            dx, dy = dicom_shift_cm
-            content = _set_topas(content, "d:Ge/Patient/TransX", f"{dx:.4f} cm")
-            content = _set_topas(content, "d:Ge/Patient/TransY", f"{dy:.4f} cm")
-            self._console_sig.emit(
-                f"  [DICOM shift] Patient/TransX = {dx:.4f} cm, "
-                f"Patient/TransY = {dy:.4f} cm "
-                f"(written to {os.path.basename(target)})\n"
-            )
+        dx = self._trans_x_spin.value()
+        dy = self._trans_y_spin.value()
+        dz = self._trans_z_spin.value()
+        content = _set_topas(content, "d:Ge/Patient/TransX", f"{dx:.4f} cm")
+        content = _set_topas(content, "d:Ge/Patient/TransY", f"{dy:.4f} cm")
+        content = _set_topas(content, "d:Ge/Patient/TransZ", f"{dz:.4f} cm")
+        self._console_sig.emit(
+            f"  [Patient position] TransX={dx:.4f} cm, TransY={dy:.4f} cm, "
+            f"TransZ={dz:.4f} cm (written to {os.path.basename(target)})\n"
+        )
         backup = target + ".bak"
         if not os.path.exists(backup):
             shutil.copyfile(target, backup)

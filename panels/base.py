@@ -13,15 +13,54 @@ specific layout.
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QDoubleSpinBox,
     QFrame,
     QHBoxLayout,
     QLabel,
     QSizePolicy,
     QSlider,
+    QSpinBox,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
+
+
+class NoScrollDoubleSpinBox(QDoubleSpinBox):
+    """QDoubleSpinBox that only responds to wheel events when it has focus.
+
+    The default focus policy for QDoubleSpinBox is Qt.WheelFocus, which means
+    a wheel event grants focus to the widget *before* wheelEvent fires — so
+    hasFocus() is always True by the time we check it.  Setting StrongFocus
+    prevents the wheel from granting focus, making the check reliable.
+
+    Result: scrolling the sidebar scrolls normally; only after clicking into a
+    spinbox does scrolling change its value.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def wheelEvent(self, event):
+        if self.hasFocus():
+            super().wheelEvent(event)
+        else:
+            event.ignore()
+
+
+class NoScrollSpinBox(QSpinBox):
+    """QSpinBox equivalent of NoScrollDoubleSpinBox."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def wheelEvent(self, event):
+        if self.hasFocus():
+            super().wheelEvent(event)
+        else:
+            event.ignore()
 
 
 class BasePanel(QWidget):
@@ -80,6 +119,7 @@ class BasePanel(QWidget):
         s = QSlider(Qt.Horizontal)
         s.setRange(lo, hi)
         s.setValue(val)
+        s.setAutoFillBackground(True)
         return s
 
     @staticmethod
