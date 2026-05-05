@@ -79,6 +79,46 @@ follow-ups for each feature live in the per-feature sections below.
 
 ---
 
+# TODO — DVH panel follow-ups
+
+The DVH panel is implemented in [panels/dvh.py](panels/dvh.py) using
+`dicompylercore.dvhcalc.get_dvh` for RTSTRUCT structures and a
+mask-based numpy fallback for NIfTI seg structures. Items deferred:
+
+- [ ] **Smoke-test on real data**: load DICOM CT + RTSTRUCT + RTDose,
+      navigate to DVH tab (`Ctrl+5`), confirm structure list populates,
+      curves render with the right colours, and metrics table shows
+      reasonable values for at least one structure (compare against a
+      known-good DVH from another tool — e.g. dicompyler GUI).
+- [ ] **Mask-fallback path**: load a NIfTI seg, navigate to DVH tab,
+      confirm a curve is computed (may differ from a contour-based
+      reference because of mask discretisation; that's expected).
+- [ ] **Live refresh**: today the DVH refreshes only on tab `showEvent`
+      and the manual Refresh button. If you change the Reference
+      Point or Prescription Dose, you must re-enter the DVH tab to
+      see the update. Consider adding a Qt signal from CTViewerPanel
+      when its dose state changes (e.g. `dose_state_changed = Signal()`)
+      and connect it in `DVHPanel._build`.
+- [ ] **Bin width control**: mask-fallback uses a hard-coded 1000 bins
+      from 0 to `max(dose × 1.05, Rx × 1.5)`. Consider a sidebar
+      spinner if you want finer/coarser histograms for differential
+      DVH plots.
+- [ ] **D-something / V-something configurability**: the metrics table
+      hard-codes D95, D2cc, V_Rx. Consider a column-config dialog
+      (D5, D50, D90, D98, D99, V20Gy, etc.).
+- [ ] **PNG export**: currently only CSV. Add `figure.savefig(path)`
+      via the Export button or a separate "Save figure…" entry.
+- [ ] **Cache RTSTRUCT-path DVHs across recomputes** — `dvhcalc.get_dvh`
+      is cheap on a mouse phantom but can be slow on full clinical
+      structures. If recompute becomes noticeable, cache by
+      (rtstruct_id, dose_id, roi_number) and only rescale bins on
+      ref-point / scale changes.
+- [ ] **NIfTI ↔ RTSTRUCT consistency check**: if the same anatomy is
+      loaded both ways, compare DVHs as a sanity test (mask path
+      should be close to contour path within a few %).
+
+---
+
 # TODO — Phase Space mode follow-ups
 
 Things you (the user) need to handle yourself before the Phase Space beam-

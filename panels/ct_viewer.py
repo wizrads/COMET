@@ -88,6 +88,8 @@ class CTViewerPanel(BasePanel):
 
         self.structures = {}
         self.rtstruct_path = None
+        self._rtstruct_ds = None              # retained pydicom RTSTRUCT Dataset (DVH input)
+        self._dose_ds = None                  # retained pydicom RTDose Dataset (DVH input)
         self.dose_image = None
         self.dose_reslices = {}
         self.dose_actors = {}
@@ -1372,6 +1374,8 @@ class CTViewerPanel(BasePanel):
         self.isodose_legend_actors.clear()
         self.dose_image = None
         self._max_dose = 1.0
+        self._dose_ds = None
+        self._rtstruct_ds = None
         if hasattr(self, "struct_list"):
             self.struct_list.blockSignals(True)
             self.struct_list.clear()
@@ -1424,6 +1428,18 @@ class CTViewerPanel(BasePanel):
 
         names = rtstruct.get_roi_names()
         roi_colors = self._rtstruct_roi_colors(path)
+        # Retain the parsed RTSTRUCT Dataset and a name→ROINumber map for
+        # dicompyler-core (DVH panel uses these to compute contour-based DVHs).
+        try:
+            import pydicom
+            self._rtstruct_ds = pydicom.dcmread(path)
+            name_to_roi = {
+                getattr(it, "ROIName", f"ROI_{it.ROINumber}"): int(it.ROINumber)
+                for it in getattr(self._rtstruct_ds, "StructureSetROISequence", [])
+            }
+        except Exception:
+            self._rtstruct_ds = None
+            name_to_roi = {}
         opacity = self.struct_opacity_slider.value() / 100.0
         new_structures = {}
         for i, name in enumerate(names):
@@ -1441,6 +1457,7 @@ class CTViewerPanel(BasePanel):
             new_structures[name] = {
                 "color": color, "vtk_mask": mask_vtk,
                 "actor_3d": actor_3d, "overlays": overlays, "visible": True,
+                "roi_number": name_to_roi.get(name),
             }
 
         if not new_structures:
@@ -1677,6 +1694,7 @@ class CTViewerPanel(BasePanel):
             new_structures[name] = {
                 "color": color, "vtk_mask": mask_vtk,
                 "actor_3d": actor_3d, "overlays": overlays, "visible": True,
+                "roi_number": None,    # NIfTI seg has no RTSTRUCT — DVH uses mask fallback
             }
 
         if not new_structures:
@@ -1709,6 +1727,9 @@ class CTViewerPanel(BasePanel):
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Could not read file:\n{e}")
             return
+        # Retain the parsed Dataset for the DVH panel (dicompyler-core
+        # accepts pydicom Datasets directly via dvhcalc.get_dvh).
+        self._dose_ds = ds
 
         try:
             scaling = float(ds.DoseGridScaling)

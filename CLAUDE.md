@@ -54,7 +54,8 @@ panels/
   ct_viewer.py           CTViewerPanel — VTK 2x2 MPR + 3D + RT overlays + sidebar
   collimator.py          CollimatorPanel — placeholder
   monte_carlo.py         MonteCarloPanel — TOPAS run controller + console
-  dvh.py                 DVHPanel — placeholder
+  dvh.py                 DVHPanel — DVHs via dicompyler-core +
+                         matplotlib plot + per-structure metrics table
   ai.py                  AIPanel — placeholder
 to_refactor/             Legacy wxPython source for the panels still to port
 archive/                 Old gui.py and pure-VTK reference implementations
@@ -284,11 +285,38 @@ Opacity: -1000→0, -50→0.05, 40→0.15, 400→0.4, 600→0.8, 1000→1.0
 Color: air=black, fat=tan, soft tissue=pink, bone=white
 Gradient opacity on (surface enhancement), shading on.
 
+## DVH panel
+
+A real DVH plot via [dicompyler-core](https://dicompyler-core.readthedocs.io/).
+
+Pulls structures + retained pydicom Datasets from `CTViewerPanel` on
+tab show:
+
+- For RTSTRUCT-loaded structures (with a stored `roi_number`),
+  `dicompylercore.dvhcalc.get_dvh(_rtstruct_ds, _dose_ds, roi_number)`
+  computes a contour-based cumulative DVH.
+- For NIfTI-seg-loaded structures (no `roi_number`), a fallback in
+  `DVHPanel._compute_dvh_from_mask` resamples the structure mask onto
+  the dose grid (nearest-neighbour `vtkImageReslice`), histograms
+  `_dose_raw[mask]`, and wraps the result in
+  `dicompylercore.dvh.DVH(counts=…, bins=…)` so the plot/metrics code
+  is uniform.
+
+The effective dose scale (`dose_scale_spin × ref_dose_scale_factor`,
+folded into the spinner by the Reference Point feature) is applied by
+multiplying the DVH bins. The relative-dose toggle uses the
+prescription value. The metrics table shows Volume, Mean, Max, D95,
+D2cc, V_Rx per structure.
+
+Auto-refresh on `showEvent` (tab activation). Cross-panel Qt signals
+for live refresh on dose/Rx changes are deferred to TODO.md.
+
 ## Dependencies
 
 - `vtk` (tested with VTK 9+)
 - `PySide6`
 - `numpy`, `pydicom`, `rt-utils`
+- `dicompyler-core`, `matplotlib` — DVH panel
 - `utils.py` — `read_dicom_to_vtk` (SimpleITK-backed DICOM loader returning
   vtkImageData + canonical LPS F/G/N), `extract_orientation` (NIfTI only),
   `get_mpr_params`, `edge_labels`, `update_rulers`, `save_nifti`,
