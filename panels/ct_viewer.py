@@ -2531,7 +2531,9 @@ class CTViewerPanel(BasePanel):
             plane_origin = d["reslice"].GetResliceAxesOrigin()
             sp = d["spacing"] if d.get("spacing") else 1.0
             visible = abs(world[axis] - plane_origin[axis]) <= abs(sp) * 0.5
-            d["ref_point_actor_2d"].SetVisibility(visible)
+            # Comparisons involving NumPy-derived centroids yield np.bool_,
+            # while VTK's Python wrapper requires a native bool/int.
+            d["ref_point_actor_2d"].SetVisibility(bool(visible))
 
     # ── Mode-dispatch & param-change handlers ────────────────────────────
 
