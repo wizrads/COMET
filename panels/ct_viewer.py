@@ -2314,6 +2314,11 @@ class CTViewerPanel(BasePanel):
         idx = self.ref_structure_combo.findText(current)
         self.ref_structure_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.ref_structure_combo.blockSignals(False)
+        # Signals are deliberately blocked while the combo is rebuilt, so
+        # keep the cached selection in sync explicitly.  Otherwise the UI can
+        # show a structure while normalization still sees the previous value.
+        selected = self.ref_structure_combo.currentText()
+        self.ref_structure_name = None if selected == "(none)" else selected
 
     def _apply_ref_anchor_visibility(self):
         """Show/hide ref-point widgets based on the current anchor mode."""
@@ -2533,10 +2538,22 @@ class CTViewerPanel(BasePanel):
     def _update_ref_point_dose(self):
         """Compute the anchor value for the active mode, set scale factor,
         rebuild dose pipeline."""
+        # Treat the controls as the source of truth at the moment Normalize is
+        # clicked.  Combo boxes can be repopulated with signals blocked, and a
+        # stale cached value previously made this action return silently even
+        # though the requested mode and structure were visible in the UI.
+        mode_index = self.ref_anchor_combo.currentIndex()
+        self.ref_anchor_mode = ("click", "centroid", "dvh_stat")[mode_index]
+        selected = self.ref_structure_combo.currentText()
+        self.ref_structure_name = None if selected == "(none)" else selected
+        self.ref_dvh_stat = self.ref_dvh_stat_combo.currentText()
+        self.ref_target_pct = float(self.ref_target_spin.value())
+        self.prescription_dose = float(self.prescription_dose_spin.value())
+
         if not hasattr(self, "_dose_raw"):
             self.ref_dose_scale_factor = 1.0
             self.ref_point_anchor_value = None
-            self._refresh_ref_point_label()
+            self.ref_point_lbl.setText("Normalization failed: load an RTDose first.")
             return
 
         anchor_value, n_voxels, summary = None, None, ""
@@ -2555,7 +2572,9 @@ class CTViewerPanel(BasePanel):
 
         elif mode == "centroid":
             if not self.ref_structure_name:
-                self._refresh_ref_point_label()
+                self.ref_point_lbl.setText(
+                    "Normalization failed: select a structure."
+                )
                 return
             centroid = self._compute_structure_centroid_mm(self.ref_structure_name)
             if centroid is None:
@@ -2576,13 +2595,18 @@ class CTViewerPanel(BasePanel):
 
         elif mode == "dvh_stat":
             if not self.ref_structure_name:
-                self._refresh_ref_point_label()
+                self.ref_point_lbl.setText(
+                    "Normalization failed: select a structure."
+                )
                 return
             anchor_value, n_voxels = self._compute_dvh_stat(
                 self.ref_structure_name, self.ref_dvh_stat
             )
             if anchor_value is None:
-                self._refresh_ref_point_label()
+                self.ref_point_lbl.setText(
+                    "Normalization failed: the selected structure does not "
+                    "overlap the dose grid."
+                )
                 return
             centroid = self._compute_structure_centroid_mm(self.ref_structure_name)
             if centroid is not None:
@@ -2643,7 +2667,7 @@ class CTViewerPanel(BasePanel):
             )
             self.ref_point_lbl.setText(
                 f"{coord}{summary}\n"
-                f"Raw {self.ref_point_anchor_value:.3f} Gy → "
+                f"Raw {self.ref_point_anchor_value:.6g} Gy → "
                 f"{target_dose:.2f} Gy "
                 f"({self.ref_target_pct:.1f}% × Rx, ×{eff_scale:.3f})"
             )
