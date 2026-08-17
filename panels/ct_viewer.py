@@ -1533,7 +1533,7 @@ class CTViewerPanel(BasePanel):
         self._refresh_ref_structure_combo()
 
     def _build_mask_vtk_image_from_rtutils(self, mask):
-        vol = np.ascontiguousarray(mask.transpose(2, 0, 1).astype(np.uint8))
+        vol = np.ascontiguousarray(mask.transpose(2, 1, 0).astype(np.uint8))
         return self._build_mask_vtk_image(
             vol, self.image.GetDimensions(), self.image.GetSpacing(), self.image.GetOrigin()
         )
