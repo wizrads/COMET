@@ -1462,23 +1462,42 @@ class CTViewerPanel(BasePanel):
             name_to_roi = {}
         opacity = self.struct_opacity_slider.value() / 100.0
         new_structures = {}
-        for i, name in enumerate(names):
-            try:
-                mask = rtstruct.get_roi_mask_by_name(name)
-            except Exception:
-                continue
-            if not mask.any():
-                continue
-            color = roi_colors.get(name) or self._auto_color(i, len(names))
-            mask_vtk = self._build_mask_vtk_image_from_rtutils(mask)
-            actor_3d = self._make_mask_3d_actor(mask_vtk, color, opacity)
-            self.ren_3d.AddActor(actor_3d)
-            overlays = self._make_mask_2d_overlays(mask_vtk, color, opacity)
-            new_structures[name] = {
-                "color": color, "vtk_mask": mask_vtk,
-                "actor_3d": actor_3d, "overlays": overlays, "visible": True,
-                "roi_number": name_to_roi.get(name),
-            }
+        # rt-utils allocates each OpenCV mask as (Columns, Rows), although
+        # OpenCV interprets a 2D array as (Rows, Columns). Square clinical
+        # images hide the bug; this mouse CT is non-square (191 x 164), so the
+        # contours otherwise rasterize on a swapped/clipped canvas. Temporarily
+        # exchange only these metadata values so rt-utils allocates the correct
+        # (Rows, Columns) canvas, then restore the DICOM datasets immediately.
+        series_dimensions = []
+        for series_slice in getattr(rtstruct, "series_data", []):
+            rows = int(series_slice.Rows)
+            columns = int(series_slice.Columns)
+            series_dimensions.append((series_slice, rows, columns))
+            if rows != columns:
+                series_slice.Rows = columns
+                series_slice.Columns = rows
+        try:
+            for i, name in enumerate(names):
+                try:
+                    mask = rtstruct.get_roi_mask_by_name(name)
+                except Exception:
+                    continue
+                if not mask.any():
+                    continue
+                color = roi_colors.get(name) or self._auto_color(i, len(names))
+                mask_vtk = self._build_mask_vtk_image_from_rtutils(mask)
+                actor_3d = self._make_mask_3d_actor(mask_vtk, color, opacity)
+                self.ren_3d.AddActor(actor_3d)
+                overlays = self._make_mask_2d_overlays(mask_vtk, color, opacity)
+                new_structures[name] = {
+                    "color": color, "vtk_mask": mask_vtk,
+                    "actor_3d": actor_3d, "overlays": overlays, "visible": True,
+                    "roi_number": name_to_roi.get(name),
+                }
+        finally:
+            for series_slice, rows, columns in series_dimensions:
+                series_slice.Rows = rows
+                series_slice.Columns = columns
 
         if not new_structures:
             QMessageBox.information(self, "RTStruct", "No non-empty structures found.")
@@ -1533,7 +1552,9 @@ class CTViewerPanel(BasePanel):
         self._refresh_ref_structure_combo()
 
     def _build_mask_vtk_image_from_rtutils(self, mask):
-        vol = np.ascontiguousarray(mask.transpose(2, 1, 0).astype(np.uint8))
+        # rt-utils returns (Rows, Columns, Slices) after the non-square canvas
+        # workaround above; VTK's flat scalar order is (Z, Y, X).
+        vol = np.ascontiguousarray(mask.transpose(2, 0, 1).astype(np.uint8))
         return self._build_mask_vtk_image(
             vol, self.image.GetDimensions(), self.image.GetSpacing(), self.image.GetOrigin()
         )
