@@ -7,6 +7,7 @@ Reads ``self.app.recents`` and writes to ``self.app.statusBar()`` /
 ``self.app.home_panel.refresh_status()``.
 """
 
+import csv
 import os
 
 import numpy as np
@@ -55,6 +56,46 @@ VIEWPORTS = {
     "Sagittal": (0.0, 0.0, 0.5, 0.5),
     "3D": (0.5, 0.0, 1.0, 0.5),
 }
+
+
+def _nifti_label_metadata(path):
+    """Return label names/colors from a Slicer ``.labels.csv`` sidecar.
+
+    A segmentation named ``Segmentation.nii`` or ``Segmentation.nii.gz`` is
+    paired with ``Segmentation.labels.csv``. Missing or malformed metadata is
+    ignored per row so the NIfTI labelmap still loads with generic names.
+    """
+    lower_path = path.lower()
+    if lower_path.endswith(".nii.gz"):
+        sidecar = path[:-7] + ".labels.csv"
+    elif lower_path.endswith(".nii"):
+        sidecar = path[:-4] + ".labels.csv"
+    else:
+        sidecar = os.path.splitext(path)[0] + ".labels.csv"
+    if not os.path.isfile(sidecar):
+        return {}, None
+
+    metadata = {}
+    try:
+        with open(sidecar, newline="", encoding="utf-8-sig") as stream:
+            for row in csv.DictReader(stream):
+                try:
+                    label = int(row.get("LabelValue", ""))
+                except (TypeError, ValueError):
+                    continue
+                name = (row.get("Name") or "").strip()
+                color = None
+                try:
+                    rgb = [float(row[f"Color_{channel}"]) for channel in "RGB"]
+                    if all(np.isfinite(c) and 0.0 <= c <= 255.0 for c in rgb):
+                        color = tuple(c / 255.0 for c in rgb)
+                except (KeyError, TypeError, ValueError):
+                    pass
+                metadata[label] = {"name": name, "color": color}
+    except (OSError, UnicodeError, csv.Error):
+        return {}, sidecar
+    return metadata, sidecar
+
 
 
 class CTViewerPanel(BasePanel):
@@ -2043,6 +2084,7 @@ class CTViewerPanel(BasePanel):
         if not labels:
             QMessageBox.information(self, "NIfTI Seg", "No non-zero labels found.")
             return
+        label_metadata, label_sidecar = _nifti_label_metadata(path)
 
         spacing = seg_img.GetSpacing()
         origin = seg_img.GetOrigin()
@@ -2054,18 +2096,20 @@ class CTViewerPanel(BasePanel):
             mask_vol = (arr == label).astype(np.uint8)
             if not mask_vol.any():
                 continue
-            color = self._auto_color(idx, len(labels))
+            metadata = label_metadata.get(label, {})
+            color = metadata.get("color") or self._auto_color(idx, len(labels))
             mask_vtk = self._build_mask_vtk_image(mask_vol, dims, spacing, origin)
             actor_3d = self._make_mask_3d_actor(mask_vtk, color, opacity)
             self.ren_3d.AddActor(actor_3d)
             overlays = self._make_mask_2d_overlays(mask_vtk, color, opacity)
-            name = f"{base}_L{label}"
-            while name in self.structures:
+            name = metadata.get("name") or f"{base}_L{label}"
+            while name in self.structures or name in new_structures:
                 name += "_"
             new_structures[name] = {
                 "color": color, "vtk_mask": mask_vtk,
                 "actor_3d": actor_3d, "overlays": overlays, "visible": True,
                 "roi_number": None,    # NIfTI seg has no RTSTRUCT — DVH uses mask fallback
+                "label_value": label,
             }
 
         if not new_structures:
@@ -2074,9 +2118,15 @@ class CTViewerPanel(BasePanel):
 
         self._add_structures_to_list(new_structures)
         self._nifti_seg_path = path
+        self._nifti_label_sidecar_path = label_sidecar if label_metadata else None
         self.render_window.Render()
         self.app.home_panel.refresh_status()
-        self.app.statusBar().showMessage(f"Loaded {len(new_structures)} label(s) from {path}")
+        metadata_note = (
+            f" using {os.path.basename(label_sidecar)}" if label_metadata else ""
+        )
+        self.app.statusBar().showMessage(
+            f"Loaded {len(new_structures)} label(s){metadata_note} from {path}"
+        )
 
     def _on_load_rtdose(self):
         self.vtk_widget.clearFocus()
