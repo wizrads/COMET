@@ -354,6 +354,17 @@ but its raw-RTDose bin scheme combined badly with our downstream
 ref-point normalization — the mask-based approach is robust to
 arbitrary `eff_scale` values.
 
+### Dose grid coverage (TPS-008)
+
+A TOPAS scorer covers the cropped simulation CT while structures are drawn
+on the full uncropped one, so step 1's resample silently discards whatever
+falls outside the dose grid. `utils.dose_grid_coverage()` reports the
+covered fraction (exact box test — both grids are axis-aligned in LPS).
+It appears as the **Dose cov.** column in both metrics tables, as a line on
+the DVH figure, and in the CT panel's normalization label when the anchor is
+a `Structure DVH stat`. Below `utils.DOSE_COVERAGE_WARN_THRESHOLD` it is
+flagged amber, never refused. Covered by `tests/test_dose_coverage.py`.
+
 UI: matplotlib `FigureCanvasQTAgg` + `NavigationToolbar2QT` (pan /
 zoom / save), structure-list sidebar with checkboxes, side metrics
 table, hover annotation showing `Dose / Volume` at the cursor.

@@ -11,3 +11,4 @@ tests/*
 # failure mode is a silently mirrored structure, so it belongs in the repo.
 # Runs headless (no Qt): python tests/test_rtstruct_orientation.py
 !tests/test_rtstruct_orientation.py
+!tests/test_dose_coverage.py

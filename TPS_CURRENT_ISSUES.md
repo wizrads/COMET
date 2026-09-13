@@ -19,7 +19,7 @@ prioritize the work.
 | TPS-005 | NIfTI segmentation label names and colors are imported only from a `.labels.csv` sidecar; embedded metadata (Slicer `.seg.nrrd`, DICOM SEG) is still ignored. | Partly fixed on branch `angela` | Export a `.labels.csv` next to the segmentation, or keep an external label map. |
 | TPS-006 | The TPS has no persistent **Rename ROI** operation. | Open | Session-only renaming; maintain the label-number mapping externally. |
 | TPS-007 | DICOM RTSTRUCT/ROI import needs broader compatibility and clearer validation/error reporting. | Partly fixed on branch `angela`; remaining validation open | Use the aligned NIfTI segmentation when RTSTRUCT import is unreliable. |
-| TPS-008 | The TPS does not warn when an ROI is only partially covered by the cropped RTDOSE grid. The resulting ROI volume and DVH can be incomplete. | Open; dosimetric risk | Confirm dose-grid coverage of every evaluated ROI before accepting a DVH. |
+| TPS-008 | The TPS does not warn when an ROI is only partially covered by the cropped RTDOSE grid. The resulting ROI volume and DVH can be incomplete. | Fixed on branch `angela` | None needed; read the **Dose cov.** column before accepting a DVH. |
 | TPS-009 | Prescription normalization is relative and is not an absolute calibration from TOPAS histories to delivered Gy. | Current limitation | Document the independent calibration factor and distinguish it from DVH normalization. |
 | TPS-010 | RTSTRUCT masks were stamped onto the canonical CT grid without reorientation, so structures were **mirrored** for any patient position other than HFS. | Fixed on branch `angela` | None needed; verify structure laterality on older versions. |
 
@@ -148,8 +148,29 @@ overlaid correctly, but an ROI extending outside the scored grid will be
 truncated during mask resampling. A DVH can then be produced from only the
 covered part without an explicit warning.
 
-Recommended future behavior: report the covered voxel fraction and refuse or
-flag DVHs that do not meet a defined coverage tolerance.
+**Resolution on `angela`:** `utils.dose_grid_coverage()` reports the fraction
+of a structure mask lying inside the dose grid's extent. Both grids are
+axis-aligned in LPS, so this is an exact box test rather than an estimate, and
+a dose grid coarser than the CT does not read as truncation.
+
+The fraction is surfaced everywhere a truncated ROI could be mistaken for a
+complete one:
+
+- a **Dose cov.** column in the DVH and DRVH metrics tables, coloured amber
+  below the tolerance, with every cell in the row carrying a tooltip saying
+  the values describe the covered part only;
+- a line on the DVH figure naming the truncated structures and their
+  coverage, because a partly-scored ROI still plots a perfectly plausible
+  curve;
+- the dose-normalization label, when the anchor is a `Structure DVH stat`.
+  This is the most consequential case: the scale factor rescales the entire
+  plan, so a statistic drawn from part of an ROI must not pass unremarked.
+
+The tolerance is `utils.DOSE_COVERAGE_WARN_THRESHOLD` (0.995 — slack for
+float edge effects, not for missing anatomy). Coverage is reported rather
+than enforced: evaluating only the scored part is a legitimate thing to do
+deliberately, and refusing would block it. Covered by
+`tests/test_dose_coverage.py`.
 
 ### TPS-009: Relative normalization versus absolute calibration
 

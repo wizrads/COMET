@@ -573,3 +573,64 @@ def rtutils_mask_to_canonical(mask, series_data):
     ))
     oriented = sitk.GetArrayFromImage(sitk.DICOMOrient(img, "LPS"))
     return np.ascontiguousarray(oriented.astype(np.uint8))
+
+
+# ---------------------------------------------------------------------------
+# Dose grid coverage
+# ---------------------------------------------------------------------------
+
+# Below this covered fraction a structure is reported as truncated.  Slack is
+# for float edge effects only, not for genuinely missing anatomy.
+DOSE_COVERAGE_WARN_THRESHOLD = 0.995
+
+
+def dose_grid_coverage(mask_vtk, dose_origin, dose_spacing, dose_dims):
+    """Fraction of a structure mask lying inside the dose grid's extent.
+
+    A TOPAS scorer covers the cropped simulation CT while structures are drawn
+    on the full uncropped one, so an ROI can extend past the scored volume.
+    Resampling the mask onto the dose grid then silently discards the part
+    that falls outside, and the DVH, the reported ROI volume, and any
+    normalization anchored on that ROI describe only the covered remainder.
+
+    Returns ``(fraction, n_total, n_inside)`` counted in *mask* voxels, where
+    a fraction of 1.0 means the structure is wholly inside the dose grid.
+    Both grids are axis-aligned in LPS, so this is an exact box test rather
+    than an estimate.  An empty mask returns ``(0.0, 0, 0)``.
+    """
+    from vtk.util import numpy_support
+
+    dims = mask_vtk.GetDimensions()
+    arr = numpy_support.vtk_to_numpy(
+        mask_vtk.GetPointData().GetScalars()
+    ).reshape(dims[2], dims[1], dims[0]).astype(bool)
+    n_total = int(arr.sum())
+    if n_total == 0:
+        return 0.0, 0, 0
+
+    origin = mask_vtk.GetOrigin()
+    spacing = mask_vtk.GetSpacing()
+    index_ranges = []
+    for axis in range(3):
+        step = abs(float(dose_spacing[axis]))
+        mask_step = float(spacing[axis])
+        if step == 0.0 or mask_step == 0.0:
+            return 0.0, n_total, 0
+        # Dose samples are voxel centres; the grid reaches half a voxel past
+        # the first and last of them.
+        low = float(dose_origin[axis]) - 0.5 * step
+        high = float(dose_origin[axis]) + (int(dose_dims[axis]) - 0.5) * step
+        # Convert the world-space span into mask index space.
+        a = (low - origin[axis]) / mask_step
+        b = (high - origin[axis]) / mask_step
+        if a > b:
+            a, b = b, a
+        lo = max(0, int(math.ceil(a - 1e-9)))
+        hi = min(dims[axis] - 1, int(math.floor(b + 1e-9)))
+        if lo > hi:
+            return 0.0, n_total, 0
+        index_ranges.append(slice(lo, hi + 1))
+
+    # index_ranges is ordered (X, Y, Z); arr is (Z, Y, X).
+    n_inside = int(arr[index_ranges[2], index_ranges[1], index_ranges[0]].sum())
+    return n_inside / n_total, n_total, n_inside

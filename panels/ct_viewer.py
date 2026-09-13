@@ -3043,7 +3043,7 @@ class CTViewerPanel(BasePanel):
                     "Normalization failed: select a structure."
                 )
                 return
-            anchor_value, n_voxels = self._compute_dvh_stat(
+            anchor_value, n_voxels, coverage = self._compute_dvh_stat(
                 self.ref_structure_name, self.ref_dvh_stat
             )
             if anchor_value is None:
@@ -3059,6 +3059,16 @@ class CTViewerPanel(BasePanel):
             summary = (
                 f"{self.ref_dvh_stat} of '{self.ref_structure_name}' (n={n_voxels})"
             )
+            if (coverage is not None
+                    and coverage < utils.DOSE_COVERAGE_WARN_THRESHOLD):
+                # The scale factor below rescales the whole plan, so a
+                # statistic taken from a partly-scored ROI must not pass
+                # unremarked.
+                summary += (
+                    f"\n⚠ only {100.0 * coverage:.1f}% of "
+                    f"'{self.ref_structure_name}' is inside the dose grid — "
+                    f"{self.ref_dvh_stat} is from the covered part only"
+                )
 
         self.ref_point_anchor_value = anchor_value
         if anchor_value is None or anchor_value <= 0.0:
@@ -3163,12 +3173,16 @@ class CTViewerPanel(BasePanel):
 
     def _compute_dvh_stat(self, name, stat):
         """Resample the structure mask onto the dose grid, mask _dose_raw,
-        return (value_gy, n_voxels). `stat` ∈ {D5..D99, Mean}."""
+        return (value_gy, n_voxels, coverage). `stat` ∈ {D5..D99, Mean}.
+
+        `coverage` is the fraction of the structure inside the dose grid
+        (TPS-008); anchoring a normalization on a truncated ROI rescales the
+        whole plan off a statistic computed from only part of it."""
         from vtkmodules.util.numpy_support import vtk_to_numpy
         s = self.structures.get(name) or {}
         mask_vtk = s.get("vtk_mask")
         if mask_vtk is None or not hasattr(self, "_dose_raw"):
-            return None, None
+            return None, None, None
 
         reslicer = vtk.vtkImageReslice()
         reslicer.SetInputData(mask_vtk)
@@ -3187,15 +3201,21 @@ class CTViewerPanel(BasePanel):
             (self._dose_dims[2], self._dose_dims[1], self._dose_dims[0])
         ).astype(bool)
         if not mask_arr.any():
-            return None, 0
+            return None, 0, 0.0
+        try:
+            coverage, _, _ = utils.dose_grid_coverage(
+                mask_vtk, self._dose_origin_lps, self._dose_spacing, self._dose_dims
+            )
+        except Exception:
+            coverage = None
         values = self._dose_raw[mask_arr]
         n = int(values.size)
         if stat == "Mean":
-            return float(values.mean()), n
+            return float(values.mean()), n, coverage
         if not stat.startswith("D"):
-            return None, n
+            return None, n, coverage
         pct = float(stat[1:])                # D95 → 95
-        return float(np.percentile(values, 100.0 - pct)), n
+        return float(np.percentile(values, 100.0 - pct)), n, coverage
 
     # ------------------------------------------------------------------
     # Lifecycle
