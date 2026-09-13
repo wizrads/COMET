@@ -39,6 +39,14 @@ CASES = {
 }
 
 
+def _save_as(ds, path):
+    """Write a full-format Part-10 file on both pydicom 2.x and 3.x."""
+    try:
+        ds.save_as(path, enforce_file_format=True)      # pydicom >= 3.0
+    except TypeError:
+        ds.save_as(path, write_like_original=False)     # pydicom 2.x
+
+
 def _write_series(directory, iop, z_sign):
     """Write a synthetic CT series; return its raw (Z, Y, X) marker volume."""
     f = np.array(iop[0:3], float)
@@ -70,7 +78,7 @@ def _write_series(directory, iop, z_sign):
         ds.PixelRepresentation = 1
         ds.RescaleIntercept, ds.RescaleSlope = 0.0, 1.0
         ds.PixelData = (volume[k].astype(np.int16) * 1000).tobytes()
-        ds.save_as(os.path.join(directory, f"slice{k:03d}.dcm"), enforce_file_format=True)
+        _save_as(ds, os.path.join(directory, f"slice{k:03d}.dcm"))
     return volume
 
 
