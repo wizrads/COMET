@@ -88,7 +88,12 @@ def _nifti_label_metadata(path):
                 try:
                     rgb = [float(row[f"Color_{channel}"]) for channel in "RGB"]
                     if all(np.isfinite(c) and 0.0 <= c <= 255.0 for c in rgb):
-                        color = tuple(c / 255.0 for c in rgb)
+                        # Slicer writes 0-255, some tools write 0-1.  Anything
+                        # above 1.0 settles it; an all-<=1.0 row is read as
+                        # already normalized, since RGB(1,0,0) on a 0-255 scale
+                        # (near-black) is far less likely than normalized red.
+                        scale = 255.0 if max(rgb) > 1.0 else 1.0
+                        color = tuple(c / scale for c in rgb)
                 except (KeyError, TypeError, ValueError):
                     pass
                 metadata[label] = {"name": name, "color": color}
@@ -118,6 +123,10 @@ class CTViewerPanel(BasePanel):
         (200, (1.00, 0.40, 0.00)),   # orange
         (400, (1.00, 0.00, 0.50)),   # magenta
     ]
+
+    # MPR cameras use parallel projection looking down -Z, so +Z is toward
+    # the viewer.  Sub-voxel, purely for compositing order.
+    RCF_DEPTH_OFFSET_MM = 0.05
 
     @staticmethod
     def _spin_row(label, spinbox):
@@ -1520,9 +1529,13 @@ class CTViewerPanel(BasePanel):
             "",
             "Images (*.png *.jpg *.jpeg *.tif *.tiff *.bmp);;All files (*)",
         )
-        if not path:
-            return
+        if path:
+            self._on_load_rcf_image_path(path)
 
+    def _on_load_rcf_image_path(self, path):
+        """Path-based loader — used by the dialog above and by study restore."""
+        if not self.image or "Coronal" not in self.views:
+            return
         image = QImage(path)
         if image.isNull():
             QMessageBox.critical(self, "RCF Image", f"Could not read image:\n{path}")
@@ -1641,10 +1654,15 @@ class CTViewerPanel(BasePanel):
             1.0,
         )
         self.rcf_actor.SetOrientation(0.0, 0.0, self.rcf_rotation_spin.value())
+        # Every other 2D prop (CT slice, dose wash, structure fills and
+        # contours) sits at z=0 in the reslice output frame and relies on draw
+        # order.  Nudge the film toward the camera so it composites above them
+        # deterministically instead of z-fighting.  UseBoundsOff() keeps this
+        # out of ResetCamera, and the offset is far below one voxel.
         self.rcf_actor.SetPosition(
             center_x + self.rcf_offset_x_spin.value(),
             center_y + self.rcf_offset_y_spin.value(),
-            0.0,
+            self.RCF_DEPTH_OFFSET_MM,
         )
         self.rcf_actor.SetOpacity(self.rcf_opacity_slider.value() / 100.0)
         self.rcf_actor.Modified()
@@ -1843,16 +1861,28 @@ class CTViewerPanel(BasePanel):
             if rows != columns:
                 series_slice.Rows = columns
                 series_slice.Columns = rows
+        series_data = getattr(rtstruct, "series_data", None)
+        failed, empty = [], []
         try:
             for i, name in enumerate(names):
                 try:
                     mask = rtstruct.get_roi_mask_by_name(name)
-                except Exception:
+                except Exception as e:
+                    failed.append(f"{name}: could not rasterize contours ({e})")
                     continue
                 if not mask.any():
+                    # Placeholder ROIs are common in clinical sets — note them
+                    # in the status line rather than interrupting with a dialog.
+                    empty.append(name)
                     continue
                 color = roi_colors.get(name) or self._auto_color(i, len(names))
-                mask_vtk = self._build_mask_vtk_image_from_rtutils(mask)
+                try:
+                    mask_vtk = self._build_mask_vtk_image_from_rtutils(mask, series_data)
+                except (ValueError, KeyError, AttributeError, TypeError) as e:
+                    # Better a named, missing structure than one drawn in the
+                    # wrong place: a mirrored ROI still looks plausible.
+                    failed.append(f"{name}: {e}")
+                    continue
                 actor_3d = self._make_mask_3d_actor(mask_vtk, color, opacity)
                 self.ren_3d.AddActor(actor_3d)
                 overlays = self._make_mask_2d_overlays(mask_vtk, color, opacity)
@@ -1866,6 +1896,11 @@ class CTViewerPanel(BasePanel):
                 series_slice.Rows = rows
                 series_slice.Columns = columns
 
+        if failed:
+            QMessageBox.warning(
+                self, "RTStruct",
+                "Some ROIs could not be loaded:\n\n" + "\n".join(failed),
+            )
         if not new_structures:
             QMessageBox.information(self, "RTStruct", "No non-empty structures found.")
             return
@@ -1874,7 +1909,10 @@ class CTViewerPanel(BasePanel):
         self.rtstruct_path = path
         self.render_window.Render()
         self.app.home_panel.refresh_status()
-        self.app.statusBar().showMessage(f"Loaded {len(new_structures)} structures from {path}")
+        empty_note = f" ({len(empty)} empty ROI(s) skipped)" if empty else ""
+        self.app.statusBar().showMessage(
+            f"Loaded {len(new_structures)} structures{empty_note} from {path}"
+        )
 
     def _rtstruct_roi_colors(self, rtstruct_path):
         try:
@@ -1918,12 +1956,20 @@ class CTViewerPanel(BasePanel):
         self._refresh_isodose_body_combo()
         self._refresh_ref_structure_combo()
 
-    def _build_mask_vtk_image_from_rtutils(self, mask):
-        # rt-utils returns (Rows, Columns, Slices) after the non-square canvas
-        # workaround above; VTK's flat scalar order is (Z, Y, X).
-        vol = np.ascontiguousarray(mask.transpose(2, 0, 1).astype(np.uint8))
+    def _build_mask_vtk_image_from_rtutils(self, mask, series_data=None):
+        # rt-utils rasterizes in raw DICOM index order, but the CT was
+        # canonicalized to LPS on load, so the mask gets the same treatment
+        # before it may borrow the CT's dimensions/spacing/origin.
+        vol = utils.rtutils_mask_to_canonical(mask, series_data)
+        dims = self.image.GetDimensions()
+        expected = (dims[2], dims[1], dims[0])
+        if tuple(vol.shape) != expected:
+            raise ValueError(
+                f"mask grid {tuple(vol.shape)} does not match the CT grid "
+                f"{expected} (Z, Y, X)"
+            )
         return self._build_mask_vtk_image(
-            vol, self.image.GetDimensions(), self.image.GetSpacing(), self.image.GetOrigin()
+            vol, dims, self.image.GetSpacing(), self.image.GetOrigin()
         )
 
     def _build_mask_vtk_image(self, vol_uint8, dims, spacing, origin):
@@ -2118,7 +2164,6 @@ class CTViewerPanel(BasePanel):
 
         self._add_structures_to_list(new_structures)
         self._nifti_seg_path = path
-        self._nifti_label_sidecar_path = label_sidecar if label_metadata else None
         self.render_window.Render()
         self.app.home_panel.refresh_status()
         metadata_note = (

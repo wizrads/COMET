@@ -1,6 +1,6 @@
 # FLASH TPS: Issues Encountered During Mouse CT/TOPAS Testing
 
-Last updated: 2026-08-13  
+Last updated: 2026-09-13  
 Test case: mouse CT with four NIfTI segmentation labels and a TOPAS RTDOSE
 
 This document records problems observed while loading the mouse CT, structures,
@@ -16,11 +16,12 @@ prioritize the work.
 | TPS-002 | Structure-based normalization could stop with a VTK `SetVisibility` type error before applying the scale. | Fixed on branch `angela` | Use the fixed branch; otherwise enter the scale manually. |
 | TPS-003 | A valid low raw TOPAS dose can produce a blank DVH because the plot discards all points below `0.01 Gy`. | Open | Apply the intended dose normalization before opening the DVH. |
 | TPS-004 | Small nonzero dose statistics are displayed as `0.000 Gy` because the DVH table uses three decimal places. | Open | Export the values or inspect them after normalization. |
-| TPS-005 | NIfTI segmentation label names and colors are not imported from the accompanying label table. | Open | Keep an external label map or rename the structures for the session. |
+| TPS-005 | NIfTI segmentation label names and colors are imported only from a `.labels.csv` sidecar; embedded metadata (Slicer `.seg.nrrd`, DICOM SEG) is still ignored. | Partly fixed on branch `angela` | Export a `.labels.csv` next to the segmentation, or keep an external label map. |
 | TPS-006 | The TPS has no persistent **Rename ROI** operation. | Open | Session-only renaming; maintain the label-number mapping externally. |
-| TPS-007 | DICOM RTSTRUCT/ROI import needs broader compatibility and clearer validation/error reporting. | Open; requires focused investigation | Use the aligned NIfTI segmentation when RTSTRUCT import is unreliable. |
+| TPS-007 | DICOM RTSTRUCT/ROI import needs broader compatibility and clearer validation/error reporting. | Partly fixed on branch `angela`; remaining validation open | Use the aligned NIfTI segmentation when RTSTRUCT import is unreliable. |
 | TPS-008 | The TPS does not warn when an ROI is only partially covered by the cropped RTDOSE grid. The resulting ROI volume and DVH can be incomplete. | Open; dosimetric risk | Confirm dose-grid coverage of every evaluated ROI before accepting a DVH. |
 | TPS-009 | Prescription normalization is relative and is not an absolute calibration from TOPAS histories to delivered Gy. | Current limitation | Document the independent calibration factor and distinguish it from DVH normalization. |
+| TPS-010 | RTSTRUCT masks were stamped onto the canonical CT grid without reorientation, so structures were **mirrored** for any patient position other than HFS. | Fixed on branch `angela` | None needed; verify structure laterality on older versions. |
 
 ## Detailed observations
 
@@ -98,10 +99,38 @@ original label value and propagate the new display name to the CT structure
 list, normalization menu, collimator panel, DVH table/plot, session state, and
 exports.
 
-### TPS-007: DICOM RTSTRUCT/ROI import
+**Resolution on `angela` (TPS-005, partial):** a segmentation is now paired with
+a `<stem>.labels.csv` sidecar (`LabelValue`, `Name`, `Color_R/G/B`) and those
+names and colors are used at load time. Colors are read on either a 0-255 or a
+0-1 scale. Metadata embedded in the segmentation itself — Slicer `.seg.nrrd`,
+DICOM SEG — is still not read, and TPS-006 (a persistent rename operation)
+remains open.
 
-DICOM ROI loading should be tested separately from NIfTI segmentation loading.
-The importer should validate and clearly report:
+### TPS-007 and TPS-010: DICOM RTSTRUCT/ROI import
+
+Two concrete import defects were found and fixed on `angela`.
+
+**Non-square rasterization (TPS-007).** `rt_utils` allocates each contour
+canvas as `(Columns, Rows)` while OpenCV fills a 2D array as
+`(Rows, Columns)`. Square clinical images hide this; the non-square mouse CT
+rasterized on a swapped and clipped canvas. The loader now swaps only those two
+metadata values around the rt-utils call and restores the datasets immediately
+afterwards.
+
+**Mirrored structures (TPS-010).** `read_dicom_to_vtk()` canonicalizes the CT
+with `sitk.DICOMOrient(..., "LPS")`, but `rt_utils` rasterizes in raw DICOM
+index order. The raw mask was being stamped straight onto the canonical CT's
+dimensions, spacing, and origin, which is only correct when the series is
+already LPS-aligned. For HFP, FFS, and FFP the mask came back mirrored against
+the CT it described — silently, and plausibly enough to survive a visual check
+on a roughly symmetric subject. Masks now pass through the same
+`DICOMOrient` call as the CT, and a mask whose grid does not match the CT is
+reported by name instead of being drawn. A regression test covering HFS, HFP,
+FFS, descending slice order, and coronal acquisition lives at
+`tests/test_rtstruct_orientation.py`.
+
+The remaining TPS-007 work is validation and reporting. The importer should
+validate and clearly report:
 
 - Frame of Reference UID compatibility;
 - referenced CT Study/Series/SOP Instance UIDs;
@@ -144,4 +173,10 @@ RTDOSE. The live application produced:
 - calculated dose scale: `79078.162`;
 - normalized PTV D95: `30.000 Gy`;
 - four computed DVHs.
+
+The RTSTRUCT orientation fix (TPS-010) has not been re-tested against the mouse
+RTSTRUCT. It is covered by the synthetic regression test above, which
+reproduces the mirrored output from the previous code and confirms the
+corrected output. The mouse series is HFS, where old and new code agree, so
+that case is unchanged.
 

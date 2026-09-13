@@ -504,3 +504,72 @@ def _vtk_to_numpy_dtype(vtk_type):
         vtk.VTK_DOUBLE: np.float64,
     }
     return mapping.get(vtk_type, np.int16)
+
+
+# ---------------------------------------------------------------------------
+# RTSTRUCT mask reorientation
+# ---------------------------------------------------------------------------
+
+
+def rtutils_mask_to_canonical(mask, series_data):
+    """Reorient an rt-utils ROI mask into the canonical LPS grid.
+
+    ``rt_utils`` rasterizes contours in the raw DICOM series index space,
+    while :func:`read_dicom_to_vtk` canonicalizes the CT with
+    ``sitk.DICOMOrient(..., "LPS")``.  Those agree only when the series is
+    already LPS-aligned.  For any other patient position (HFP, FFS, FFP, and
+    non-axial acquisitions) the reorientation flips or permutes axes, so a
+    raw mask stamped onto the canonical geometry comes out mirrored against
+    the CT it is supposed to describe -- silently, and plausibly enough to
+    survive a visual check on a roughly symmetric subject.
+
+    Running the mask through the *same* sitk operation as the CT keeps the
+    two consistent by construction.  Returns a contiguous ``(Z, Y, X)`` uint8
+    array.  ``series_data`` is the sorted pydicom dataset list that rt-utils
+    rasterized against.
+
+    Because a wrong answer here is invisible, unusable geometry raises rather
+    than falling back to raw index order -- the caller reports the ROI instead
+    of drawing it.  Only an entirely absent ``series_data`` falls back, and
+    the caller's shape check then has to stand behind it.
+    """
+    # rt-utils yields (Rows, Columns, Slices); sitk and VTK both want (Z, Y, X).
+    vol = np.ascontiguousarray(mask.transpose(2, 0, 1).astype(np.uint8))
+    if not series_data:
+        return vol
+
+    import SimpleITK as sitk
+
+    first = series_data[0]
+    iop = [float(v) for v in first.ImageOrientationPatient]
+    f_raw, g_raw = iop[0:3], iop[3:6]
+    origin = [float(v) for v in first.ImagePositionPatient]
+    # DICOM PixelSpacing is [between rows, between columns] = (along G, along F).
+    row_spacing, col_spacing = (float(v) for v in first.PixelSpacing)
+
+    if len(series_data) > 1:
+        last = [float(v) for v in series_data[-1].ImagePositionPatient]
+        delta = [last[k] - origin[k] for k in range(3)]
+        span = math.sqrt(sum(d * d for d in delta))
+        if span <= 1e-9:
+            raise ValueError("series first and last slice share a position")
+        # Derived from the actual first/last slice, so this holds whichever
+        # way rt-utils sorted the series.
+        n_raw = [d / span for d in delta]
+        slice_spacing = span / (len(series_data) - 1)
+    else:
+        n_raw = normalize(cross(f_raw, g_raw))
+        slice_spacing = float(getattr(first, "SliceThickness", 1.0) or 1.0)
+
+    img = sitk.GetImageFromArray(vol)
+    img.SetSpacing((col_spacing, row_spacing, slice_spacing))
+    img.SetOrigin(origin)
+    # sitk direction is row-major over a matrix whose columns are the image
+    # axis directions -- matching _sitk_lps_fgn above.
+    img.SetDirection((
+        f_raw[0], g_raw[0], n_raw[0],
+        f_raw[1], g_raw[1], n_raw[1],
+        f_raw[2], g_raw[2], n_raw[2],
+    ))
+    oriented = sitk.GetArrayFromImage(sitk.DICOMOrient(img, "LPS"))
+    return np.ascontiguousarray(oriented.astype(np.uint8))
