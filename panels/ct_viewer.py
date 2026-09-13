@@ -124,8 +124,8 @@ class CTViewerPanel(BasePanel):
         (400, (1.00, 0.00, 0.50)),   # magenta
     ]
 
-    # MPR cameras use parallel projection looking down -Z, so +Z is toward
-    # the viewer.  Sub-voxel, purely for compositing order.
+    # Sub-voxel +Z nudge (cameras look down -Z) so the film composites above
+    # the other 2D props, which are all coplanar at z=0.
     RCF_DEPTH_OFFSET_MM = 0.05
 
     @staticmethod
@@ -1654,11 +1654,6 @@ class CTViewerPanel(BasePanel):
             1.0,
         )
         self.rcf_actor.SetOrientation(0.0, 0.0, self.rcf_rotation_spin.value())
-        # Every other 2D prop (CT slice, dose wash, structure fills and
-        # contours) sits at z=0 in the reslice output frame and relies on draw
-        # order.  Nudge the film toward the camera so it composites above them
-        # deterministically instead of z-fighting.  UseBoundsOff() keeps this
-        # out of ResetCamera, and the offset is far below one voxel.
         self.rcf_actor.SetPosition(
             center_x + self.rcf_offset_x_spin.value(),
             center_y + self.rcf_offset_y_spin.value(),
@@ -1861,27 +1856,21 @@ class CTViewerPanel(BasePanel):
             if rows != columns:
                 series_slice.Rows = columns
                 series_slice.Columns = rows
-        series_data = getattr(rtstruct, "series_data", None)
-        failed, empty = [], []
+        series_data = rtstruct.series_data
+        skipped = []
         try:
             for i, name in enumerate(names):
                 try:
                     mask = rtstruct.get_roi_mask_by_name(name)
-                except Exception as e:
-                    failed.append(f"{name}: could not rasterize contours ({e})")
+                except Exception:
+                    skipped.append(name)
                     continue
                 if not mask.any():
-                    # Placeholder ROIs are common in clinical sets — note them
-                    # in the status line rather than interrupting with a dialog.
-                    empty.append(name)
                     continue
                 color = roi_colors.get(name) or self._auto_color(i, len(names))
-                try:
-                    mask_vtk = self._build_mask_vtk_image_from_rtutils(mask, series_data)
-                except (ValueError, KeyError, AttributeError, TypeError) as e:
-                    # Better a named, missing structure than one drawn in the
-                    # wrong place: a mirrored ROI still looks plausible.
-                    failed.append(f"{name}: {e}")
+                mask_vtk = self._build_mask_vtk_image_from_rtutils(mask, series_data)
+                if mask_vtk is None:
+                    skipped.append(name)
                     continue
                 actor_3d = self._make_mask_3d_actor(mask_vtk, color, opacity)
                 self.ren_3d.AddActor(actor_3d)
@@ -1896,11 +1885,6 @@ class CTViewerPanel(BasePanel):
                 series_slice.Rows = rows
                 series_slice.Columns = columns
 
-        if failed:
-            QMessageBox.warning(
-                self, "RTStruct",
-                "Some ROIs could not be loaded:\n\n" + "\n".join(failed),
-            )
         if not new_structures:
             QMessageBox.information(self, "RTStruct", "No non-empty structures found.")
             return
@@ -1909,9 +1893,9 @@ class CTViewerPanel(BasePanel):
         self.rtstruct_path = path
         self.render_window.Render()
         self.app.home_panel.refresh_status()
-        empty_note = f" ({len(empty)} empty ROI(s) skipped)" if empty else ""
+        note = f" (skipped {', '.join(skipped)})" if skipped else ""
         self.app.statusBar().showMessage(
-            f"Loaded {len(new_structures)} structures{empty_note} from {path}"
+            f"Loaded {len(new_structures)} structures{note} from {path}"
         )
 
     def _rtstruct_roi_colors(self, rtstruct_path):
@@ -1956,18 +1940,13 @@ class CTViewerPanel(BasePanel):
         self._refresh_isodose_body_combo()
         self._refresh_ref_structure_combo()
 
-    def _build_mask_vtk_image_from_rtutils(self, mask, series_data=None):
-        # rt-utils rasterizes in raw DICOM index order, but the CT was
-        # canonicalized to LPS on load, so the mask gets the same treatment
-        # before it may borrow the CT's dimensions/spacing/origin.
+    def _build_mask_vtk_image_from_rtutils(self, mask, series_data):
+        """Canonicalize an rt-utils mask onto the CT grid, or None if it does
+        not land on that grid -- a misplaced ROI still looks plausible."""
         vol = utils.rtutils_mask_to_canonical(mask, series_data)
         dims = self.image.GetDimensions()
-        expected = (dims[2], dims[1], dims[0])
-        if tuple(vol.shape) != expected:
-            raise ValueError(
-                f"mask grid {tuple(vol.shape)} does not match the CT grid "
-                f"{expected} (Z, Y, X)"
-            )
+        if vol.shape != (dims[2], dims[1], dims[0]):
+            return None
         return self._build_mask_vtk_image(
             vol, dims, self.image.GetSpacing(), self.image.GetOrigin()
         )
@@ -3059,15 +3038,10 @@ class CTViewerPanel(BasePanel):
             summary = (
                 f"{self.ref_dvh_stat} of '{self.ref_structure_name}' (n={n_voxels})"
             )
-            if (coverage is not None
-                    and coverage < utils.DOSE_COVERAGE_WARN_THRESHOLD):
-                # The scale factor below rescales the whole plan, so a
-                # statistic taken from a partly-scored ROI must not pass
-                # unremarked.
+            if coverage < utils.DOSE_COVERAGE_WARN_THRESHOLD:
                 summary += (
                     f"\n⚠ only {100.0 * coverage:.1f}% of "
-                    f"'{self.ref_structure_name}' is inside the dose grid — "
-                    f"{self.ref_dvh_stat} is from the covered part only"
+                    f"'{self.ref_structure_name}' is inside the dose grid"
                 )
 
         self.ref_point_anchor_value = anchor_value
@@ -3175,39 +3149,17 @@ class CTViewerPanel(BasePanel):
         """Resample the structure mask onto the dose grid, mask _dose_raw,
         return (value_gy, n_voxels, coverage). `stat` ∈ {D5..D99, Mean}.
 
-        `coverage` is the fraction of the structure inside the dose grid
-        (TPS-008); anchoring a normalization on a truncated ROI rescales the
-        whole plan off a statistic computed from only part of it."""
-        from vtkmodules.util.numpy_support import vtk_to_numpy
+        Anchoring on a truncated ROI rescales the whole plan off a statistic
+        taken from part of it, so `coverage` comes back with the value."""
         s = self.structures.get(name) or {}
         mask_vtk = s.get("vtk_mask")
         if mask_vtk is None or not hasattr(self, "_dose_raw"):
             return None, None, None
 
-        reslicer = vtk.vtkImageReslice()
-        reslicer.SetInputData(mask_vtk)
-        reslicer.SetOutputOrigin(*self._dose_origin_lps)
-        reslicer.SetOutputSpacing(*self._dose_spacing)
-        reslicer.SetOutputExtent(
-            0, self._dose_dims[0] - 1,
-            0, self._dose_dims[1] - 1,
-            0, self._dose_dims[2] - 1,
-        )
-        reslicer.SetInterpolationModeToNearestNeighbor()
-        reslicer.Update()
-        out = reslicer.GetOutput()
-        mask_arr = vtk_to_numpy(out.GetPointData().GetScalars())
-        mask_arr = mask_arr.reshape(
-            (self._dose_dims[2], self._dose_dims[1], self._dose_dims[0])
-        ).astype(bool)
+        mask_arr, coverage = utils.resample_mask_to_dose(
+            mask_vtk, self._dose_origin_lps, self._dose_spacing, self._dose_dims)
         if not mask_arr.any():
             return None, 0, 0.0
-        try:
-            coverage, _, _ = utils.dose_grid_coverage(
-                mask_vtk, self._dose_origin_lps, self._dose_spacing, self._dose_dims
-            )
-        except Exception:
-            coverage = None
         values = self._dose_raw[mask_arr]
         n = int(values.size)
         if stat == "Mean":

@@ -23,8 +23,6 @@ structure, plot dose-vs-volume directly, side stats panel.
 import csv
 
 import numpy as np
-import vtk
-from vtkmodules.util.numpy_support import vtk_to_numpy
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QIcon, QPixmap
@@ -64,27 +62,8 @@ DOSE_THRESHOLD_GY = 0.01    # ignore bins below this in plots (suppresses noise)
 
 # Amber, readable on both light and dark table backgrounds.
 _COVERAGE_WARN_COLOR = QColor(200, 120, 0)
-
-
-def _coverage_text(fraction):
-    """Dose-grid coverage for the metrics tables (TPS-008)."""
-    if fraction is None:
-        return "n/a"
-    return f"{100.0 * fraction:.1f} %"
-
-
-def _mark_coverage(item, fraction, is_coverage_cell=False):
-    """Flag a truncated ROI: every cell in the row gets the explanation as a
-    tooltip, and the coverage cell itself is coloured."""
-    if fraction is None or fraction >= utils.DOSE_COVERAGE_WARN_THRESHOLD:
-        return
-    item.setToolTip(
-        f"Only {100.0 * fraction:.1f} % of this structure lies inside the dose "
-        "grid.\nThe values in this row describe the covered part only — the "
-        "volume is understated and the dose statistics may be biased."
-    )
-    if is_coverage_cell:
-        item.setForeground(_COVERAGE_WARN_COLOR)
+_COVERAGE_TIP = ("Part of this structure lies outside the dose grid; this row "
+                 "describes the covered part only.")
 
 
 class DVHPanel(BasePanel):
@@ -396,21 +375,6 @@ class DVHPanel(BasePanel):
         self._refresh_plot()
         self._refresh_metrics_table()
 
-    @staticmethod
-    def _coverage(ct, mask_vtk):
-        """Fraction of the structure lying inside the dose grid (TPS-008).
-
-        A cropped TOPAS scorer truncates the mask during resampling, so the
-        DVH below may describe only part of the ROI.
-        """
-        try:
-            fraction, _, _ = utils.dose_grid_coverage(
-                mask_vtk, ct._dose_origin_lps, ct._dose_spacing, ct._dose_dims
-            )
-        except Exception:
-            return None
-        return fraction
-
     def _compute_dvh(self, name, ct, eff_scale):
         """Compute a cumulative DVH for one structure against the
         currently-scaled dose. Returns a dict with dose/volume curves
@@ -421,24 +385,10 @@ class DVHPanel(BasePanel):
             return None
 
         # 1) Resample structure mask onto the dose grid (nearest neighbour).
-        reslicer = vtk.vtkImageReslice()
-        reslicer.SetInputData(mask_vtk)
-        reslicer.SetOutputOrigin(*ct._dose_origin_lps)
-        reslicer.SetOutputSpacing(*ct._dose_spacing)
-        reslicer.SetOutputExtent(
-            0, ct._dose_dims[0] - 1,
-            0, ct._dose_dims[1] - 1,
-            0, ct._dose_dims[2] - 1,
-        )
-        reslicer.SetInterpolationModeToNearestNeighbor()
-        reslicer.Update()
-        mask = vtk_to_numpy(reslicer.GetOutput().GetPointData().GetScalars())
-        mask = mask.reshape(
-            (ct._dose_dims[2], ct._dose_dims[1], ct._dose_dims[0])
-        ).astype(bool)
+        mask, coverage = utils.resample_mask_to_dose(
+            mask_vtk, ct._dose_origin_lps, ct._dose_spacing, ct._dose_dims)
         if not mask.any():
             return None
-        coverage = self._coverage(ct, mask_vtk)
 
         # 2) Sample the *scaled* dose inside the mask.
         values = ct._dose_raw[mask].astype(np.float64) * eff_scale
@@ -546,29 +496,10 @@ class DVHPanel(BasePanel):
             ("/Gy" if differential else ""),
             fontsize=12,
         )
-        title = "Differential DVH" if differential else "Cumulative DVH"
-        truncated = [
-            n for n in self._selected_structure_names()
-            if (self._dvhs.get(n, {}).get("coverage") is not None
-                and self._dvhs[n]["coverage"] < utils.DOSE_COVERAGE_WARN_THRESHOLD)
-        ]
-        if truncated:
-            # A partly-scored ROI still plots a perfectly plausible curve, so
-            # say so on the figure rather than only in the metrics table.
-            listed = ", ".join(
-                f"{n} {100.0 * self._dvhs[n]['coverage']:.0f} %" for n in truncated[:3]
-            )
-            if len(truncated) > 3:
-                listed += f", +{len(truncated) - 3} more"
-            ax.set_title(title, fontsize=13)
-            ax.text(
-                0.5, 1.005,
-                f"⚠ outside the dose grid in part — {listed}",
-                transform=ax.transAxes, ha="center", va="bottom",
-                fontsize=9, color="#c87800",
-            )
-        else:
-            ax.set_title(title, fontsize=13)
+        ax.set_title(
+            "Differential DVH" if differential else "Cumulative DVH",
+            fontsize=13,
+        )
         ax.grid(True, alpha=0.35)
         ax.tick_params(axis="both", labelsize=10)
 
@@ -632,14 +563,16 @@ class DVHPanel(BasePanel):
                 f"{d['D95']:.3f}",
                 f"{d['D50']:.3f}",
                 f"{d['D5']:.3f}",
-                _coverage_text(d.get("coverage")),
+                f"{100.0 * d['coverage']:.1f} %",
             ]
             for c, val in enumerate(row):
                 item = QTableWidgetItem(str(val))
                 if c == 0:
                     cr, cg, cb = (int(v * 255) for v in d["color"])
                     item.setForeground(QColor(cr, cg, cb))
-                _mark_coverage(item, d.get("coverage"), is_coverage_cell=(c == len(row) - 1))
+                elif c == len(row) - 1 and d["coverage"] < utils.DOSE_COVERAGE_WARN_THRESHOLD:
+                    item.setForeground(_COVERAGE_WARN_COLOR)
+                    item.setToolTip(_COVERAGE_TIP)
                 self.metrics_table.setItem(r, c, item)
 
     # ── DRVH computation ──────────────────────────────────────────────
@@ -707,19 +640,8 @@ class DVHPanel(BasePanel):
         if mask_vtk is None:
             return None
 
-        reslicer = vtk.vtkImageReslice()
-        reslicer.SetInputData(mask_vtk)
-        reslicer.SetOutputOrigin(*ct._dose_origin_lps)
-        reslicer.SetOutputSpacing(*ct._dose_spacing)
-        reslicer.SetOutputExtent(
-            0, ct._dose_dims[0] - 1,
-            0, ct._dose_dims[1] - 1,
-            0, ct._dose_dims[2] - 1,
-        )
-        reslicer.SetInterpolationModeToNearestNeighbor()
-        reslicer.Update()
-        mask = vtk_to_numpy(reslicer.GetOutput().GetPointData().GetScalars())
-        mask = mask.reshape((ct._dose_dims[2], ct._dose_dims[1], ct._dose_dims[0])) > 0
+        mask, coverage = utils.resample_mask_to_dose(
+            mask_vtk, ct._dose_origin_lps, ct._dose_spacing, ct._dose_dims)
 
         dose_values = ct._dose_raw[mask].astype(np.float64) * eff_scale
         if dose_values.size == 0:
@@ -759,7 +681,7 @@ class DVHPanel(BasePanel):
             "idr_mean": idr_mean,       # Instantaneous DR (Gy/s)
             "dpp_mean": dpp_mean,       # Dose per pulse (Gy)
             "v_uhdr_pct": v_uhdr_pct,   # V_UHDR (%)
-            "coverage": self._coverage(ct, mask_vtk),
+            "coverage": coverage,
             "color": s.get("color", (1, 1, 1)),
         }
 
@@ -824,14 +746,16 @@ class DVHPanel(BasePanel):
                 f"{d['v_uhdr_pct']:.1f}",
                 f"{d['dpp_mean']:.4f}",
                 f"{d['idr_mean']:.1f}",
-                _coverage_text(d.get("coverage")),
+                f"{100.0 * d['coverage']:.1f} %",
             ]
             for c, val in enumerate(row):
                 item = QTableWidgetItem(str(val))
                 if c == 0:
                     cr, cg, cb = (int(v * 255) for v in d["color"])
                     item.setForeground(QColor(cr, cg, cb))
-                _mark_coverage(item, d.get("coverage"), is_coverage_cell=(c == len(row) - 1))
+                elif c == len(row) - 1 and d["coverage"] < utils.DOSE_COVERAGE_WARN_THRESHOLD:
+                    item.setForeground(_COVERAGE_WARN_COLOR)
+                    item.setToolTip(_COVERAGE_TIP)
                 self.drvh_metrics_table.setItem(r, c, item)
 
     # ── Hover tooltip ────────────────────────────────────────────────
@@ -938,15 +862,6 @@ class DVHPanel(BasePanel):
                 w = csv.writer(f)
                 for name, d in self._dvhs.items():
                     w.writerow([f"{name} dose (Gy)", f"{name} volume (%)"])
-                    # An exported curve outlives the panel that flagged it, so
-                    # the coverage caveat travels with the data (TPS-008).
-                    cov = d.get("coverage")
-                    if cov is not None and cov < utils.DOSE_COVERAGE_WARN_THRESHOLD:
-                        w.writerow([
-                            f"# WARNING: only {100.0 * cov:.1f}% of '{name}' is "
-                            "inside the dose grid; this curve describes the "
-                            "covered part only"
-                        ])
                     for x, y in zip(d["dose"], d["volume_pct"]):
                         w.writerow([f"{x:.4f}", f"{y:.4f}"])
                     w.writerow([])
@@ -1016,13 +931,6 @@ class DVHPanel(BasePanel):
                 w.writerow([])
                 for name, d in self._drvhs.items():
                     w.writerow([f"{name} DR (Gy/s)", f"{name} volume (%)"])
-                    cov = d.get("coverage")
-                    if cov is not None and cov < utils.DOSE_COVERAGE_WARN_THRESHOLD:
-                        w.writerow([
-                            f"# WARNING: only {100.0 * cov:.1f}% of '{name}' is "
-                            "inside the dose grid; this curve describes the "
-                            "covered part only"
-                        ])
                     for x, y in zip(d["dr"], d["volume_pct"]):
                         w.writerow([f"{x:.4f}", f"{y:.4f}"])
                     w.writerow([])

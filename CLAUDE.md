@@ -181,14 +181,16 @@ active when it was set; `_update_rcf_visibility()` hides it whenever the view
 leaves that slice or the CT orientation changes, so a flip/rotate can never
 leave a stale film sitting over unrelated anatomy.
 
-The actor sits at `RCF_DEPTH_OFFSET_MM` (+Z, sub-voxel) rather than z=0.
-Every other 2D prop — CT slice, dose wash, structure fills and contours —
-is coplanar at z=0 and relies on draw order; the offset composites the film
-above them deterministically instead of z-fighting. `UseBoundsOff()` keeps it
-out of `ResetCamera`.
+The actor sits at `RCF_DEPTH_OFFSET_MM` (+Z, sub-voxel) rather than z=0, so it
+composites above the other 2D props, which are all coplanar at z=0 and ordered
+only by `AddActor` order. (Those four still are — the general fix is a z-stack
+for all 2D props, not done.) `UseBoundsOff()` keeps it out of `ResetCamera`.
 
 Registration state persists through Save/Open Study (`session.py`,
-`files["rcf_image"]` + the `rcf` block).
+`files["rcf_image"]` + the `rcf` block). Restore loads the film **after**
+`_apply_ct_state`, so it pins itself to the restored slice and orientation —
+stamping cosines from a pre-restore view would make `_rcf_orientation_matches()`
+vacuously true and defeat the guard above.
 
 ## Structure mask coordinates
 
@@ -360,10 +362,14 @@ A TOPAS scorer covers the cropped simulation CT while structures are drawn
 on the full uncropped one, so step 1's resample silently discards whatever
 falls outside the dose grid. `utils.dose_grid_coverage()` reports the
 covered fraction (exact box test — both grids are axis-aligned in LPS).
-It appears as the **Dose cov.** column in both metrics tables, as a line on
-the DVH figure, and in the CT panel's normalization label when the anchor is
-a `Structure DVH stat`. Below `utils.DOSE_COVERAGE_WARN_THRESHOLD` it is
-flagged amber, never refused. Covered by `tests/test_dose_coverage.py`.
+It appears as the **Dose cov.** column in both metrics tables and in the CT
+panel's normalization label when the anchor is a `Structure DVH stat`. Below
+`utils.DOSE_COVERAGE_WARN_THRESHOLD` it is flagged amber, never refused.
+Covered by `tests/test_dose_coverage.py`.
+
+`utils.resample_mask_to_dose()` does the mask→dose-grid reslice and returns
+the coverage alongside it, so all three call sites (both DVH paths and
+`_compute_dvh_stat`) share one implementation.
 
 UI: matplotlib `FigureCanvasQTAgg` + `NavigationToolbar2QT` (pan /
 zoom / save), structure-list sidebar with checkboxes, side metrics

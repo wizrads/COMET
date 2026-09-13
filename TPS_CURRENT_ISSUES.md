@@ -157,11 +157,8 @@ The fraction is surfaced everywhere a truncated ROI could be mistaken for a
 complete one:
 
 - a **Dose cov.** column in the DVH and DRVH metrics tables, coloured amber
-  below the tolerance, with every cell in the row carrying a tooltip saying
-  the values describe the covered part only;
-- a line on the DVH figure naming the truncated structures and their
-  coverage, because a partly-scored ROI still plots a perfectly plausible
-  curve;
+  below the tolerance with a tooltip saying the row describes the covered
+  part only;
 - the dose-normalization label, when the anchor is a `Structure DVH stat`.
   This is the most consequential case: the scale factor rescales the entire
   plan, so a statistic drawn from part of an ROI must not pass unremarked.

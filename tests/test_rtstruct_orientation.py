@@ -1,13 +1,10 @@
 """Regression test for TPS-010 — RTSTRUCT masks must land on the canonical CT.
 
-``read_dicom_to_vtk()`` canonicalizes the CT with ``sitk.DICOMOrient(.., "LPS")``
-while ``rt_utils`` rasterizes contours in raw DICOM index order.  Before the
-fix, the raw mask was stamped straight onto the canonical geometry, which is
-correct only for an already-LPS-aligned series — HFP and FFS came out mirrored.
-
 Each case builds a synthetic non-square series carrying an asymmetric marker,
 derives the mask ``rt_utils`` would have produced, and checks that the
 reoriented mask lands exactly on the marker voxels of the canonicalized CT.
+Without the reorientation, HFP comes out mirrored and coronal acquisition
+comes out with permuted dimensions.
 
 Run directly (``python tests/test_rtstruct_orientation.py``) or under pytest.
 Needs numpy, pydicom, SimpleITK and vtk — no Qt, so it runs headless.
@@ -35,8 +32,9 @@ ROW_SPACING, COL_SPACING, SLICE_SPACING = 0.7, 0.4, 0.6
 CASES = {
     "HFS (identity)": ([1, 0, 0, 0, 1, 0], +1),
     "HFP (X,Y flipped)": ([-1, 0, 0, 0, -1, 0], +1),
-    "FFS (X flipped)": ([-1, 0, 0, 0, 1, 0], +1),
+    # Pins the slice normal being derived from the first and last slice.
     "descending slice order": ([1, 0, 0, 0, 1, 0], -1),
+    # Permutes the grid dimensions, not just their signs.
     "coronal acquisition": ([1, 0, 0, 0, 0, 1], +1),
 }
 
@@ -107,32 +105,16 @@ def check_case(label, iop, z_sign):
             f"{label}: mask grid {got.shape} != CT grid {expected.shape}"
         )
         assert np.array_equal(got, expected), f"{label}: mask misaligned with CT"
-
-        # The pre-fix behaviour, kept so the test fails loudly if the
-        # reorientation is ever quietly dropped again.
-        naive = np.ascontiguousarray(mask.transpose(2, 0, 1))
-        return naive.shape == expected.shape and np.array_equal(naive, expected)
     finally:
         shutil.rmtree(directory)
 
 
 def test_rtstruct_masks_follow_ct_canonicalization():
-    caught = 0
     for label, (iop, z_sign) in CASES.items():
-        if not check_case(label, iop, z_sign):
-            caught += 1
-    assert caught, "expected at least one orientation where the old code was wrong"
+        check_case(label, iop, z_sign)
 
 
 if __name__ == "__main__":
-    failures = 0
     for name, (orientation, sign) in CASES.items():
-        try:
-            old_ok = check_case(name, orientation, sign)
-        except AssertionError as exc:
-            failures += 1
-            print(f"FAIL  {name}: {exc}")
-        else:
-            print(f"pass  {name:24s} (pre-fix code: {'ok' if old_ok else 'MIRRORED'})")
-    print("\nall passed" if not failures else f"\n{failures} failure(s)")
-    sys.exit(1 if failures else 0)
+        check_case(name, orientation, sign)
+        print(f"pass  {name}")

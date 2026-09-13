@@ -260,16 +260,18 @@ def load_study(path: str | Path, app) -> None:
     elif dose_path:
         log.warning("Study: RTDose path not found: %s", dose_path)
 
-    rcf_path = files.get("rcf_image")
-    if rcf_path and Path(rcf_path).exists():
-        ct._on_load_rcf_image_path(rcf_path)
-    elif rcf_path:
-        log.warning("Study: RCF image path not found: %s", rcf_path)
-
     # ── 2. CT view state ──────────────────────────────────────────────────────
     _apply_ct_state(ct, data.get("ct", {}))
     _apply_structures_state(ct, data.get("structures", {}))
-    _apply_rcf_state(ct, data.get("rcf", {}))
+
+    # The film pins itself to the coronal slice and orientation showing when it
+    # loads, so it has to come after the view state is back.
+    rcf_path = files.get("rcf_image")
+    if rcf_path and Path(rcf_path).exists():
+        ct._on_load_rcf_image_path(rcf_path)
+        _apply_rcf_state(ct, data.get("rcf", {}))
+    elif rcf_path:
+        log.warning("Study: RCF image path not found: %s", rcf_path)
 
     # ── 3. Dose (normalization first, then display so scale factor is set) ────
     _apply_normalization_state(ct, data.get("normalization", {}))
@@ -359,29 +361,27 @@ def _apply_normalization_state(ct, d: dict) -> None:
 
 
 def _apply_rcf_state(ct, d: dict) -> None:
-    """Restore film registration.  Runs after _on_load_rcf_image_path, which
-    auto-fits pixel size and pins the film to whatever slice was showing."""
-    if not d or getattr(ct, "rcf_actor", None) is None:
+    """Restore film registration over the values _on_load_rcf_image_path
+    auto-fitted.  Signals stay blocked so the film is placed once, not once
+    per widget."""
+    if not d:
         return
-    _set(ct.rcf_pixel_size_spin, "setValue", d.get("pixel_size_mm"))
-    _set(ct.rcf_offset_x_spin, "setValue", d.get("offset_x_mm"))
-    _set(ct.rcf_offset_y_spin, "setValue", d.get("offset_y_mm"))
-    _set(ct.rcf_rotation_spin, "setValue", d.get("rotation_deg"))
-    _set(ct.rcf_opacity_slider, "setValue", d.get("opacity_pct"))
-    if d.get("flip_h") is not None:
-        ct.rcf_flip_h_cb.setChecked(bool(d["flip_h"]))
-    if d.get("flip_v") is not None:
-        ct.rcf_flip_v_cb.setChecked(bool(d["flip_v"]))
-    if d.get("show") is not None:
-        ct.rcf_show_cb.setChecked(bool(d["show"]))
-    index = d.get("film_coronal_index")
-    if index is not None:
-        ct.rcf_film_coronal_index = int(index)
-        # Depth is an index into the current CT, so re-stamp the orientation
-        # this registration belongs to rather than keeping the load-time one.
-        ct.rcf_direction_cosines = (
-            ct.views["Coronal"]["reslice"].GetResliceAxesDirectionCosines()
-        )
+    widgets = {
+        ct.rcf_pixel_size_spin: ("setValue", d.get("pixel_size_mm")),
+        ct.rcf_offset_x_spin: ("setValue", d.get("offset_x_mm")),
+        ct.rcf_offset_y_spin: ("setValue", d.get("offset_y_mm")),
+        ct.rcf_rotation_spin: ("setValue", d.get("rotation_deg")),
+        ct.rcf_opacity_slider: ("setValue", d.get("opacity_pct")),
+        ct.rcf_flip_h_cb: ("setChecked", d.get("flip_h")),
+        ct.rcf_flip_v_cb: ("setChecked", d.get("flip_v")),
+        ct.rcf_show_cb: ("setChecked", d.get("show")),
+    }
+    for widget, (method, value) in widgets.items():
+        widget.blockSignals(True)
+        _set(widget, method, value)
+        widget.blockSignals(False)
+    if d.get("film_coronal_index") is not None:
+        ct.rcf_film_coronal_index = int(d["film_coronal_index"])
     ct._apply_rcf_overlay_transform()
 
 
