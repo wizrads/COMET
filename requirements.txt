@@ -6,7 +6,11 @@ vtk>=9.5
 numpy>=1.24
 pydicom>=2.4
 SimpleITK>=2.3
-rt-utils>=1.2
+# Upper-bounded on purpose: panels/ct_viewer.py works around rt-utils
+# allocating each contour canvas as (Columns, Rows) by swapping those two
+# DICOM values around the call. If upstream fixes that, the swap inverts the
+# bug for non-square CTs — re-check _on_load_rtstruct_path before widening.
+rt-utils>=1.2,<=1.2.7
 
 # DVH panel — dose-volume histogram plotting
 matplotlib>=3.7

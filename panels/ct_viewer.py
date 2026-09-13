@@ -7,12 +7,13 @@ Reads ``self.app.recents`` and writes to ``self.app.statusBar()`` /
 ``self.app.home_panel.refresh_status()``.
 """
 
+import csv
 import os
 
 import numpy as np
 import vtk
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtGui import QColor, QFont, QImage
 from PySide6.QtWidgets import (
     QCheckBox,
     QFileDialog,
@@ -57,6 +58,51 @@ VIEWPORTS = {
 }
 
 
+def _nifti_label_metadata(path):
+    """Return label names/colors from a Slicer ``.labels.csv`` sidecar.
+
+    A segmentation named ``Segmentation.nii`` or ``Segmentation.nii.gz`` is
+    paired with ``Segmentation.labels.csv``. Missing or malformed metadata is
+    ignored per row so the NIfTI labelmap still loads with generic names.
+    """
+    lower_path = path.lower()
+    if lower_path.endswith(".nii.gz"):
+        sidecar = path[:-7] + ".labels.csv"
+    elif lower_path.endswith(".nii"):
+        sidecar = path[:-4] + ".labels.csv"
+    else:
+        sidecar = os.path.splitext(path)[0] + ".labels.csv"
+    if not os.path.isfile(sidecar):
+        return {}, None
+
+    metadata = {}
+    try:
+        with open(sidecar, newline="", encoding="utf-8-sig") as stream:
+            for row in csv.DictReader(stream):
+                try:
+                    label = int(row.get("LabelValue", ""))
+                except (TypeError, ValueError):
+                    continue
+                name = (row.get("Name") or "").strip()
+                color = None
+                try:
+                    rgb = [float(row[f"Color_{channel}"]) for channel in "RGB"]
+                    if all(np.isfinite(c) and 0.0 <= c <= 255.0 for c in rgb):
+                        # Slicer writes 0-255, some tools write 0-1.  Anything
+                        # above 1.0 settles it; an all-<=1.0 row is read as
+                        # already normalized, since RGB(1,0,0) on a 0-255 scale
+                        # (near-black) is far less likely than normalized red.
+                        scale = 255.0 if max(rgb) > 1.0 else 1.0
+                        color = tuple(c / scale for c in rgb)
+                except (KeyError, TypeError, ValueError):
+                    pass
+                metadata[label] = {"name": name, "color": color}
+    except (OSError, UnicodeError, csv.Error):
+        return {}, sidecar
+    return metadata, sidecar
+
+
+
 class CTViewerPanel(BasePanel):
     title = "CT"
 
@@ -77,6 +123,19 @@ class CTViewerPanel(BasePanel):
         (200, (1.00, 0.40, 0.00)),   # orange
         (400, (1.00, 0.00, 0.50)),   # magenta
     ]
+
+    # Sub-voxel +Z nudge (cameras look down -Z) so the film composites above
+    # the other 2D props, which are all coplanar at z=0.
+    RCF_DEPTH_OFFSET_MM = 0.05
+
+    @staticmethod
+    def _spin_row(label, spinbox):
+        row = QHBoxLayout()
+        lbl = QLabel(label)
+        lbl.setFixedWidth(80)
+        row.addWidget(lbl)
+        row.addWidget(spinbox)
+        return row
 
     # ------------------------------------------------------------------
     # Build
@@ -128,6 +187,14 @@ class CTViewerPanel(BasePanel):
         self.ref_point_radius_mm = 2.0
         self.ref_point_anchor_value = None
         self.prescription_dose = 2.0
+
+        # RCF film image overlay (registered in the Coronal MPR output frame)
+        self.rcf_image_path = None
+        self.rcf_image = None
+        self.rcf_actor = None
+        self.rcf_image_dims = (0, 0)
+        self.rcf_film_coronal_index = None
+        self.rcf_direction_cosines = None
 
         self.dicom_series_path = None
 
@@ -448,6 +515,98 @@ class CTViewerPanel(BasePanel):
             self._on_isodose_smooth_changed
         )
         ds.addLayout(self._labeled_slider("Smoothness:", self.isodose_smooth_slider))
+
+        sb.addWidget(self._separator())
+
+        # ── RCF film overlay ------------------------------------------------
+        _, rcf = self._collapsible_section("RCF Film Overlay", sb)
+        rcf_note = QLabel(
+            "Import a coronal film image and manually register its anatomical "
+            "landmarks to the CT/dose plane. This is a visual relative-dose "
+            "comparison; image colors are not converted to Gy."
+        )
+        rcf_note.setWordWrap(True)
+        rcf_note.setStyleSheet("color: #888; font-size: 11px;")
+        rcf.addWidget(rcf_note)
+
+        self.rcf_load_btn = QPushButton("Load RCF Image...")
+        self.rcf_load_btn.clicked.connect(self._on_load_rcf_image)
+        rcf.addWidget(self.rcf_load_btn)
+        self.rcf_file_lbl = QLabel("No RCF image loaded")
+        self.rcf_file_lbl.setWordWrap(True)
+        self.rcf_file_lbl.setStyleSheet("color: #888; font-size: 11px;")
+        rcf.addWidget(self.rcf_file_lbl)
+
+        self.rcf_show_cb = QCheckBox("Show film overlay")
+        self.rcf_show_cb.setChecked(True)
+        self.rcf_show_cb.toggled.connect(self._update_rcf_visibility)
+        rcf.addWidget(self.rcf_show_cb)
+        self.rcf_opacity_slider = self._make_slider(0, 100, 45)
+        self.rcf_opacity_slider.valueChanged.connect(self._on_rcf_transform_changed)
+        rcf.addLayout(self._labeled_slider("Opacity %:", self.rcf_opacity_slider))
+
+        rcf.addWidget(QLabel("Registration"))
+        self.rcf_pixel_size_spin = NoScrollDoubleSpinBox()
+        self.rcf_pixel_size_spin.setRange(0.0001, 100.0)
+        self.rcf_pixel_size_spin.setDecimals(4)
+        self.rcf_pixel_size_spin.setSingleStep(0.01)
+        self.rcf_pixel_size_spin.setSuffix(" mm/px")
+        self.rcf_pixel_size_spin.setValue(0.1)
+        self.rcf_pixel_size_spin.valueChanged.connect(self._on_rcf_transform_changed)
+        rcf.addLayout(self._spin_row("Pixel size:", self.rcf_pixel_size_spin))
+
+        self.rcf_offset_x_spin = NoScrollDoubleSpinBox()
+        self.rcf_offset_x_spin.setRange(-1000.0, 1000.0)
+        self.rcf_offset_x_spin.setDecimals(2)
+        self.rcf_offset_x_spin.setSingleStep(0.5)
+        self.rcf_offset_x_spin.setSuffix(" mm")
+        self.rcf_offset_x_spin.valueChanged.connect(self._on_rcf_transform_changed)
+        rcf.addLayout(self._spin_row("Horizontal:", self.rcf_offset_x_spin))
+
+        self.rcf_offset_y_spin = NoScrollDoubleSpinBox()
+        self.rcf_offset_y_spin.setRange(-1000.0, 1000.0)
+        self.rcf_offset_y_spin.setDecimals(2)
+        self.rcf_offset_y_spin.setSingleStep(0.5)
+        self.rcf_offset_y_spin.setSuffix(" mm")
+        self.rcf_offset_y_spin.valueChanged.connect(self._on_rcf_transform_changed)
+        rcf.addLayout(self._spin_row("Vertical:", self.rcf_offset_y_spin))
+
+        self.rcf_rotation_spin = NoScrollDoubleSpinBox()
+        self.rcf_rotation_spin.setRange(-180.0, 180.0)
+        self.rcf_rotation_spin.setDecimals(1)
+        self.rcf_rotation_spin.setSingleStep(1.0)
+        self.rcf_rotation_spin.setSuffix("°")
+        self.rcf_rotation_spin.valueChanged.connect(self._on_rcf_transform_changed)
+        rcf.addLayout(self._spin_row("Rotation:", self.rcf_rotation_spin))
+
+        flip_row = QHBoxLayout()
+        self.rcf_flip_h_cb = QCheckBox("Flip H")
+        self.rcf_flip_v_cb = QCheckBox("Flip V")
+        self.rcf_flip_h_cb.toggled.connect(self._on_rcf_transform_changed)
+        self.rcf_flip_v_cb.toggled.connect(self._on_rcf_transform_changed)
+        flip_row.addWidget(self.rcf_flip_h_cb)
+        flip_row.addWidget(self.rcf_flip_v_cb)
+        rcf.addLayout(flip_row)
+
+        self.rcf_set_depth_btn = QPushButton("Set Film Depth = Current Coronal Slice")
+        self.rcf_set_depth_btn.clicked.connect(self._set_rcf_film_depth)
+        rcf.addWidget(self.rcf_set_depth_btn)
+        self.rcf_go_depth_btn = QPushButton("Go to Film Depth")
+        self.rcf_go_depth_btn.clicked.connect(self._go_to_rcf_film_depth)
+        rcf.addWidget(self.rcf_go_depth_btn)
+        self.rcf_depth_lbl = QLabel("Film depth: not set")
+        self.rcf_depth_lbl.setStyleSheet("color: #888; font-size: 11px;")
+        self.rcf_depth_lbl.setWordWrap(True)
+        rcf.addWidget(self.rcf_depth_lbl)
+
+        reset_row = QHBoxLayout()
+        self.rcf_reset_btn = QPushButton("Reset Registration")
+        self.rcf_reset_btn.clicked.connect(self._reset_rcf_registration)
+        reset_row.addWidget(self.rcf_reset_btn)
+        self.rcf_clear_btn = QPushButton("Clear")
+        self.rcf_clear_btn.clicked.connect(self._clear_rcf_overlay)
+        reset_row.addWidget(self.rcf_clear_btn)
+        rcf.addLayout(reset_row)
 
         sb.addStretch()
 
@@ -809,6 +968,7 @@ class CTViewerPanel(BasePanel):
 
         self._sync_slice_planes()
         self._update_crosshairs()
+        self._update_rcf_visibility()
         self.render_window.Render()
 
     # ------------------------------------------------------------------
@@ -1076,6 +1236,7 @@ class CTViewerPanel(BasePanel):
         self._update_crosshairs()
         self._update_rt_overlays(view)
         self._update_ref_point_marker_visibility()
+        self._update_rcf_visibility()
         self.render_window.Render()
 
     def _on_key_press(self, _obj, _event):
@@ -1242,6 +1403,7 @@ class CTViewerPanel(BasePanel):
         self._update_crosshairs()
         self._update_rt_overlays(view_name)
         self._update_ref_point_marker_visibility()
+        self._update_rcf_visibility()
         self.render_window.Render()
 
     def _slider_for_view(self, view_name):
@@ -1352,6 +1514,223 @@ class CTViewerPanel(BasePanel):
             self.render_window.Render()
 
     # ------------------------------------------------------------------
+    # RCF film overlay — manually registered in the Coronal MPR frame
+    # ------------------------------------------------------------------
+
+    def _on_load_rcf_image(self):
+        self.vtk_widget.clearFocus()
+        self.app.activateWindow()
+        if not self.image or "Coronal" not in self.views:
+            QMessageBox.warning(self, "No CT", "Load a CT scan first.")
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open RCF Film Image",
+            "",
+            "Images (*.png *.jpg *.jpeg *.tif *.tiff *.bmp);;All files (*)",
+        )
+        if path:
+            self._on_load_rcf_image_path(path)
+
+    def _on_load_rcf_image_path(self, path):
+        """Path-based loader — used by the dialog above and by study restore."""
+        if not self.image or "Coronal" not in self.views:
+            return
+        image = QImage(path)
+        if image.isNull():
+            QMessageBox.critical(self, "RCF Image", f"Could not read image:\n{path}")
+            return
+        image = image.convertToFormat(QImage.Format_RGBA8888)
+        width, height = image.width(), image.height()
+        bytes_per_line = image.bytesPerLine()
+        rgba = np.frombuffer(
+            image.constBits(), dtype=np.uint8, count=image.sizeInBytes()
+        ).reshape(height, bytes_per_line)[:, :width * 4]
+        # QImage rows run top-to-bottom; VTK image Y runs bottom-to-top.
+        rgba = np.flipud(rgba.reshape(height, width, 4)).copy()
+
+        self._remove_rcf_actor()
+        vtk_pixels = numpy_to_vtk(
+            rgba.reshape(-1, 4), deep=True, array_type=vtk.VTK_UNSIGNED_CHAR
+        )
+        vtk_pixels.SetNumberOfComponents(4)
+        film = vtk.vtkImageData()
+        film.SetDimensions(width, height, 1)
+        film.SetExtent(0, width - 1, 0, height - 1, 0, 0)
+        film.GetPointData().SetScalars(vtk_pixels)
+
+        actor = vtk.vtkImageActor()
+        actor.GetMapper().SetInputData(film)
+        actor.PickableOff()
+        actor.UseBoundsOff()  # Film registration must not change CT camera framing.
+        actor.GetProperty().SetInterpolationTypeToLinear()
+        self.rcf_image_path = path
+        self.rcf_image = film
+        self.rcf_image_dims = (width, height)
+        self.rcf_actor = actor
+        self.ren_coronal.AddActor(actor)
+        self.rcf_file_lbl.setText(os.path.basename(path))
+
+        self._reset_rcf_registration(auto_fit=True)
+        self._update_rcf_visibility()
+        self.render_window.Render()
+        self.app.statusBar().showMessage(
+            f"RCF film loaded: {width} × {height} px — register it in Coronal view."
+        )
+
+    def _remove_rcf_actor(self):
+        if self.rcf_actor is not None:
+            self.ren_coronal.RemoveActor(self.rcf_actor)
+            self.rcf_actor = None
+
+    def _clear_rcf_overlay(self, _checked=False):
+        self._remove_rcf_actor()
+        self.rcf_image_path = None
+        self.rcf_image = None
+        self.rcf_image_dims = (0, 0)
+        self.rcf_film_coronal_index = None
+        self.rcf_direction_cosines = None
+        if hasattr(self, "rcf_file_lbl"):
+            self.rcf_file_lbl.setText("No RCF image loaded")
+            self.rcf_depth_lbl.setText("Film depth: not set")
+        if hasattr(self, "render_window"):
+            self.render_window.Render()
+
+    def _reset_rcf_registration(self, _checked=False, auto_fit=False):
+        widgets = (
+            self.rcf_pixel_size_spin,
+            self.rcf_offset_x_spin,
+            self.rcf_offset_y_spin,
+            self.rcf_rotation_spin,
+            self.rcf_flip_h_cb,
+            self.rcf_flip_v_cb,
+        )
+        for widget in widgets:
+            widget.blockSignals(True)
+        self.rcf_offset_x_spin.setValue(0.0)
+        self.rcf_offset_y_spin.setValue(0.0)
+        self.rcf_rotation_spin.setValue(0.0)
+        self.rcf_flip_h_cb.setChecked(False)
+        self.rcf_flip_v_cb.setChecked(False)
+
+        if auto_fit and self.rcf_actor is not None:
+            width, height = self.rcf_image_dims
+            bounds = self.views["Coronal"]["image_actor"].GetBounds()
+            view_width = max(float(bounds[1] - bounds[0]), 1.0e-6)
+            view_height = max(float(bounds[3] - bounds[2]), 1.0e-6)
+            fit = 0.9 * min(view_width / max(width, 1), view_height / max(height, 1))
+            self.rcf_pixel_size_spin.setValue(max(fit, 0.0001))
+        for widget in widgets:
+            widget.blockSignals(False)
+        self._set_rcf_film_depth()
+        self._apply_rcf_overlay_transform()
+
+    def _on_rcf_transform_changed(self, _value=None):
+        self._apply_rcf_overlay_transform()
+
+    def _apply_rcf_overlay_transform(self):
+        if self.rcf_actor is None or self.rcf_image is None:
+            return
+        d = self.views.get("Coronal")
+        if d is None:
+            return
+        width, height = self.rcf_image_dims
+        pixel_size = float(self.rcf_pixel_size_spin.value())
+        self.rcf_image.SetSpacing(pixel_size, pixel_size, 1.0)
+        self.rcf_image.SetOrigin(
+            -0.5 * (width - 1) * pixel_size,
+            -0.5 * (height - 1) * pixel_size,
+            0.0,
+        )
+        self.rcf_image.Modified()
+
+        bounds = d["image_actor"].GetBounds()
+        center_x = 0.5 * (bounds[0] + bounds[1])
+        center_y = 0.5 * (bounds[2] + bounds[3])
+        self.rcf_actor.SetOrigin(0.0, 0.0, 0.0)
+        self.rcf_actor.SetScale(
+            -1.0 if self.rcf_flip_h_cb.isChecked() else 1.0,
+            -1.0 if self.rcf_flip_v_cb.isChecked() else 1.0,
+            1.0,
+        )
+        self.rcf_actor.SetOrientation(0.0, 0.0, self.rcf_rotation_spin.value())
+        self.rcf_actor.SetPosition(
+            center_x + self.rcf_offset_x_spin.value(),
+            center_y + self.rcf_offset_y_spin.value(),
+            self.RCF_DEPTH_OFFSET_MM,
+        )
+        self.rcf_actor.SetOpacity(self.rcf_opacity_slider.value() / 100.0)
+        self.rcf_actor.Modified()
+        self._update_rcf_visibility()
+        self.render_window.Render()
+
+    def _set_rcf_film_depth(self, _checked=False):
+        if self.rcf_actor is None or not self.image or "Coronal" not in self.views:
+            return
+        self.rcf_film_coronal_index = self._slice_index_for_view("Coronal")
+        self.rcf_direction_cosines = (
+            self.views["Coronal"]["reslice"].GetResliceAxesDirectionCosines()
+        )
+        self._refresh_rcf_depth_label()
+        self._update_rcf_visibility()
+        self.render_window.Render()
+
+    def _go_to_rcf_film_depth(self, _checked=False):
+        if self.rcf_film_coronal_index is None:
+            return
+        if not self._rcf_orientation_matches():
+            self._refresh_rcf_depth_label()
+            return
+        self.slice_coronal.setValue(self.rcf_film_coronal_index)
+        # Orientation refreshes can update the slider with signals blocked.
+        # Explicitly navigate even when the slider already shows this index.
+        self._on_slice_slider("Coronal", self.rcf_film_coronal_index)
+
+    def _rcf_orientation_matches(self):
+        view = self.views.get("Coronal")
+        return (
+            view is not None and self.rcf_direction_cosines is not None
+            and np.allclose(
+                view["reslice"].GetResliceAxesDirectionCosines(),
+                self.rcf_direction_cosines, rtol=0, atol=1e-6,
+            )
+        )
+
+    def _refresh_rcf_depth_label(self):
+        if self.rcf_film_coronal_index is None or "Coronal" not in self.views:
+            self.rcf_depth_lbl.setText("Film depth: not set")
+            return
+        if not self._rcf_orientation_matches():
+            self.rcf_depth_lbl.setText(
+                "Film hidden: CT orientation changed. Restore the orientation "
+                "or reset registration and align the film again."
+            )
+            return
+        d = self.views["Coronal"]
+        axis = int(d.get("axis", 1))
+        image_origin = self.image.GetOrigin()
+        image_spacing = self.image.GetSpacing()
+        coord = image_origin[axis] + self.rcf_film_coronal_index * image_spacing[axis]
+        axis_name = "XYZ"[axis]
+        self.rcf_depth_lbl.setText(
+            f"Film depth: Coronal slice {self.rcf_film_coronal_index + 1} "
+            f"({axis_name} = {coord:.2f} mm)"
+        )
+
+    def _update_rcf_visibility(self, _value=None):
+        if self.rcf_actor is None:
+            return
+        at_depth = (
+            self.rcf_film_coronal_index is not None
+            and self._rcf_orientation_matches()
+            and self._slice_index_for_view("Coronal") == self.rcf_film_coronal_index
+        )
+        self.rcf_actor.SetVisibility(bool(self.rcf_show_cb.isChecked() and at_depth))
+        self._refresh_rcf_depth_label()
+        if hasattr(self, "render_window"):
+            self.render_window.Render()
+
+    # ------------------------------------------------------------------
     # RT Overlays — RTStruct + RTDose
     # ------------------------------------------------------------------
 
@@ -1413,6 +1792,7 @@ class CTViewerPanel(BasePanel):
             for ren in self._all_renderers():
                 ren.RemoveActor(self.ref_point_actor)
             self.ref_point_actor = None
+        self._clear_rcf_overlay()
         self._refresh_ref_structure_combo()
         self._refresh_ref_point_label()
 
@@ -1462,23 +1842,48 @@ class CTViewerPanel(BasePanel):
             name_to_roi = {}
         opacity = self.struct_opacity_slider.value() / 100.0
         new_structures = {}
-        for i, name in enumerate(names):
-            try:
-                mask = rtstruct.get_roi_mask_by_name(name)
-            except Exception:
-                continue
-            if not mask.any():
-                continue
-            color = roi_colors.get(name) or self._auto_color(i, len(names))
-            mask_vtk = self._build_mask_vtk_image_from_rtutils(mask)
-            actor_3d = self._make_mask_3d_actor(mask_vtk, color, opacity)
-            self.ren_3d.AddActor(actor_3d)
-            overlays = self._make_mask_2d_overlays(mask_vtk, color, opacity)
-            new_structures[name] = {
-                "color": color, "vtk_mask": mask_vtk,
-                "actor_3d": actor_3d, "overlays": overlays, "visible": True,
-                "roi_number": name_to_roi.get(name),
-            }
+        # rt-utils allocates each OpenCV mask as (Columns, Rows), although
+        # OpenCV interprets a 2D array as (Rows, Columns). Square clinical
+        # images hide the bug; this mouse CT is non-square (191 x 164), so the
+        # contours otherwise rasterize on a swapped/clipped canvas. Temporarily
+        # exchange only these metadata values so rt-utils allocates the correct
+        # (Rows, Columns) canvas, then restore the DICOM datasets immediately.
+        series_dimensions = []
+        for series_slice in getattr(rtstruct, "series_data", []):
+            rows = int(series_slice.Rows)
+            columns = int(series_slice.Columns)
+            series_dimensions.append((series_slice, rows, columns))
+            if rows != columns:
+                series_slice.Rows = columns
+                series_slice.Columns = rows
+        series_data = rtstruct.series_data
+        skipped = []
+        try:
+            for i, name in enumerate(names):
+                try:
+                    mask = rtstruct.get_roi_mask_by_name(name)
+                except Exception:
+                    skipped.append(name)
+                    continue
+                if not mask.any():
+                    continue
+                color = roi_colors.get(name) or self._auto_color(i, len(names))
+                mask_vtk = self._build_mask_vtk_image_from_rtutils(mask, series_data)
+                if mask_vtk is None:
+                    skipped.append(name)
+                    continue
+                actor_3d = self._make_mask_3d_actor(mask_vtk, color, opacity)
+                self.ren_3d.AddActor(actor_3d)
+                overlays = self._make_mask_2d_overlays(mask_vtk, color, opacity)
+                new_structures[name] = {
+                    "color": color, "vtk_mask": mask_vtk,
+                    "actor_3d": actor_3d, "overlays": overlays, "visible": True,
+                    "roi_number": name_to_roi.get(name),
+                }
+        finally:
+            for series_slice, rows, columns in series_dimensions:
+                series_slice.Rows = rows
+                series_slice.Columns = columns
 
         if not new_structures:
             QMessageBox.information(self, "RTStruct", "No non-empty structures found.")
@@ -1488,7 +1893,10 @@ class CTViewerPanel(BasePanel):
         self.rtstruct_path = path
         self.render_window.Render()
         self.app.home_panel.refresh_status()
-        self.app.statusBar().showMessage(f"Loaded {len(new_structures)} structures from {path}")
+        note = f" (skipped {', '.join(skipped)})" if skipped else ""
+        self.app.statusBar().showMessage(
+            f"Loaded {len(new_structures)} structures{note} from {path}"
+        )
 
     def _rtstruct_roi_colors(self, rtstruct_path):
         try:
@@ -1532,10 +1940,15 @@ class CTViewerPanel(BasePanel):
         self._refresh_isodose_body_combo()
         self._refresh_ref_structure_combo()
 
-    def _build_mask_vtk_image_from_rtutils(self, mask):
-        vol = np.ascontiguousarray(mask.transpose(2, 0, 1).astype(np.uint8))
+    def _build_mask_vtk_image_from_rtutils(self, mask, series_data):
+        """Canonicalize an rt-utils mask onto the CT grid, or None if it does
+        not land on that grid -- a misplaced ROI still looks plausible."""
+        vol = utils.rtutils_mask_to_canonical(mask, series_data)
+        dims = self.image.GetDimensions()
+        if vol.shape != (dims[2], dims[1], dims[0]):
+            return None
         return self._build_mask_vtk_image(
-            vol, self.image.GetDimensions(), self.image.GetSpacing(), self.image.GetOrigin()
+            vol, dims, self.image.GetSpacing(), self.image.GetOrigin()
         )
 
     def _build_mask_vtk_image(self, vol_uint8, dims, spacing, origin):
@@ -1696,6 +2109,7 @@ class CTViewerPanel(BasePanel):
         if not labels:
             QMessageBox.information(self, "NIfTI Seg", "No non-zero labels found.")
             return
+        label_metadata, label_sidecar = _nifti_label_metadata(path)
 
         spacing = seg_img.GetSpacing()
         origin = seg_img.GetOrigin()
@@ -1707,18 +2121,20 @@ class CTViewerPanel(BasePanel):
             mask_vol = (arr == label).astype(np.uint8)
             if not mask_vol.any():
                 continue
-            color = self._auto_color(idx, len(labels))
+            metadata = label_metadata.get(label, {})
+            color = metadata.get("color") or self._auto_color(idx, len(labels))
             mask_vtk = self._build_mask_vtk_image(mask_vol, dims, spacing, origin)
             actor_3d = self._make_mask_3d_actor(mask_vtk, color, opacity)
             self.ren_3d.AddActor(actor_3d)
             overlays = self._make_mask_2d_overlays(mask_vtk, color, opacity)
-            name = f"{base}_L{label}"
-            while name in self.structures:
+            name = metadata.get("name") or f"{base}_L{label}"
+            while name in self.structures or name in new_structures:
                 name += "_"
             new_structures[name] = {
                 "color": color, "vtk_mask": mask_vtk,
                 "actor_3d": actor_3d, "overlays": overlays, "visible": True,
                 "roi_number": None,    # NIfTI seg has no RTSTRUCT — DVH uses mask fallback
+                "label_value": label,
             }
 
         if not new_structures:
@@ -1729,7 +2145,12 @@ class CTViewerPanel(BasePanel):
         self._nifti_seg_path = path
         self.render_window.Render()
         self.app.home_panel.refresh_status()
-        self.app.statusBar().showMessage(f"Loaded {len(new_structures)} label(s) from {path}")
+        metadata_note = (
+            f" using {os.path.basename(label_sidecar)}" if label_metadata else ""
+        )
+        self.app.statusBar().showMessage(
+            f"Loaded {len(new_structures)} label(s){metadata_note} from {path}"
+        )
 
     def _on_load_rtdose(self):
         self.vtk_widget.clearFocus()
@@ -2314,6 +2735,11 @@ class CTViewerPanel(BasePanel):
         idx = self.ref_structure_combo.findText(current)
         self.ref_structure_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.ref_structure_combo.blockSignals(False)
+        # Signals are deliberately blocked while the combo is rebuilt, so
+        # keep the cached selection in sync explicitly.  Otherwise the UI can
+        # show a structure while normalization still sees the previous value.
+        selected = self.ref_structure_combo.currentText()
+        self.ref_structure_name = None if selected == "(none)" else selected
 
     def _apply_ref_anchor_visibility(self):
         """Show/hide ref-point widgets based on the current anchor mode."""
@@ -2526,17 +2952,31 @@ class CTViewerPanel(BasePanel):
             plane_origin = d["reslice"].GetResliceAxesOrigin()
             sp = d["spacing"] if d.get("spacing") else 1.0
             visible = abs(world[axis] - plane_origin[axis]) <= abs(sp) * 0.5
-            d["ref_point_actor_2d"].SetVisibility(visible)
+            # Comparisons involving NumPy-derived centroids yield np.bool_,
+            # while VTK's Python wrapper requires a native bool/int.
+            d["ref_point_actor_2d"].SetVisibility(bool(visible))
 
     # ── Mode-dispatch & param-change handlers ────────────────────────────
 
     def _update_ref_point_dose(self):
         """Compute the anchor value for the active mode, set scale factor,
         rebuild dose pipeline."""
+        # Treat the controls as the source of truth at the moment Normalize is
+        # clicked.  Combo boxes can be repopulated with signals blocked, and a
+        # stale cached value previously made this action return silently even
+        # though the requested mode and structure were visible in the UI.
+        mode_index = self.ref_anchor_combo.currentIndex()
+        self.ref_anchor_mode = ("click", "centroid", "dvh_stat")[mode_index]
+        selected = self.ref_structure_combo.currentText()
+        self.ref_structure_name = None if selected == "(none)" else selected
+        self.ref_dvh_stat = self.ref_dvh_stat_combo.currentText()
+        self.ref_target_pct = float(self.ref_target_spin.value())
+        self.prescription_dose = float(self.prescription_dose_spin.value())
+
         if not hasattr(self, "_dose_raw"):
             self.ref_dose_scale_factor = 1.0
             self.ref_point_anchor_value = None
-            self._refresh_ref_point_label()
+            self.ref_point_lbl.setText("Normalization failed: load an RTDose first.")
             return
 
         anchor_value, n_voxels, summary = None, None, ""
@@ -2555,7 +2995,9 @@ class CTViewerPanel(BasePanel):
 
         elif mode == "centroid":
             if not self.ref_structure_name:
-                self._refresh_ref_point_label()
+                self.ref_point_lbl.setText(
+                    "Normalization failed: select a structure."
+                )
                 return
             centroid = self._compute_structure_centroid_mm(self.ref_structure_name)
             if centroid is None:
@@ -2576,13 +3018,18 @@ class CTViewerPanel(BasePanel):
 
         elif mode == "dvh_stat":
             if not self.ref_structure_name:
-                self._refresh_ref_point_label()
+                self.ref_point_lbl.setText(
+                    "Normalization failed: select a structure."
+                )
                 return
-            anchor_value, n_voxels = self._compute_dvh_stat(
+            anchor_value, n_voxels, coverage = self._compute_dvh_stat(
                 self.ref_structure_name, self.ref_dvh_stat
             )
             if anchor_value is None:
-                self._refresh_ref_point_label()
+                self.ref_point_lbl.setText(
+                    "Normalization failed: the selected structure does not "
+                    "overlap the dose grid."
+                )
                 return
             centroid = self._compute_structure_centroid_mm(self.ref_structure_name)
             if centroid is not None:
@@ -2591,6 +3038,11 @@ class CTViewerPanel(BasePanel):
             summary = (
                 f"{self.ref_dvh_stat} of '{self.ref_structure_name}' (n={n_voxels})"
             )
+            if coverage < utils.DOSE_COVERAGE_WARN_THRESHOLD:
+                summary += (
+                    f"\n⚠ only {100.0 * coverage:.1f}% of "
+                    f"'{self.ref_structure_name}' is inside the dose grid"
+                )
 
         self.ref_point_anchor_value = anchor_value
         if anchor_value is None or anchor_value <= 0.0:
@@ -2643,7 +3095,7 @@ class CTViewerPanel(BasePanel):
             )
             self.ref_point_lbl.setText(
                 f"{coord}{summary}\n"
-                f"Raw {self.ref_point_anchor_value:.3f} Gy → "
+                f"Raw {self.ref_point_anchor_value:.6g} Gy → "
                 f"{target_dose:.2f} Gy "
                 f"({self.ref_target_pct:.1f}% × Rx, ×{eff_scale:.3f})"
             )
@@ -2695,39 +3147,27 @@ class CTViewerPanel(BasePanel):
 
     def _compute_dvh_stat(self, name, stat):
         """Resample the structure mask onto the dose grid, mask _dose_raw,
-        return (value_gy, n_voxels). `stat` ∈ {D5..D99, Mean}."""
-        from vtkmodules.util.numpy_support import vtk_to_numpy
+        return (value_gy, n_voxels, coverage). `stat` ∈ {D5..D99, Mean}.
+
+        Anchoring on a truncated ROI rescales the whole plan off a statistic
+        taken from part of it, so `coverage` comes back with the value."""
         s = self.structures.get(name) or {}
         mask_vtk = s.get("vtk_mask")
         if mask_vtk is None or not hasattr(self, "_dose_raw"):
-            return None, None
+            return None, None, None
 
-        reslicer = vtk.vtkImageReslice()
-        reslicer.SetInputData(mask_vtk)
-        reslicer.SetOutputOrigin(*self._dose_origin_lps)
-        reslicer.SetOutputSpacing(*self._dose_spacing)
-        reslicer.SetOutputExtent(
-            0, self._dose_dims[0] - 1,
-            0, self._dose_dims[1] - 1,
-            0, self._dose_dims[2] - 1,
-        )
-        reslicer.SetInterpolationModeToNearestNeighbor()
-        reslicer.Update()
-        out = reslicer.GetOutput()
-        mask_arr = vtk_to_numpy(out.GetPointData().GetScalars())
-        mask_arr = mask_arr.reshape(
-            (self._dose_dims[2], self._dose_dims[1], self._dose_dims[0])
-        ).astype(bool)
+        mask_arr, coverage = utils.resample_mask_to_dose(
+            mask_vtk, self._dose_origin_lps, self._dose_spacing, self._dose_dims)
         if not mask_arr.any():
-            return None, 0
+            return None, 0, 0.0
         values = self._dose_raw[mask_arr]
         n = int(values.size)
         if stat == "Mean":
-            return float(values.mean()), n
+            return float(values.mean()), n, coverage
         if not stat.startswith("D"):
-            return None, n
+            return None, n, coverage
         pct = float(stat[1:])                # D95 → 95
-        return float(np.percentile(values, 100.0 - pct)), n
+        return float(np.percentile(values, 100.0 - pct)), n, coverage
 
     # ------------------------------------------------------------------
     # Lifecycle

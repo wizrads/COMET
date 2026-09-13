@@ -139,6 +139,9 @@ All sections are collapsible (`QToolButton` toggle, `▶`/`▼`).
 - **RT Overlays** (collapsible): Load RTStruct / NIfTI Seg / RTDose,
   structure list, opacity, fill toggle, dose overlay toggle + opacity,
   isodose toggle, **Dose Normalization** (see below)
+- **RCF Film Overlay** (collapsible): Load film image, show toggle + opacity,
+  manual registration (pixel size, horizontal/vertical offset, rotation,
+  flip H/V), set/go-to film depth, reset + clear (see below)
 
 ### Dose Normalization (Reference Point)
 
@@ -164,6 +167,49 @@ centroid modes, and at the structure centroid as a visual cue for
 DVH-stat mode. `_dose_raw` is never modified — only the displayable
 `dose_image` carries the scale.
 
+### RCF Film Overlay
+
+A scanned radiochromic film is loaded as a `vtkImageActor` into the **Coronal**
+renderer only and registered by hand — there is no automatic registration and
+no dose calibration, so this is a *relative* visual comparison; film colours
+are never converted to Gy.
+
+Registration is a pixel size (mm/px), in-plane offsets, a rotation and
+flips, applied in `_apply_rcf_overlay_transform()`. The film is pinned to one
+coronal slice (`rcf_film_coronal_index`) plus the direction cosines that were
+active when it was set; `_update_rcf_visibility()` hides it whenever the view
+leaves that slice or the CT orientation changes, so a flip/rotate can never
+leave a stale film sitting over unrelated anatomy.
+
+The actor sits at `RCF_DEPTH_OFFSET_MM` (+Z, sub-voxel) rather than z=0, so it
+composites above the other 2D props, which are all coplanar at z=0 and ordered
+only by `AddActor` order. (Those four still are — the general fix is a z-stack
+for all 2D props, not done.) `UseBoundsOff()` keeps it out of `ResetCamera`.
+
+Registration state persists through Save/Open Study (`session.py`,
+`files["rcf_image"]` + the `rcf` block). Restore loads the film **after**
+`_apply_ct_state`, so it pins itself to the restored slice and orientation —
+stamping cosines from a pre-restore view would make `_rcf_orientation_matches()`
+vacuously true and defeat the guard above.
+
+## Structure mask coordinates
+
+Structures reach `self.structures[name]["vtk_mask"]` from two sources, and
+both must end up on the CT's canonical LPS grid:
+
+- **NIfTI seg** — `read_nifti_to_vtk`/sitk already canonicalizes, so the array
+  is used directly.
+- **RTSTRUCT** — `rt_utils` rasterizes in *raw* DICOM index order, while the
+  CT went through `sitk.DICOMOrient(..., "LPS")` on load. `utils.rtutils_mask_to_canonical()`
+  runs the mask through that same call so the two agree by construction.
+  Skipping it mirrors structures for HFP/FFS/FFP (silently — it looks
+  plausible on a symmetric subject). A mask whose grid still does not match
+  the CT is reported by name rather than drawn. Covered by
+  `tests/test_rtstruct_orientation.py`.
+
+Optional NIfTI label names/colors come from a `<stem>.labels.csv` sidecar
+(`LabelValue`, `Name`, `Color_R/G/B`; 0-255 or 0-1 colour scale).
+
 ## CTViewerPanel architecture
 
 - `_build()` — builds sidebar + VTK widget; initializes state attributes
@@ -185,14 +231,15 @@ DVH-stat mode. `_dose_raw` is never modified — only the displayable
 - `_init_crosshairs()` / `_update_crosshairs()` — H+V `vtkLineSource` actors
   per MPR renderer
 - `_on_load_rtstruct_path` / `_on_load_nifti_seg_path` / `_on_load_rtdose_path`
-  — public path-based loaders the home panel and recents-replay can call
-  without re-prompting
+  / `_on_load_rcf_image_path` — public path-based loaders the home panel,
+  recents-replay and study restore can call without re-prompting
 
 ### Public surface (consumed by other panels)
 
 - `image`, `dose_image`, `structures`, `_max_dose`, `dicom_series_path`
 - `_load_path(path)`, `_on_load_rtstruct_path(path)`,
-  `_on_load_nifti_seg_path(path)`, `_on_load_rtdose_path(path)`
+  `_on_load_nifti_seg_path(path)`, `_on_load_rtdose_path(path)`,
+  `_on_load_rcf_image_path(path)`
 - `_on_load_rtdose()` — opens file dialog (used by HomePanel "Load Dose…")
 - `cleanup()` — disables slice planes, finalizes VTK widget
 
@@ -308,6 +355,21 @@ predecessor). dicompyler-core was tried for contour-based DVH first
 but its raw-RTDose bin scheme combined badly with our downstream
 ref-point normalization — the mask-based approach is robust to
 arbitrary `eff_scale` values.
+
+### Dose grid coverage (TPS-008)
+
+A TOPAS scorer covers the cropped simulation CT while structures are drawn
+on the full uncropped one, so step 1's resample silently discards whatever
+falls outside the dose grid. `utils.dose_grid_coverage()` reports the
+covered fraction (exact box test — both grids are axis-aligned in LPS).
+It appears as the **Dose cov.** column in both metrics tables and in the CT
+panel's normalization label when the anchor is a `Structure DVH stat`. Below
+`utils.DOSE_COVERAGE_WARN_THRESHOLD` it is flagged amber, never refused.
+Covered by `tests/test_dose_coverage.py`.
+
+`utils.resample_mask_to_dose()` does the mask→dose-grid reslice and returns
+the coverage alongside it, so all three call sites (both DVH paths and
+`_compute_dvh_stat`) share one implementation.
 
 UI: matplotlib `FigureCanvasQTAgg` + `NavigationToolbar2QT` (pan /
 zoom / save), structure-list sidebar with checkboxes, side metrics

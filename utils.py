@@ -504,3 +504,103 @@ def _vtk_to_numpy_dtype(vtk_type):
         vtk.VTK_DOUBLE: np.float64,
     }
     return mapping.get(vtk_type, np.int16)
+
+
+# ---------------------------------------------------------------------------
+# RTSTRUCT mask reorientation
+# ---------------------------------------------------------------------------
+
+
+def rtutils_mask_to_canonical(mask, series_data):
+    """Reorient an rt-utils ROI mask onto the CT's canonical LPS grid.
+
+    rt-utils rasterizes in raw DICOM index order; read_dicom_to_vtk() ran the
+    CT through sitk.DICOMOrient(.., "LPS").  Putting the mask through the same
+    call keeps the two consistent.  Skipping it mirrors structures for HFP/FFS
+    -- silently, since a mirrored ROI still looks plausible.
+    """
+    import SimpleITK as sitk
+
+    # rt-utils yields (Rows, Columns, Slices); sitk and VTK want (Z, Y, X).
+    vol = np.ascontiguousarray(mask.transpose(2, 0, 1).astype(np.uint8))
+    first = series_data[0]
+    iop = [float(v) for v in first.ImageOrientationPatient]
+    f, g = iop[0:3], iop[3:6]
+    if len(series_data) > 1:
+        start = [float(v) for v in first.ImagePositionPatient]
+        end = [float(v) for v in series_data[-1].ImagePositionPatient]
+        # Taken from the actual first and last slice, so whichever way
+        # rt-utils sorted the series is already accounted for.
+        n = normalize([e - s for s, e in zip(start, end)])
+    else:
+        n = normalize(cross(f, g))
+
+    img = sitk.GetImageFromArray(vol)
+    # DICOMOrient keys off the direction matrix alone, so spacing and origin
+    # do not matter here.  Columns are the image axis directions.
+    img.SetDirection((f[0], g[0], n[0], f[1], g[1], n[1], f[2], g[2], n[2]))
+    return sitk.GetArrayFromImage(sitk.DICOMOrient(img, "LPS"))
+
+
+# ---------------------------------------------------------------------------
+# Dose grid
+# ---------------------------------------------------------------------------
+
+# Below this covered fraction a structure is flagged as truncated.  Slack is
+# for float edge effects, not for missing anatomy.
+DOSE_COVERAGE_WARN_THRESHOLD = 0.995
+
+
+def dose_grid_coverage(mask_vtk, dose_origin, dose_spacing, dose_dims):
+    """Fraction of a structure mask inside the dose grid (1.0 = fully covered).
+
+    A cropped TOPAS scorer truncates the mask when it is resampled, so the DVH
+    would otherwise silently describe only part of the ROI.  Both grids are
+    axis-aligned in LPS, so this is an exact box test -- a dose grid coarser
+    than the CT must not read as truncation.
+    """
+    from vtk.util import numpy_support
+
+    dims = mask_vtk.GetDimensions()
+    arr = numpy_support.vtk_to_numpy(
+        mask_vtk.GetPointData().GetScalars()
+    ).reshape(dims[2], dims[1], dims[0])
+    n_total = np.count_nonzero(arr)
+    if n_total == 0:
+        return 0.0
+
+    origin, spacing = mask_vtk.GetOrigin(), mask_vtk.GetSpacing()
+    box = []
+    for axis in range(3):
+        step = abs(float(dose_spacing[axis]))
+        # Dose samples are voxel centres; the grid reaches half a voxel past
+        # the first and the last one.
+        lo = (dose_origin[axis] - 0.5 * step - origin[axis]) / spacing[axis]
+        hi = (dose_origin[axis] + (dose_dims[axis] - 0.5) * step
+              - origin[axis]) / spacing[axis]
+        box.append(slice(max(0, math.ceil(lo)),
+                         min(dims[axis], math.floor(hi) + 1)))
+
+    # box is ordered (X, Y, Z); arr is (Z, Y, X).
+    return np.count_nonzero(arr[box[2], box[1], box[0]]) / n_total
+
+
+def resample_mask_to_dose(mask_vtk, dose_origin, dose_spacing, dose_dims):
+    """Put a CT-grid structure mask on the dose grid (nearest neighbour).
+
+    Returns (bool mask in (Z, Y, X), coverage fraction).
+    """
+    from vtk.util import numpy_support
+
+    reslicer = vtk.vtkImageReslice()
+    reslicer.SetInputData(mask_vtk)
+    reslicer.SetOutputOrigin(*dose_origin)
+    reslicer.SetOutputSpacing(*dose_spacing)
+    reslicer.SetOutputExtent(
+        0, dose_dims[0] - 1, 0, dose_dims[1] - 1, 0, dose_dims[2] - 1)
+    reslicer.SetInterpolationModeToNearestNeighbor()
+    reslicer.Update()
+    arr = numpy_support.vtk_to_numpy(
+        reslicer.GetOutput().GetPointData().GetScalars()
+    ).reshape(dose_dims[2], dose_dims[1], dose_dims[0]) > 0
+    return arr, dose_grid_coverage(mask_vtk, dose_origin, dose_spacing, dose_dims)

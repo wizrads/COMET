@@ -23,8 +23,6 @@ structure, plot dose-vs-volume directly, side stats panel.
 import csv
 
 import numpy as np
-import vtk
-from vtkmodules.util.numpy_support import vtk_to_numpy
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QIcon, QPixmap
@@ -56,10 +54,16 @@ from matplotlib.backends.backend_qtagg import (
 )
 from matplotlib.figure import Figure
 
+import utils
 from panels.base import BasePanel, NoScrollDoubleSpinBox, NoScrollSpinBox
 
 
 DOSE_THRESHOLD_GY = 0.01    # ignore bins below this in plots (suppresses noise)
+
+# Amber, readable on both light and dark table backgrounds.
+_COVERAGE_WARN_COLOR = QColor(200, 120, 0)
+_COVERAGE_TIP = ("Part of this structure lies outside the dose grid; this row "
+                 "describes the covered part only.")
 
 
 class DVHPanel(BasePanel):
@@ -219,11 +223,11 @@ class DVHPanel(BasePanel):
         plot_layout.addWidget(self.toolbar)
         dvh_splitter.addWidget(plot_container)
 
-        self.metrics_table = QTableWidget(0, 8)
+        self.metrics_table = QTableWidget(0, 9)
         self.metrics_table.setHorizontalHeaderLabels([
             "Structure", "Volume (cm³)",
             "Mean (Gy)", "Max (Gy)", "Min (Gy)",
-            "D95 (Gy)", "D50 (Gy)", "D5 (Gy)",
+            "D95 (Gy)", "D50 (Gy)", "D5 (Gy)", "Dose cov.",
         ])
         self.metrics_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.metrics_table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -250,12 +254,12 @@ class DVHPanel(BasePanel):
         drvh_plot_layout.addWidget(self.drvh_toolbar)
         drvh_splitter.addWidget(drvh_plot_container)
 
-        self.drvh_metrics_table = QTableWidget(0, 10)
+        self.drvh_metrics_table = QTableWidget(0, 11)
         self.drvh_metrics_table.setHorizontalHeaderLabels([
             "Structure", "Vol (cm³)",
             "MDR_mean (Gy/s)", "MDR_max (Gy/s)",
             "MDR95 (Gy/s)", "MDR50 (Gy/s)", "MDR5 (Gy/s)", "V_UHDR (%)",
-            "DPP_mean (Gy)", "IDR_mean (Gy/s)",
+            "DPP_mean (Gy)", "IDR_mean (Gy/s)", "Dose cov.",
         ])
         self.drvh_metrics_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.drvh_metrics_table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -381,21 +385,8 @@ class DVHPanel(BasePanel):
             return None
 
         # 1) Resample structure mask onto the dose grid (nearest neighbour).
-        reslicer = vtk.vtkImageReslice()
-        reslicer.SetInputData(mask_vtk)
-        reslicer.SetOutputOrigin(*ct._dose_origin_lps)
-        reslicer.SetOutputSpacing(*ct._dose_spacing)
-        reslicer.SetOutputExtent(
-            0, ct._dose_dims[0] - 1,
-            0, ct._dose_dims[1] - 1,
-            0, ct._dose_dims[2] - 1,
-        )
-        reslicer.SetInterpolationModeToNearestNeighbor()
-        reslicer.Update()
-        mask = vtk_to_numpy(reslicer.GetOutput().GetPointData().GetScalars())
-        mask = mask.reshape(
-            (ct._dose_dims[2], ct._dose_dims[1], ct._dose_dims[0])
-        ).astype(bool)
+        mask, coverage = utils.resample_mask_to_dose(
+            mask_vtk, ct._dose_origin_lps, ct._dose_spacing, ct._dose_dims)
         if not mask.any():
             return None
 
@@ -420,6 +411,7 @@ class DVHPanel(BasePanel):
                 "volume_cc": volume_cc,
                 "mean": 0.0, "max": 0.0, "min": 0.0,
                 "D95": 0.0, "D50": 0.0, "D5": 0.0,
+                "coverage": coverage,
                 "color": tuple(s.get("color", (1, 1, 1))),
             }
 
@@ -449,6 +441,7 @@ class DVHPanel(BasePanel):
             "volume_cc": volume_cc,
             "mean": v_mean, "max": v_max, "min": v_min,
             "D95": d95, "D50": d50, "D5": d5,
+            "coverage": coverage,
             "color": tuple(s.get("color", (1, 1, 1))),
         }
 
@@ -570,12 +563,16 @@ class DVHPanel(BasePanel):
                 f"{d['D95']:.3f}",
                 f"{d['D50']:.3f}",
                 f"{d['D5']:.3f}",
+                f"{100.0 * d['coverage']:.1f} %",
             ]
             for c, val in enumerate(row):
                 item = QTableWidgetItem(str(val))
                 if c == 0:
                     cr, cg, cb = (int(v * 255) for v in d["color"])
                     item.setForeground(QColor(cr, cg, cb))
+                elif c == len(row) - 1 and d["coverage"] < utils.DOSE_COVERAGE_WARN_THRESHOLD:
+                    item.setForeground(_COVERAGE_WARN_COLOR)
+                    item.setToolTip(_COVERAGE_TIP)
                 self.metrics_table.setItem(r, c, item)
 
     # ── DRVH computation ──────────────────────────────────────────────
@@ -643,19 +640,8 @@ class DVHPanel(BasePanel):
         if mask_vtk is None:
             return None
 
-        reslicer = vtk.vtkImageReslice()
-        reslicer.SetInputData(mask_vtk)
-        reslicer.SetOutputOrigin(*ct._dose_origin_lps)
-        reslicer.SetOutputSpacing(*ct._dose_spacing)
-        reslicer.SetOutputExtent(
-            0, ct._dose_dims[0] - 1,
-            0, ct._dose_dims[1] - 1,
-            0, ct._dose_dims[2] - 1,
-        )
-        reslicer.SetInterpolationModeToNearestNeighbor()
-        reslicer.Update()
-        mask = vtk_to_numpy(reslicer.GetOutput().GetPointData().GetScalars())
-        mask = mask.reshape((ct._dose_dims[2], ct._dose_dims[1], ct._dose_dims[0])) > 0
+        mask, coverage = utils.resample_mask_to_dose(
+            mask_vtk, ct._dose_origin_lps, ct._dose_spacing, ct._dose_dims)
 
         dose_values = ct._dose_raw[mask].astype(np.float64) * eff_scale
         if dose_values.size == 0:
@@ -695,6 +681,7 @@ class DVHPanel(BasePanel):
             "idr_mean": idr_mean,       # Instantaneous DR (Gy/s)
             "dpp_mean": dpp_mean,       # Dose per pulse (Gy)
             "v_uhdr_pct": v_uhdr_pct,   # V_UHDR (%)
+            "coverage": coverage,
             "color": s.get("color", (1, 1, 1)),
         }
 
@@ -759,12 +746,16 @@ class DVHPanel(BasePanel):
                 f"{d['v_uhdr_pct']:.1f}",
                 f"{d['dpp_mean']:.4f}",
                 f"{d['idr_mean']:.1f}",
+                f"{100.0 * d['coverage']:.1f} %",
             ]
             for c, val in enumerate(row):
                 item = QTableWidgetItem(str(val))
                 if c == 0:
                     cr, cg, cb = (int(v * 255) for v in d["color"])
                     item.setForeground(QColor(cr, cg, cb))
+                elif c == len(row) - 1 and d["coverage"] < utils.DOSE_COVERAGE_WARN_THRESHOLD:
+                    item.setForeground(_COVERAGE_WARN_COLOR)
+                    item.setToolTip(_COVERAGE_TIP)
                 self.drvh_metrics_table.setItem(r, c, item)
 
     # ── Hover tooltip ────────────────────────────────────────────────
