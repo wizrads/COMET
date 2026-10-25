@@ -97,6 +97,8 @@ def save_study(title: str, app) -> Path:
         files["nifti_seg"] = ct._nifti_seg_path
     if getattr(ct, "_rtdose_path", None):
         files["rtdose"] = ct._rtdose_path
+    if getattr(ct, "rcf_image_path", None):
+        files["rcf_image"] = ct.rcf_image_path
     if files:
         data["files"] = files
 
@@ -148,6 +150,20 @@ def save_study(title: str, app) -> Path:
             "dvh_stat": ct.ref_dvh_stat_combo.currentText(),
             "ref_point_world": list(ref_pt) if ref_pt else None,
             "roi_radius_mm": ct.ref_point_radius_spin.value(),
+        }
+
+    # ── RCF film overlay ──────────────────────────────────────────────────────
+    if getattr(ct, "rcf_image_path", None):
+        data["rcf"] = {
+            "pixel_size_mm": ct.rcf_pixel_size_spin.value(),
+            "offset_x_mm": ct.rcf_offset_x_spin.value(),
+            "offset_y_mm": ct.rcf_offset_y_spin.value(),
+            "rotation_deg": ct.rcf_rotation_spin.value(),
+            "flip_h": ct.rcf_flip_h_cb.isChecked(),
+            "flip_v": ct.rcf_flip_v_cb.isChecked(),
+            "opacity_pct": ct.rcf_opacity_slider.value(),
+            "show": ct.rcf_show_cb.isChecked(),
+            "film_coronal_index": ct.rcf_film_coronal_index,
         }
 
     # ── Collimator ────────────────────────────────────────────────────────────
@@ -332,6 +348,15 @@ def load_study(path: str | Path, app) -> None:
     _step("structures",
           lambda: _apply_structures_state(ct, data.get("structures", {})), problems)
 
+    # The film pins itself to the coronal slice and orientation showing when it
+    # loads, so it has to come after the view state is back.
+    rcf_path = files.get("rcf_image")
+    if rcf_path and Path(rcf_path).exists():
+        ct._on_load_rcf_image_path(rcf_path)
+        _apply_rcf_state(ct, data.get("rcf", {}))
+    elif rcf_path:
+        log.warning("Study: RCF image path not found: %s", rcf_path)
+
     # ── 3. Dose (normalization first, then display so scale factor is set) ────
     _step("normalization",
           lambda: _apply_normalization_state(ct, data.get("normalization", {})),
@@ -446,6 +471,31 @@ def _apply_normalization_state(ct, d: dict) -> None:
         ct._compute_ref_point_voxel()
         ct._place_ref_point_marker()
         ct._update_ref_point_dose()
+
+
+def _apply_rcf_state(ct, d: dict) -> None:
+    """Restore film registration over the values _on_load_rcf_image_path
+    auto-fitted.  Signals stay blocked so the film is placed once, not once
+    per widget."""
+    if not d:
+        return
+    widgets = {
+        ct.rcf_pixel_size_spin: ("setValue", d.get("pixel_size_mm")),
+        ct.rcf_offset_x_spin: ("setValue", d.get("offset_x_mm")),
+        ct.rcf_offset_y_spin: ("setValue", d.get("offset_y_mm")),
+        ct.rcf_rotation_spin: ("setValue", d.get("rotation_deg")),
+        ct.rcf_opacity_slider: ("setValue", d.get("opacity_pct")),
+        ct.rcf_flip_h_cb: ("setChecked", d.get("flip_h")),
+        ct.rcf_flip_v_cb: ("setChecked", d.get("flip_v")),
+        ct.rcf_show_cb: ("setChecked", d.get("show")),
+    }
+    for widget, (method, value) in widgets.items():
+        widget.blockSignals(True)
+        _set(widget, method, value)
+        widget.blockSignals(False)
+    if d.get("film_coronal_index") is not None:
+        ct.rcf_film_coronal_index = int(d["film_coronal_index"])
+    ct._apply_rcf_overlay_transform()
 
 
 def _apply_cc_state(cc, d: dict) -> None:
