@@ -18,13 +18,13 @@ from pathlib import Path
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
     QMessageBox,
     QPlainTextEdit,
@@ -113,9 +113,10 @@ class MonteCarloPanel(BasePanel):
 
     _CFG_PATH = Path.home() / ".ct_viewer" / "mc_config.json"
 
+    _PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
     _DEFAULT_TEMPLATE = (
-        Path(__file__).resolve().parent.parent
-        / "data" / "topas_templates" / "phsp_template_default.txt"
+        _PROJECT_ROOT / "data" / "topas_templates" / "phsp_template_default.txt"
     )
 
     def __init__(self, app):
@@ -126,6 +127,8 @@ class MonteCarloPanel(BasePanel):
             "aperture_file": "",
             "phsp_file": "",
             "template_file": "",
+            "aperture_dir": "",
+            "apply_position": False,
             "num_histories": 1_000_000,
             "beam_source_mode": "param",
             "trans_x": 0.0,
@@ -136,6 +139,10 @@ class MonteCarloPanel(BasePanel):
         self.topas_path = self._cfg.get("topas_path", "")
         self.parameter_file = self._cfg.get("parameter_file", "")
         self.aperture_file = self._cfg.get("aperture_file", "")
+        # Session-scoped: True once an aperture was handed to this panel
+        # (Collimator → "Send to Monte Carlo →"). Drives the MC tab's ready
+        # check, so a stale path in the config never pre-greens the tab.
+        self.aperture_sent = False
         self.aperture_radius_cm = None
         self.topas_process = None
         self.beam_source_mode = self._cfg.get("beam_source_mode", "param") or "param"
@@ -152,11 +159,7 @@ class MonteCarloPanel(BasePanel):
         self._phsp_temp_run_file = None
         self.preview_process = None
         self._qt_preview_file = None
-        self._histories_prev_idx = 0
-        self._aperture_source = "premade"  # "premade" | "custom"
-        self._premade_dir = (
-            Path(__file__).resolve().parent.parent / "data" / "apertures_templates"
-        )
+        self._ap_library = []          # .ap paths found in the library folder
         super().__init__(app)
         self._console_sig.connect(self._append_console)
         self._sim_done_sig.connect(self._on_sim_finished)
@@ -198,156 +201,134 @@ class MonteCarloPanel(BasePanel):
         sb = QVBoxLayout(sidebar_inner)
         sb.setContentsMargins(8, 8, 8, 8)
 
-        sb.addWidget(QLabel("Beam Source"))
-        self._rb_param_mode = QRadioButton("Parameter File")
-        self._rb_phsp_mode = QRadioButton("Phase Space File")
+        # ---- TOPAS executable (one-time setup, above the numbered steps) ----
+        exe_row = QHBoxLayout()
+        exe_row.addWidget(QLabel("TOPAS executable"))
+        exe_row.addStretch()
+        self._btn_topas = QPushButton("Select…")
+        self._btn_topas.setMaximumWidth(90)
+        self._btn_topas.clicked.connect(self._on_select_topas)
+        exe_row.addWidget(self._btn_topas)
+        sb.addLayout(exe_row)
+        self._lbl_topas = QLabel("None selected")
+        self._lbl_topas.setWordWrap(True)
+        self._lbl_topas.setObjectName("mutedLabel")
+        sb.addWidget(self._lbl_topas)
+
+        # ── 1 · TOPAS template ──────────────────────────────────────────────
+        _, s1 = self._collapsible_section("1 · TOPAS Template", sb, expanded=True)
+        s1.addWidget(QLabel(
+            "The template is read only — every run writes a new file next to it."
+        ))
+
+        self._rb_phsp_mode = QRadioButton("Template + phase space source")
+        self._rb_param_mode = QRadioButton("Self-contained parameter file")
         self._beam_source_group = QButtonGroup(self)
         self._beam_source_group.addButton(self._rb_param_mode, 0)
         self._beam_source_group.addButton(self._rb_phsp_mode, 1)
         self._beam_source_group.setExclusive(True)
-        sb.addWidget(self._rb_param_mode)
-        sb.addWidget(self._rb_phsp_mode)
+        s1.addWidget(self._rb_phsp_mode)
+        s1.addWidget(self._rb_param_mode)
         self._rb_param_mode.toggled.connect(self._on_beam_source_changed)
-        sb.addWidget(self._separator())
 
-        sb.addWidget(QLabel("TOPAS"))
-        self._btn_topas = QPushButton("Select Executable…")
-        self._btn_topas.clicked.connect(self._on_select_topas)
-        sb.addWidget(self._btn_topas)
-        self._lbl_topas = QLabel("None selected")
-        self._lbl_topas.setWordWrap(True)
-        sb.addWidget(self._lbl_topas)
-        sb.addWidget(self._separator())
+        # Phase-space mode → template_file; parameter mode → parameter_file.
+        self._phsp_template_widget = QWidget()
+        tpl = QVBoxLayout(self._phsp_template_widget)
+        tpl.setContentsMargins(0, 0, 0, 0)
+        tpl.setSpacing(4)
+        self._btn_template = QPushButton("Load Template…")
+        self._btn_template.clicked.connect(self._on_select_template)
+        tpl.addWidget(self._btn_template)
+        self._lbl_template = QLabel("None selected")
+        self._lbl_template.setWordWrap(True)
+        tpl.addWidget(self._lbl_template)
+        s1.addWidget(self._phsp_template_widget)
 
-        # ---- Parameter File container (Mode A) ----
         self._param_mode_widget = QWidget()
         pml = QVBoxLayout(self._param_mode_widget)
         pml.setContentsMargins(0, 0, 0, 0)
         pml.setSpacing(4)
-        pml.addWidget(QLabel("Parameter File"))
-        self._btn_param = QPushButton("Select…")
+        self._btn_param = QPushButton("Load Parameter File…")
         self._btn_param.clicked.connect(self._on_select_param)
         pml.addWidget(self._btn_param)
         self._lbl_param = QLabel("None selected")
         self._lbl_param.setWordWrap(True)
         pml.addWidget(self._lbl_param)
-        self._btn_edit_param = QPushButton("Edit Parameter File")
+        s1.addWidget(self._param_mode_widget)
+
+        self._btn_edit_param = QPushButton("Open in Editor")
+        self._btn_edit_param.setToolTip(
+            "Open the loaded file in your text editor. FLASH TPS never "
+            "modifies it — edits here are yours alone."
+        )
         self._btn_edit_param.setEnabled(False)
         self._btn_edit_param.clicked.connect(self._on_edit_param)
-        pml.addWidget(self._btn_edit_param)
-        sb.addWidget(self._param_mode_widget)
+        s1.addWidget(self._btn_edit_param)
 
-        # ---- Phase Space container (Mode B) ----
-        self._phsp_mode_widget = QWidget()
-        psl = QVBoxLayout(self._phsp_mode_widget)
-        psl.setContentsMargins(0, 0, 0, 0)
-        psl.setSpacing(4)
-        psl.addWidget(QLabel("Phase Space File (.phsp)"))
-        self._btn_phsp = QPushButton("Select…")
+        # ── 2 · Phase space ─────────────────────────────────────────────────
+        self._phsp_section_body, s2 = self._collapsible_section(
+            "2 · Phase Space", sb, expanded=True
+        )
+        self._btn_phsp = QPushButton("Load Phase Space (.phsp)…")
         self._btn_phsp.clicked.connect(self._on_select_phsp)
-        psl.addWidget(self._btn_phsp)
+        s2.addWidget(self._btn_phsp)
         self._lbl_phsp = QLabel("None selected")
         self._lbl_phsp.setWordWrap(True)
-        psl.addWidget(self._lbl_phsp)
-        psl.addWidget(QLabel("Histories"))
-        self._cb_histories = QComboBox()
-        self._cb_histories.addItems(
-            ["Default (1e6)", "Quick (100)", "Fine (1e7)", "Custom…"]
+        s2.addWidget(self._lbl_phsp)
+        # No histories picker — the run uses self.num_histories (persisted
+        # default 1e6), substituted into the template's HISTORIES placeholder.
+
+        # ── 3 · Aperture ────────────────────────────────────────────────────
+        _, s3 = self._collapsible_section("3 · Aperture", sb, expanded=True)
+
+        lib_row = QHBoxLayout()
+        lib_row.addWidget(QLabel("Library:"))
+        lib_row.addStretch()
+        self._btn_ap_dir = QPushButton("Folder…")
+        self._btn_ap_dir.setMaximumWidth(90)
+        self._btn_ap_dir.setToolTip(
+            "Choose the folder scanned for .ap aperture files."
         )
-        self._cb_histories.currentIndexChanged.connect(self._on_histories_changed)
-        psl.addWidget(self._cb_histories)
-        self._lbl_histories = QLabel(f"Histories: {self.num_histories}")
-        self._lbl_histories.setWordWrap(True)
-        psl.addWidget(self._lbl_histories)
-        psl.addWidget(QLabel("TOPAS Template"))
-        self._btn_template = QPushButton("Select…")
-        self._btn_template.clicked.connect(self._on_select_template)
-        psl.addWidget(self._btn_template)
-        self._lbl_template = QLabel("None selected")
-        self._lbl_template.setWordWrap(True)
-        psl.addWidget(self._lbl_template)
-        sb.addWidget(self._phsp_mode_widget)
+        self._btn_ap_dir.clicked.connect(self._on_choose_aperture_dir)
+        lib_row.addWidget(self._btn_ap_dir)
+        s3.addLayout(lib_row)
 
-        sb.addWidget(self._separator())
-
-        # Apply persisted mode (visibility + radio state)
-        if self.beam_source_mode == "phsp":
-            self._rb_phsp_mode.setChecked(True)
-            self._param_mode_widget.setVisible(False)
-            self._phsp_mode_widget.setVisible(True)
-        else:
-            self._rb_param_mode.setChecked(True)
-            self._param_mode_widget.setVisible(True)
-            self._phsp_mode_widget.setVisible(False)
-
-        # ---- Collimator / Aperture ----
-        ap_box = QGroupBox("Collimator / Aperture")
-        apl = QVBoxLayout(ap_box)
-        apl.setContentsMargins(8, 8, 8, 8)
-        apl.setSpacing(4)
-
-        apl.addWidget(QLabel("Source:"))
-        self._rb_premade = QRadioButton("Premade Collimator")
-        self._rb_custom = QRadioButton("Custom Aperture File")
-        self._aperture_group = QButtonGroup(self)
-        self._aperture_group.addButton(self._rb_premade, 0)
-        self._aperture_group.addButton(self._rb_custom, 1)
-        self._aperture_group.setExclusive(True)
-        apl.addWidget(self._rb_premade)
-        apl.addWidget(self._rb_custom)
-        self._rb_premade.toggled.connect(self._on_aperture_source_changed)
-
-        self._aperture_stack = QStackedWidget()
-
-        # Page 0 — Premade
-        page_premade = QWidget()
-        ppl = QVBoxLayout(page_premade)
-        ppl.setContentsMargins(0, 0, 0, 0)
-        ppl.setSpacing(4)
         self._cb_premade = QComboBox()
-        # (label, filename); index 0 is a sentinel that doesn't apply
-        self._premade_catalog = [
-            ("— Select premade —", None),
-            ("Whole Abdomen", "whole_abdomen.ap"),
-            ("Whole Brain", "whole_brain.ap"),
-            ("Bilateral Lung", "bilateral_lung.ap"),
-            ("Unilateral Lung (Left)", "unilateral_lung_left.ap"),
-            ("Unilateral Lung (Right)", "unilateral_lung_right.ap"),
-            ("Subcutaneous", "subcutaneous.ap"),
-        ]
-        for label, _ in self._premade_catalog:
-            self._cb_premade.addItem(label)
+        self._cb_premade.setToolTip(
+            "Aperture files (*.ap) found in the library folder."
+        )
         self._cb_premade.currentIndexChanged.connect(self._on_premade_changed)
-        ppl.addWidget(self._cb_premade)
-        self._aperture_stack.addWidget(page_premade)
+        s3.addWidget(self._cb_premade)
 
-        # Page 1 — Custom file
-        page_custom = QWidget()
-        pcl = QVBoxLayout(page_custom)
-        pcl.setContentsMargins(0, 0, 0, 0)
-        pcl.setSpacing(4)
-        self._btn_load_ec = QPushButton("Load .ap…")
+        self._btn_load_ec = QPushButton("Load .ap File…")
         self._btn_load_ec.clicked.connect(self._on_load_ec)
-        pcl.addWidget(self._btn_load_ec)
-        self._aperture_stack.addWidget(page_custom)
-
-        apl.addWidget(self._aperture_stack)
+        s3.addWidget(self._btn_load_ec)
 
         self._lbl_aperture = QLabel("No aperture loaded")
         self._lbl_aperture.setWordWrap(True)
-        apl.addWidget(self._lbl_aperture)
+        s3.addWidget(self._lbl_aperture)
 
-        sb.addWidget(ap_box)
-        sb.addWidget(self._separator())
+        self._lbl_ap_dir = QLabel("")
+        self._lbl_ap_dir.setWordWrap(True)
+        self._lbl_ap_dir.setObjectName("mutedLabel")
+        s3.addWidget(self._lbl_ap_dir)
 
-        # Default: Premade page visible
-        self._rb_premade.setChecked(True)
-        self._aperture_stack.setCurrentIndex(0)
+        # ── 4 · Patient position (optional) ─────────────────────────────────
+        _, s4 = self._collapsible_section(
+            "4 · Patient Position  (optional)", sb
+        )
+        self._apply_pos_cb = QCheckBox("Override the template's patient position")
+        self._apply_pos_cb.setToolTip(
+            "Off (default): the run file keeps whatever Ge/Patient/Trans* the "
+            "template defines.\nOn: the values below are written into the "
+            "generated run file instead."
+        )
+        self._apply_pos_cb.toggled.connect(self._on_apply_position_toggled)
+        s4.addWidget(self._apply_pos_cb)
 
-        # ---- Patient Position ----
-        pos_box = QGroupBox("Patient Position (cm)")
-        pos_form = QFormLayout(pos_box)
-        pos_form.setContentsMargins(8, 8, 8, 8)
+        pos_form_widget = QWidget()
+        pos_form = QFormLayout(pos_form_widget)
+        pos_form.setContentsMargins(0, 0, 0, 0)
         pos_form.setSpacing(4)
 
         def _trans_spin(init_val):
@@ -362,37 +343,66 @@ class MonteCarloPanel(BasePanel):
         self._trans_x_spin = _trans_spin(self._trans_x)
         self._trans_y_spin = _trans_spin(self._trans_y)
         self._trans_z_spin = _trans_spin(self._trans_z)
-        pos_form.addRow("TransX:", self._trans_x_spin)
-        pos_form.addRow("TransY:", self._trans_y_spin)
-        pos_form.addRow("TransZ:", self._trans_z_spin)
+        pos_form.addRow("TransX (cm):", self._trans_x_spin)
+        pos_form.addRow("TransY (cm):", self._trans_y_spin)
         self._trans_x_spin.valueChanged.connect(self._on_trans_changed)
         self._trans_y_spin.valueChanged.connect(self._on_trans_changed)
         self._trans_z_spin.valueChanged.connect(self._on_trans_changed)
-        sb.addWidget(pos_box)
-        sb.addWidget(self._separator())
+        self._pos_form_widget = pos_form_widget
+        s4.addWidget(pos_form_widget)
 
-        sb.addWidget(QLabel("Simulation"))
-        self._btn_preview = QPushButton("Preview Geometry")
+        self._lbl_pos_state = QLabel("")
+        self._lbl_pos_state.setWordWrap(True)
+        self._lbl_pos_state.setObjectName("mutedLabel")
+        s4.addWidget(self._lbl_pos_state)
+
+        # ── 5 · Preview geometry (optional) ─────────────────────────────────
+        _, s5 = self._collapsible_section(
+            "5 · Preview Geometry  (optional)", sb, expanded=True
+        )
+        self._btn_preview = QPushButton("Preview Geometry (Qt)")
+        self._btn_preview.setToolTip(
+            "Build a preview file (20 histories, Qt viewer) and launch TOPAS "
+            "on it so you can eyeball geometry, beam and aperture."
+        )
         self._btn_preview.clicked.connect(self._on_preview_geometry)
-        sb.addWidget(self._btn_preview)
+        s5.addWidget(self._btn_preview)
+
+        # ── 6 · Run ─────────────────────────────────────────────────────────
+        _, s6 = self._collapsible_section("6 · Run", sb, expanded=True)
         self._btn_run = QPushButton("Run TOPAS")
+        self._btn_run.setObjectName("primaryButton")
         self._btn_run.clicked.connect(self._on_run_mc)
-        sb.addWidget(self._btn_run)
+        s6.addWidget(self._btn_run)
         self._btn_stop = QPushButton("Stop")
         self._btn_stop.setEnabled(False)
         self._btn_stop.clicked.connect(self._on_stop_mc)
-        sb.addWidget(self._btn_stop)
+        s6.addWidget(self._btn_stop)
+        self._lbl_run_state = QLabel("")
+        self._lbl_run_state.setWordWrap(True)
+        self._lbl_run_state.setObjectName("mutedLabel")
+        s6.addWidget(self._lbl_run_state)
 
         sb.addStretch()
+
+        # Apply persisted beam-source mode (radio state + section visibility)
+        if self.beam_source_mode == "phsp":
+            self._rb_phsp_mode.setChecked(True)
+        else:
+            self._rb_param_mode.setChecked(True)
+        self._apply_beam_source_visibility()
+        self._refresh_aperture_library()
+        self._on_apply_position_toggled(self._apply_pos_cb.isChecked())
 
         scroll = QScrollArea()
         scroll.setWidget(sidebar_inner)
         scroll.setWidgetResizable(True)
-        scroll.setFixedWidth(300)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
-        main_layout.addWidget(self.console_output, 1)
-        main_layout.addWidget(scroll)
+        # Draggable split; sidebar width is shared with every other tab.
+        main_layout.addWidget(
+            self._make_sidebar_splitter(self.console_output, scroll)
+        )
 
     def _update_labels(self):
         self._lbl_topas.setText(
@@ -406,7 +416,9 @@ class MonteCarloPanel(BasePanel):
             if param_ok
             else "None selected"
         )
-        self._btn_edit_param.setEnabled(param_ok)
+        # "Open in Editor" targets whichever file is active for this mode.
+        active = self._active_param_path()
+        self._btn_edit_param.setEnabled(bool(active and os.path.exists(active)))
         self._lbl_aperture.setText(
             f"Aperture: {Path(self.aperture_file).name}"
             if self.aperture_file and os.path.exists(self.aperture_file)
@@ -422,7 +434,6 @@ class MonteCarloPanel(BasePanel):
             if self.template_file and os.path.exists(self.template_file)
             else "None selected"
         )
-        self._lbl_histories.setText(f"Histories: {self.num_histories:,}")
 
     # ── File selection slots ──────────────────────────────────────────────
 
@@ -447,24 +458,26 @@ class MonteCarloPanel(BasePanel):
             self._cfg["parameter_file"] = path
             self._save_cfg()
             self._update_labels()
+            self._refresh_run_state()
             QMessageBox.information(
                 self, "Parameter File Selected", f"Selected: {Path(path).name}"
             )
 
     def _on_edit_param(self):
-        if not self.parameter_file or not os.path.exists(self.parameter_file):
+        target = self._active_param_path()
+        if not target or not os.path.exists(target):
             QMessageBox.warning(
-                self, "File Missing", "Parameter file not found. Please re-select."
+                self, "File Missing", "The loaded file is gone. Please re-select."
             )
             self._update_labels()
             return
         try:
             if sys.platform == "darwin":
-                subprocess.Popen(["open", self.parameter_file])
+                subprocess.Popen(["open", target])
             elif os.name == "nt":
-                os.startfile(self.parameter_file)
+                os.startfile(target)
             else:
-                subprocess.Popen(["xdg-open", self.parameter_file])
+                subprocess.Popen(["xdg-open", target])
         except OSError as err:
             QMessageBox.critical(self, "Open Failed", f"Could not open file:\n{err}")
 
@@ -478,47 +491,114 @@ class MonteCarloPanel(BasePanel):
         if path:
             self.set_aperture_file(path)
 
-    def _on_aperture_source_changed(self, _checked=None):
-        if self._rb_premade.isChecked():
-            self._aperture_source = "premade"
-            self._aperture_stack.setCurrentIndex(0)
+    # ── Aperture library (directory scan) ─────────────────────────────────
+
+    def _aperture_library_dir(self):
+        """Folder scanned for .ap files.
+
+        Order: the folder the user picked (persisted), else the bundled
+        ``data/apertures_templates``, else the project root — whichever is the
+        first that exists. Never returns a path that isn't there, so the combo
+        can always say something useful.
+        """
+        candidates = [
+            self._cfg.get("aperture_dir") or "",
+            str(self._PROJECT_ROOT / "data" / "apertures_templates"),
+            str(self._PROJECT_ROOT),
+        ]
+        for c in candidates:
+            if c and os.path.isdir(c):
+                return c
+        return str(self._PROJECT_ROOT)
+
+    def _refresh_aperture_library(self):
+        """Repopulate the aperture combo by scanning the library folder.
+
+        The old build hard-coded six filenames under data/apertures_templates
+        that don't ship with the app, so every pick raised "Premade Missing".
+        Scanning means whatever .ap files are actually present show up —
+        including ones the Collimator tab exported.
+        """
+        if not hasattr(self, "_cb_premade"):
+            return
+        folder = self._aperture_library_dir()
+        try:
+            files = sorted(
+                (f for f in os.listdir(folder) if f.lower().endswith(".ap")),
+                key=str.lower,
+            )
+        except OSError:
+            files = []
+
+        self._ap_library = [os.path.join(folder, f) for f in files]
+        self._cb_premade.blockSignals(True)
+        self._cb_premade.clear()
+        if files:
+            self._cb_premade.addItem(f"— {len(files)} aperture(s) found —")
+            for f in files:
+                self._cb_premade.addItem(Path(f).stem.replace("_", " "))
         else:
-            self._aperture_source = "custom"
-            self._aperture_stack.setCurrentIndex(1)
+            self._cb_premade.addItem("— no .ap files in this folder —")
+        self._cb_premade.setEnabled(bool(files))
+        self._cb_premade.setCurrentIndex(0)
+        self._cb_premade.blockSignals(False)
+        self._lbl_ap_dir.setText(f"Library: {folder}")
+
+    def _on_choose_aperture_dir(self):
+        start = self._aperture_library_dir()
+        folder = QFileDialog.getExistingDirectory(
+            self, "Aperture library folder", start
+        )
+        if not folder:
+            return
+        self._cfg["aperture_dir"] = folder
+        self._save_cfg()
+        self._refresh_aperture_library()
+        if not getattr(self, "_ap_library", []):
+            QMessageBox.information(
+                self, "No Apertures",
+                f"No .ap files found in:\n{folder}\n\n"
+                "Export one from the Collimator tab, or pick another folder."
+            )
 
     def _on_premade_changed(self, idx):
-        if idx <= 0 or idx >= len(self._premade_catalog):
+        # Index 0 is the header row.
+        library = getattr(self, "_ap_library", [])
+        if idx <= 0 or idx > len(library):
             return
-        _, fname = self._premade_catalog[idx]
-        path = str(self._premade_dir / fname)
+        path = library[idx - 1]
         if not os.path.exists(path):
             QMessageBox.warning(
-                self,
-                "Premade Missing",
-                f"Premade aperture file not found:\n{path}",
+                self, "Aperture Missing",
+                f"This file has disappeared since the folder was scanned:\n{path}"
             )
-            self._cb_premade.blockSignals(True)
-            self._cb_premade.setCurrentIndex(0)
-            self._cb_premade.blockSignals(False)
+            self._refresh_aperture_library()
             return
         self.set_aperture_file(path)
 
     # ── Beam-source mode (Parameter File ↔ Phase Space) ───────────────────
 
+    def _apply_beam_source_visibility(self):
+        """Show the widgets that belong to the active beam-source mode."""
+        is_phsp = self.beam_source_mode == "phsp"
+        self._param_mode_widget.setVisible(not is_phsp)
+        self._phsp_template_widget.setVisible(is_phsp)
+        # Step 2 only applies to a phase-space source.
+        body = self._phsp_section_body
+        body.setVisible(is_phsp and body._section_btn.isChecked())
+        body._section_btn.setVisible(is_phsp)
+
     def _on_beam_source_changed(self, _checked=None):
         if self._rb_param_mode.isChecked():
             self.beam_source_mode = "param"
-            self._param_mode_widget.setVisible(True)
-            self._phsp_mode_widget.setVisible(False)
         else:
             self.beam_source_mode = "phsp"
-            self._param_mode_widget.setVisible(False)
-            self._phsp_mode_widget.setVisible(True)
             # Auto-load bundled default template on first switch to phsp mode
             if not self.template_file and self._DEFAULT_TEMPLATE.exists():
                 self.template_file = str(self._DEFAULT_TEMPLATE)
                 self._cfg["template_file"] = self.template_file
                 self._update_labels()
+        self._apply_beam_source_visibility()
         self._cfg["beam_source_mode"] = self.beam_source_mode
         self._save_cfg()
 
@@ -535,6 +615,7 @@ class MonteCarloPanel(BasePanel):
             self._cfg["phsp_file"] = path
             self._save_cfg()
             self._update_labels()
+            self._refresh_run_state()
 
     def _on_select_template(self):
         if self.template_file:
@@ -557,53 +638,130 @@ class MonteCarloPanel(BasePanel):
             self._cfg["template_file"] = path
             self._save_cfg()
             self._update_labels()
-
-    def _on_histories_changed(self, idx):
-        presets = {0: 1_000_000, 1: 100, 2: 10_000_000}
-        if idx in presets:
-            self.num_histories = presets[idx]
-            self._histories_prev_idx = idx
-        elif idx == 3:
-            value, ok = QInputDialog.getInt(
-                self,
-                "Histories",
-                "Number of histories:",
-                value=self.num_histories,
-                minValue=1,
-                maxValue=10**12,
-            )
-            if not ok:
-                # revert without re-firing the dialog
-                self._cb_histories.blockSignals(True)
-                self._cb_histories.setCurrentIndex(self._histories_prev_idx)
-                self._cb_histories.blockSignals(False)
-                return
-            self.num_histories = int(value)
-            self._histories_prev_idx = idx
-        self._cfg["num_histories"] = self.num_histories
-        self._save_cfg()
-        self._update_labels()
+            self._refresh_run_state()
 
     def _on_trans_changed(self):
         self._cfg["trans_x"] = self._trans_x_spin.value()
         self._cfg["trans_y"] = self._trans_y_spin.value()
         self._cfg["trans_z"] = self._trans_z_spin.value()
         self._save_cfg()
+        self._refresh_position_state()
 
-    def set_aperture_file(self, path):
-        """Public entry point: register a .ap path, persist it, inject into TOPAS.
+    # ── Patient position (step 4, optional override) ──────────────────────
+    #
+    # Off by default: the generated run file inherits whatever
+    # Ge/Patient/Trans* the template declares. Only when the user ticks the
+    # override box are the spinbox values substituted — and even then it is
+    # the *generated* file that changes, never the template.
 
-        Patient translation (TransX/Y/Z) is taken from the Patient Position
-        spinboxes — set those before calling this method if you need to shift
-        the patient. The shift only affects where the patient sits in TOPAS
-        world; DoseOnCTGrid scores on the patient's voxel grid so the output
-        RTDOSE overlays the source CT directly with no compensation needed.
+    def _apply_position_requested(self):
+        return bool(getattr(self, "_apply_pos_cb", None)
+                    and self._apply_pos_cb.isChecked())
+
+    def _on_apply_position_toggled(self, checked):
+        self._pos_form_widget.setEnabled(checked)
+        self._cfg["apply_position"] = bool(checked)
+        self._save_cfg()
+        self._refresh_position_state()
+
+    def _refresh_position_state(self):
+        """Caption for step 4 + Run/Preview availability."""
+        if not hasattr(self, "_lbl_pos_state") or not hasattr(self, "_btn_run"):
+            return
+        if self._apply_position_requested():
+            self._lbl_pos_state.setText(
+                f"Run file will use TransX = {self._trans_x_spin.value():.2f} cm, "
+                f"TransY = {self._trans_y_spin.value():.2f} cm."
+            )
+        else:
+            self._lbl_pos_state.setText(
+                "Using the patient position from the loaded template."
+            )
+        self._refresh_run_state()
+
+    def _refresh_run_state(self):
+        """Enable Run/Preview once a template is loaded and nothing is running."""
+        if not hasattr(self, "_btn_run"):
+            return
+        running = self.topas_process is not None and self.topas_process.poll() is None
+        target = self._active_param_path()
+        ready = bool(target and os.path.exists(target))
+        if self.beam_source_mode == "phsp":
+            ready = ready and bool(self.phsp_file and os.path.exists(self.phsp_file))
+        self._btn_run.setEnabled(ready and not running)
+        self._btn_preview.setEnabled(ready and not running)
+        self._btn_stop.setEnabled(running)
+        if hasattr(self, "_lbl_run_state"):
+            if running:
+                msg = "TOPAS is running…"
+            elif not target or not os.path.exists(target):
+                msg = "Load a TOPAS template in step 1."
+            elif self.beam_source_mode == "phsp" and not (
+                self.phsp_file and os.path.exists(self.phsp_file)
+            ):
+                msg = "Load a phase space file in step 2."
+            else:
+                msg = (f"Ready — a new run file will be written next to "
+                       f"{Path(target).name}.")
+            self._lbl_run_state.setText(msg)
+
+    def set_aperture_file(self, path, silent=False):
+        """Public entry point: register a .ap path and persist it.
+
+        **Nothing is written into the TOPAS parameter file / template here.**
+        The aperture is validated and remembered; it is injected — together
+        with the Patient Position spinbox values — when the user clicks
+        "Confirm Patient Position". That way editing the position after
+        loading an aperture can never leave a stale file on disk.
+
+        ``silent=True`` routes status messages to the console + status bar
+        instead of a modal dialog — used by the Collimator hand-off, which
+        just wants to land the user on this tab.
         """
         self.aperture_file = path
         self._cfg["aperture_file"] = path
         self._save_cfg()
+        self.aperture_sent = True
         self._update_labels()
-        self._apply_aperture(path)
+
+        # Validate early so a bad file is caught at load time, but don't touch
+        # the parameter file — that waits for the position confirmation.
+        try:
+            _, radius_cm = self._validate_aperture(path)
+            self.aperture_radius_cm = radius_cm
+        except (ValueError, OSError) as exc:
+            self._notify(
+                "Invalid Aperture",
+                f"Aperture file appears invalid:\n{exc}",
+                silent,
+                "critical",
+            )
+        else:
+            self._notify(
+                "Aperture Loaded",
+                f"'{Path(path).name}' is ready — it will be written into the "
+                "generated run file when you preview or run.",
+                silent,
+            )
+        self._refresh_run_state()
+        if hasattr(self.app, "update_workflow_status"):
+            self.app.update_workflow_status()
+
+    def _notify(self, title, message, silent, level="info"):
+        """Modal dialog normally; console + status-bar line when ``silent``."""
+        if silent:
+            self._console_sig.emit(f"[{title}] {message}\n")
+            try:
+                self.app.statusBar().showMessage(message, 8000)
+            except Exception:
+                pass
+            return
+        if level == "critical":
+            QMessageBox.critical(self, title, message)
+        elif level == "warning":
+            QMessageBox.warning(self, title, message)
+        else:
+            QMessageBox.information(self, title, message)
 
     # ── Simulation ────────────────────────────────────────────────────────
 
@@ -618,85 +776,182 @@ class MonteCarloPanel(BasePanel):
             return self.template_file
         return self.parameter_file
 
-    def _render_phsp_template(self):
-        """Materialize the template into a temp run-file with placeholders
-        substituted. Returns the temp path, or None on validation failure
-        (after showing a MessageBox)."""
-        if not self.phsp_file or not os.path.exists(self.phsp_file):
-            QMessageBox.warning(
-                self, "Phase Space File Required", "Please select a .phsp file first."
-            )
-            return None
-        if not self.template_file or not os.path.exists(self.template_file):
-            QMessageBox.warning(
-                self, "Template Required", "Please select a TOPAS template file first."
-            )
-            return None
-        try:
-            with open(self.template_file, encoding="utf-8") as f:
-                lines = f.readlines()
-        except OSError as exc:
-            QMessageBox.critical(
-                self, "Read Failed", f"Could not read template:\n{exc}"
-            )
-            return None
-
-        phsp_abs = os.path.abspath(self.phsp_file)
-        phsp_stem, _ = os.path.splitext(phsp_abs)
-        phsp_block = (
-            f's:So/PhaseSpaceSource/Component = "World"\n'
-            f's:So/PhaseSpaceSource/Type = "PhaseSpace"\n'
-            f's:So/PhaseSpaceSource/PhaseSpaceFileName = "{phsp_stem}"\n'
-            f'b:So/PhaseSpaceSource/EnableUncertaintyScoring = "true"\n'
-        )
-        histories_line = f"i:So/PhaseSpaceSource/NumberOfHistoriesInRun = {int(self.num_histories)}\n"
-
-        out_lines = []
-        seen_phsp = seen_hist = False
-        for line in lines:
-            if "# PHASESPACE_FILE_PLACEHOLDER" in line:
-                out_lines.append(phsp_block)
-                seen_phsp = True
-            elif "# HISTORIES_PLACEHOLDER" in line:
-                out_lines.append(histories_line)
-                seen_hist = True
-            else:
-                out_lines.append(line)
-        if not seen_phsp or not seen_hist:
-            missing = []
-            if not seen_phsp:
-                missing.append("# PHASESPACE_FILE_PLACEHOLDER")
-            if not seen_hist:
-                missing.append("# HISTORIES_PLACEHOLDER")
-            QMessageBox.critical(
-                self,
-                "Template Missing Placeholders",
-                "Template is missing required placeholder line(s):\n  "
-                + "\n  ".join(missing),
-            )
-            return None
-
-        template_path = Path(self.template_file)
-        out_path = str(
-            template_path.with_name(f"{template_path.stem}_phasespace_run.txt")
-        )
-        try:
-            with open(out_path, "w", encoding="utf-8") as f:
-                f.writelines(out_lines)
-        except OSError as exc:
-            QMessageBox.critical(
-                self, "Write Failed", f"Could not write rendered template:\n{exc}"
-            )
-            return None
-        return out_path
-
     def _cleanup_phsp_temp(self):
-        if self._phsp_temp_run_file:
-            try:
-                os.remove(self._phsp_temp_run_file)
-            except OSError:
-                pass
-            self._phsp_temp_run_file = None
+        # Generated run files are kept (they document what was simulated);
+        # this hook remains so older call sites stay valid.
+        self._phsp_temp_run_file = None
+
+    # ── Run-file composition (the template itself is never modified) ──────
+    #
+    # Every launch renders a *new* file next to the template:
+    #   <stem>_run_<timestamp>.txt   — full simulation
+    #   <stem>_preview.txt           — 20-history Qt geometry preview
+    # All substitutions happen on the in-memory string, so the file the user
+    # loaded in step 1 is only ever read.
+
+    def _compose_topas_text(self, preview=False):
+        """Render the template into run-ready TOPAS text, or None on error."""
+        source = self._active_param_path()
+        if not source or not os.path.exists(source):
+            QMessageBox.warning(
+                self, "Template Required",
+                "Load a TOPAS template (step 1) before building a run file."
+            )
+            return None
+        try:
+            content = Path(source).read_text()
+        except OSError as exc:
+            QMessageBox.critical(self, "Read Failed", f"Could not read:\n{exc}")
+            return None
+
+        # --- 2 · phase space source -------------------------------------
+        if self.beam_source_mode == "phsp":
+            if not self.phsp_file or not os.path.exists(self.phsp_file):
+                QMessageBox.warning(
+                    self, "Phase Space Required",
+                    "Load a phase space file (step 2) first."
+                )
+                return None
+            phsp_stem = os.path.splitext(os.path.abspath(self.phsp_file))[0]
+            block = (
+                's:So/PhaseSpaceSource/Component = "World"\n'
+                's:So/PhaseSpaceSource/Type = "PhaseSpace"\n'
+                f's:So/PhaseSpaceSource/PhaseSpaceFileName = "{phsp_stem}"\n'
+                'b:So/PhaseSpaceSource/EnableUncertaintyScoring = "true"'
+            )
+            hist = (f"i:So/PhaseSpaceSource/NumberOfHistoriesInRun = "
+                    f"{int(self.num_histories)}")
+            content, n_phsp = re.subn(
+                r"^[ \t]*#[ \t]*PHASESPACE_FILE_PLACEHOLDER[ \t]*$",
+                block.replace("\\", "\\\\"), content, flags=re.MULTILINE
+            )
+            content, n_hist = re.subn(
+                r"^[ \t]*#[ \t]*HISTORIES_PLACEHOLDER[ \t]*$",
+                hist, content, flags=re.MULTILINE
+            )
+            if not n_phsp:
+                # No placeholder — set the keys directly so any template works.
+                content = _set_topas(
+                    content, "s:So/PhaseSpaceSource/PhaseSpaceFileName",
+                    f'"{phsp_stem}"'
+                )
+            if not n_hist:
+                content = _set_topas(
+                    content, "i:So/PhaseSpaceSource/NumberOfHistoriesInRun",
+                    str(int(self.num_histories))
+                )
+
+        # --- 3 · aperture -----------------------------------------------
+        if self.aperture_file and os.path.exists(self.aperture_file):
+            names = re.findall(r's:Ge/(\w+)/Type\s*=\s*"TsAperture"', content)
+            if names:
+                # Absolute path: the generated file may sit anywhere.
+                ap = os.path.abspath(self.aperture_file).replace("\\", "/")
+                for name in names:
+                    content = _set_topas(
+                        content, f"s:Ge/{name}/InputFile", f'"{ap}"')
+                    content = _set_topas(
+                        content, f"s:Ge/{name}/FileFormat", '"XYCoordinates"')
+                self._console_sig.emit(
+                    f"  [Aperture] {Path(self.aperture_file).name} → "
+                    f"{', '.join(names)}\n"
+                )
+            else:
+                self._console_sig.emit(
+                    "  [Aperture] template declares no TsAperture component — "
+                    "aperture not applied.\n"
+                )
+
+        # --- 4 · patient position (only when explicitly requested) -------
+        if self._apply_position_requested():
+            dx = self._trans_x_spin.value()
+            dy = self._trans_y_spin.value()
+            content = _set_topas(content, "d:Ge/Patient/TransX", f"{dx:.4f} cm")
+            content = _set_topas(content, "d:Ge/Patient/TransY", f"{dy:.4f} cm")
+            self._console_sig.emit(
+                f"  [Patient position] override TransX={dx:.4f} cm, "
+                f"TransY={dy:.4f} cm\n"
+            )
+        else:
+            self._console_sig.emit(
+                "  [Patient position] using the template's own values\n"
+            )
+
+        # --- CT geometry + output names ---------------------------------
+        content = self._apply_dicom_directory(content, os.path.dirname(source))
+        if content is None:
+            return None
+        if preview:
+            content = self._apply_preview_settings(content)
+        else:
+            content = self._apply_output_names(content)
+        return content
+
+    def _write_generated(self, content, suffix):
+        """Write composed text next to the template. Returns the path or None."""
+        source = Path(self._active_param_path())
+        out = source.with_name(f"{source.stem}{suffix}")
+        try:
+            out.write_text(content)
+        except OSError as exc:
+            QMessageBox.critical(
+                self, "Write Failed", f"Could not write run file:\n{exc}"
+            )
+            return None
+        return out
+
+    def _apply_preview_settings(self, content):
+        """Qt visualizer + 20 histories, for the geometry preview file."""
+        uncomment_re = re.compile(
+            r"^[ \t]*#[ \t]?(.*?(?:Gr/|Ts/UseQt|Ts/PauseBeforeQuit).*)$",
+            re.MULTILINE,
+        )
+        content = uncomment_re.sub(r"\1", content)
+        content = _set_topas(content, "i:Ts/NumberOfThreads", "1")
+        content = _set_topas(
+            content, "sv:Ph/Default/Modules", '1 "g4em-standard_opt3"')
+        content = _set_topas(content, "b:Ge/CheckForUnusedComponents", '"False"')
+
+        prepend = []
+        if not re.search(r"^\s*b?:?\s*Ts/UseQt\s*=", content, re.MULTILINE):
+            prepend.append('b:Ts/UseQt = "True"')
+        if not re.search(r"^\s*b?:?\s*Ts/PauseBeforeQuit\s*=", content, re.MULTILINE):
+            prepend.append('b:Ts/PauseBeforeQuit = "True"')
+        if not re.search(r"^\s*s:\s*Gr/\S+/Type\s*=", content, re.MULTILINE):
+            prepend += [
+                's:Gr/QtPreview/Type             = "OpenGL"',
+                'i:Gr/QtPreview/WindowSizeX      = 1024',
+                'i:Gr/QtPreview/WindowSizeY      = 768',
+                'b:Gr/QtPreview/IncludeAxes      = "True"',
+                'dc:GrQtPreviewA/Theta            = 90 deg',
+                'dc:GrQtPreviewA/Phi              = 0 deg',
+                'd:Gr/QtPreview/PerspectiveAngle = 0 deg',
+                's:Gr/QtPreview/Projection       = "Perspective"',
+                'u:Gr/QtPreview/Zoom             = 50',
+                'd:Gr/QtPreview/AxesSize = 30 cm',
+            ]
+        header = ("\n".join(prepend) + "\n") if prepend else ""
+
+        pattern = re.compile(
+            r"^\s*i:[^\s=]*?/NumberOfHistoriesInRun\s*=.*$", re.MULTILINE)
+        if pattern.search(content):
+            content = pattern.sub(
+                "i:Ts/NumberOfHistoriesInRun = 20", content, count=1)
+        else:
+            content = content.rstrip() + "\ni:Ts/NumberOfHistoriesInRun = 20\n"
+        return header + content
+
+    def _apply_output_names(self, content):
+        """Timestamp the scorer output so successive runs don't overwrite."""
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        content = re.sub(
+            r'(s:Sc/\w+/OutputFile\s*=\s*")[^"]*(")',
+            lambda m: f"{m.group(1)}dose_{ts}{m.group(2)}",
+            content,
+        )
+        self._last_output_ts = ts
+        self._console_sig.emit(f"  [Output] files tagged {ts}\n")
+        return content
 
     def _on_run_mc(self):
         if not self.topas_path:
@@ -715,37 +970,26 @@ class MonteCarloPanel(BasePanel):
             )
             return
 
-        if self.beam_source_mode == "phsp":
-            run_file = self._render_phsp_template()
-            if run_file is None:
-                return
-            self._phsp_temp_run_file = run_file
-            param_for_run = run_file
-        else:
-            if not self.parameter_file:
-                QMessageBox.warning(
-                    self, "No Parameter File", "Please select a parameter file first."
-                )
-                return
-            if not os.path.exists(self.parameter_file):
-                QMessageBox.critical(
-                    self,
-                    "Not Found",
-                    f"Parameter file not found:\n{self.parameter_file}",
-                )
-                return
-            param_for_run = self.parameter_file
-
         self.console_output.clear()
-        if not self._update_dicom_directory(param_path=param_for_run):
-            self._cleanup_phsp_temp()
+        self._console_sig.emit("Building run file from the template…\n")
+        content = self._compose_topas_text(preview=False)
+        if content is None:
             return
-        self._update_output_filenames(param_path=param_for_run)
+        stamp = getattr(self, "_last_output_ts", None) or \
+            datetime.now().strftime("%Y%m%d_%H%M%S")
+        out = self._write_generated(content, f"_run_{stamp}.txt")
+        if out is None:
+            return
+        param_for_run = str(out)
+        self._phsp_temp_run_file = None
 
         env = os.environ.copy()
         env["TOPAS_G4_DATA_DIR"] = '/Applications/GEANT4/G4DATA'
         env["QT_QPA_PLATFORM_PLUGIN_PATH"] = "/Applications/topas/Frameworks"
         param_dir = os.path.dirname(param_for_run) or os.getcwd()
+        # Remembered so _on_sim_finished can find the dose output and feed
+        # it back into the CT viewer for plan review.
+        self._run_dir = param_dir
 
         try:
             self.topas_process = subprocess.Popen(
@@ -764,12 +1008,11 @@ class MonteCarloPanel(BasePanel):
 
         self._console_sig.emit(
             f"=== TOPAS Started (PID {self.topas_process.pid}) ===\n"
-            f"Parameter: {Path(param_for_run).name}\n"
+            f"Run file:  {Path(param_for_run).name}  (generated — the "
+            f"template is untouched)\n"
             f"Directory: {param_dir}\n{'=' * 60}\n\n"
         )
-        self._btn_run.setEnabled(False)
-        self._btn_preview.setEnabled(False)
-        self._btn_stop.setEnabled(True)
+        self._refresh_run_state()
         threading.Thread(target=self._read_output, daemon=True).start()
 
     def _on_preview_geometry(self):
@@ -797,91 +1040,12 @@ class MonteCarloPanel(BasePanel):
             )
             return
 
-        if self.beam_source_mode == "phsp":
-            rendered = self._render_phsp_template()
-            if rendered is None:
-                return
-            source_path = Path(rendered)
-        else:
-            if not self.parameter_file:
-                QMessageBox.warning(
-                    self, "No Parameter File", "Please select a parameter file first."
-                )
-                return
-            source_path = Path(self.parameter_file)
-            if not source_path.exists():
-                QMessageBox.critical(
-                    self, "Not Found", f"Parameter file not found:\n{source_path}"
-                )
-                return
-
-        try:
-            content = source_path.read_text()
-        except OSError as exc:
-            QMessageBox.critical(
-                self, "Read Failed", f"Could not read parameter file:\n{exc}"
-            )
-            if self.beam_source_mode == "phsp":
-                source_path.unlink(missing_ok=True)
+        self._console_sig.emit("Building preview file from the template…\n")
+        content = self._compose_topas_text(preview=True)
+        if content is None:
             return
-        if self.beam_source_mode == "phsp":
-            source_path.unlink(missing_ok=True)
-
-        # Uncomment any commented-out viewer/Qt directives the template author
-        # already provided (Gr/..., Ts/UseQt, Ts/PauseBeforeQuit).
-        uncomment_re = re.compile(
-            r"^[ \t]*#[ \t]?(.*?(?:Gr/|Ts/UseQt|Ts/PauseBeforeQuit).*)$",
-            re.MULTILINE,
-        )
-        content = uncomment_re.sub(r"\1", content)
-
-        # Fast-preview transforms: stub the DICOM patient and switch to the
-        # cheapest physics list / single-thread so the Qt window opens in ~5s
-        # instead of waiting on the Schneider HU material map.
-        content = _stub_patient_for_preview(content)
-        content = _set_topas(content, "i:Ts/NumberOfThreads", "1")
-        content = _set_topas(
-            content, "sv:Ph/Default/Modules", '1 "g4em-standard_opt0"'
-        )
-        content = _set_topas(
-            content, "b:Ge/CheckForUnusedComponents", '"False"'
-        )
-
-        # Inject only what the file is still missing after uncommenting.
-        prepend_lines = []
-        if not re.search(r"^\s*b?:?\s*Ts/UseQt\s*=", content, re.MULTILINE):
-            prepend_lines.append('b:Ts/UseQt = "True"')
-        if not re.search(r"^\s*b?:?\s*Ts/PauseBeforeQuit\s*=", content, re.MULTILINE):
-            prepend_lines.append('b:Ts/PauseBeforeQuit = "True"')
-        if not re.search(r"^\s*s:\s*Gr/\S+/Type\s*=", content, re.MULTILINE):
-            prepend_lines += [
-                's:Gr/QtPreview/Type = "OpenGL"',
-                "i:Gr/QtPreview/WindowSizeX = 1024",
-                "i:Gr/QtPreview/WindowSizeY = 768",
-                'b:Gr/QtPreview/IncludeAxes = "True"',
-                "d:Gr/QtPreview/AxesSize = 30 cm",
-            ]
-        header = ("\n".join(prepend_lines) + "\n") if prepend_lines else ""
-
-        pattern = re.compile(
-            r"^\s*i:[^\s=]*?/NumberOfHistoriesInRun\s*=.*$", re.MULTILINE
-        )
-        if pattern.search(content):
-            new_body = pattern.sub("i:Ts/NumberOfHistoriesInRun = 20", content, count=1)
-        else:
-            new_body = content.rstrip() + "\ni:Ts/NumberOfHistoriesInRun = 20\n"
-        new_content = header + new_body
-
-        if self._qt_preview_file is not None:
-            self._qt_preview_file.unlink(missing_ok=True)
-        preview_path = source_path.with_name(f"{source_path.stem}_qt_preview.txt")
-        preview_path.unlink(missing_ok=True)
-        try:
-            preview_path.write_text(new_content)
-        except OSError as exc:
-            QMessageBox.critical(
-                self, "Write Failed", f"Could not write preview file:\n{exc}"
-            )
+        preview_path = self._write_generated(content, "_preview.txt")
+        if preview_path is None:
             return
         self._qt_preview_file = preview_path
 
@@ -932,68 +1096,98 @@ class MonteCarloPanel(BasePanel):
         self.console_output.appendPlainText(text.rstrip("\n"))
 
     def _on_sim_finished(self, rc):
-        self._btn_run.setEnabled(True)
-        self._btn_preview.setEnabled(True)
-        self._btn_stop.setEnabled(False)
+        self._refresh_run_state()      # re-enables Preview / Run
         self._cleanup_phsp_temp()
         if rc == 0:
             self._console_sig.emit(
                 f"\n{'=' * 60}\n=== Simulation Completed Successfully ===\n{'=' * 60}\n"
             )
+            self._offer_dose_feedback()
         elif rc not in (-9, -15):  # user kills
             self._console_sig.emit(
                 f"\n{'=' * 60}\n=== Simulation Failed (exit {rc}) ===\n{'=' * 60}\n"
             )
 
-    # ── Aperture injection ────────────────────────────────────────────────
+    def _offer_dose_feedback(self):
+        """Find the simulation's DICOM dose output and offer to load it back
+        into the CT viewer, closing the plan → review loop:
 
-    def _apply_aperture(self, aperture_path):
-        if not os.path.exists(aperture_path):
-            QMessageBox.warning(self, "Invalid Aperture", "Aperture file not found.")
+            dose wash / isodose in CT tab → set normalization (section 5)
+            → DVH / DRVH tab for plan evaluation.
+        """
+        import glob
+
+        run_dir = getattr(self, "_run_dir", None)
+        ts = getattr(self, "_last_output_ts", None)
+        if not run_dir or not os.path.isdir(run_dir):
             return
-        target = self._active_param_path()
-        if not target or not os.path.exists(target):
-            if self.beam_source_mode == "phsp":
-                QMessageBox.information(
-                    self,
-                    "Template Required",
-                    "Select a TOPAS template before loading an aperture.",
-                )
-            else:
-                QMessageBox.information(
-                    self,
-                    "Parameter File Required",
-                    "Select a TOPAS parameter file before loading an aperture.",
-                )
-            return
-        try:
-            self._ensure_param_copy()
-        except (OSError, RuntimeError):
-            return
-        try:
-            _, radius_cm = self._validate_aperture(aperture_path)
-        except ValueError as exc:
-            QMessageBox.critical(
-                self, "Invalid Aperture", f"Aperture file appears invalid:\n{exc}"
-            )
-            return
-        self.aperture_radius_cm = radius_cm
-        try:
-            names = self._inject_aperture(aperture_path)
-        except RuntimeError as exc:
-            QMessageBox.critical(self, "Insertion Failed", str(exc))
-            return
-        except OSError as exc:
-            QMessageBox.critical(
-                self, "File Error", f"Could not update parameter file:\n{exc}"
-            )
-            return
-        msg = (
-            f"Aperture '{Path(aperture_path).name}' applied to "
-            f"{len(names)} TsAperture component(s): {', '.join(names)}."
+
+        if ts:
+            pattern = os.path.join(run_dir, "**", f"*{ts}*.dcm")
+        else:
+            pattern = os.path.join(run_dir, "**", "dose_*.dcm")
+        candidates = sorted(
+            glob.glob(pattern, recursive=True),
+            key=os.path.getmtime, reverse=True,
         )
-        self._console_sig.emit(msg + "\n")
-        QMessageBox.information(self, "Aperture Applied", msg)
+        if not candidates:
+            other = glob.glob(os.path.join(run_dir, f"*{ts}*")) if ts else []
+            if other:
+                self._console_sig.emit(
+                    "Output files:\n"
+                    + "\n".join(f"  {p}" for p in other)
+                    + "\n(No DICOM dose found to auto-load — if your scorer "
+                    "writes csv/binary, convert or load manually.)\n"
+                )
+            return
+
+        dose_path = candidates[0]
+        reply = QMessageBox.question(
+            self, "Simulation Complete",
+            "Load the simulated dose into the CT viewer to review the plan?\n\n"
+            f"{Path(dose_path).name}",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes,
+        )
+        if reply != QMessageBox.Yes:
+            self._console_sig.emit(
+                f"Dose output ready: {dose_path}\n"
+                "(Load it later via the CT tab → 1 · Load Data → Load RTDose.)\n"
+            )
+            return
+
+        ct = self.app.ct_panel
+        # _on_load_rtdose_path also pushes the dose into the DVH tab and
+        # re-runs tab readiness, so DVH is computed and green from here on.
+        try:
+            ct._on_load_rtdose_path(dose_path)
+        except Exception as exc:
+            QMessageBox.critical(
+                self, "Dose Load Failed", f"Could not load dose:\n{exc}"
+            )
+            return
+
+        self.app.recents.add("dose", dose_path)
+
+        # Show the plan immediately: color wash on, normalization section
+        # opened so the user's next step (reference point) is in view.
+        try:
+            ct.dose_display_combo.setCurrentText("Color wash")
+        except Exception:
+            pass
+        dn = getattr(ct, "_dn_section_body", None)
+        if dn is not None and hasattr(dn, "_section_btn"):
+            dn._section_btn.setChecked(True)
+
+        self.app.navigate_to("ct")
+        if hasattr(self.app, "home_panel"):
+            self.app.home_panel.refresh_status()
+        self.app.statusBar().showMessage(
+            "Dose loaded into the CT viewer and the DVH tab — set the "
+            "reference point / prescription in '5 · Dose Normalization', "
+            "then open the DVH tab to evaluate the plan."
+        )
+
+    # ── Aperture validation ───────────────────────────────────────────────
 
     def _validate_aperture(self, path):
         with open(path, encoding="utf-8") as f:
@@ -1027,99 +1221,25 @@ class MonteCarloPanel(BasePanel):
             raise ValueError("Aperture must have at least one point")
         return count, max_r / 10.0 if max_r > 0 else 1.0
 
-    def _ensure_param_copy(self):
-        # Templates are never copied — the rendered run-file is the scratch copy.
-        if self.beam_source_mode == "phsp":
-            return
-        if not self.parameter_file:
-            return
-        base, ext = os.path.splitext(self.parameter_file)
-        if base.endswith("_aperture"):
-            return
-        new_path = base + "_aperture" + ext
-        try:
-            shutil.copyfile(self.parameter_file, new_path)
-        except OSError as exc:
-            QMessageBox.critical(
-                self, "Copy Failed", f"Could not copy parameter file:\n{exc}"
-            )
-            raise
-        self.parameter_file = new_path
-        self._cfg["parameter_file"] = new_path
-        self._save_cfg()
-        self._update_labels()
-
-    def _inject_aperture(self, aperture_path):
-        """Update every TsAperture component in the .params to reference
-        ``aperture_path``. Returns the list of component names touched.
-
-        TOPAS docs: TsAperture takes ``InputFile`` (path) +
-        ``FileFormat = "XYCoordinates"`` (first line = N, then N lines of
-        ``x,y`` in millimeters).
-
-        Patient translation (TransX/Y/Z) is always written from the Patient
-        Position spinboxes so aperture injection and manual positioning stay
-        in sync.
-        """
-        target = self._active_param_path()
-        with open(target, encoding="utf-8") as f:
-            content = f.read()
-        names = re.findall(r's:Ge/(\w+)/Type\s*=\s*"TsAperture"', content)
-        if not names:
-            raise RuntimeError(
-                "No TsAperture components found in parameter file. "
-                'The beam model must define at least one s:Ge/<Name>/Type = "TsAperture".'
-            )
-        rel = self._relative_to_param(aperture_path)
-        for name in names:
-            content = _set_topas(content, f"s:Ge/{name}/InputFile", f'"{rel}"')
-            content = _set_topas(content, f"s:Ge/{name}/FileFormat", '"XYCoordinates"')
-        dx = self._trans_x_spin.value()
-        dy = self._trans_y_spin.value()
-        dz = self._trans_z_spin.value()
-        content = _set_topas(content, "d:Ge/Patient/TransX", f"{dx:.4f} cm")
-        content = _set_topas(content, "d:Ge/Patient/TransY", f"{dy:.4f} cm")
-        content = _set_topas(content, "d:Ge/Patient/TransZ", f"{dz:.4f} cm")
-        self._console_sig.emit(
-            f"  [Patient position] TransX={dx:.4f} cm, TransY={dy:.4f} cm, "
-            f"TransZ={dz:.4f} cm (written to {os.path.basename(target)})\n"
-        )
-        backup = target + ".bak"
-        if not os.path.exists(backup):
-            shutil.copyfile(target, backup)
-        with open(target, "w", encoding="utf-8") as f:
-            f.write(content)
-        return names
-
-    def _relative_to_param(self, path):
-        target = self._active_param_path()
-        param_dir = os.path.dirname(target) if target else os.getcwd()
-        param_dir = param_dir or os.getcwd()
-        try:
-            rel = os.path.relpath(os.path.abspath(path), param_dir)
-        except ValueError:
-            return os.path.abspath(path).replace("\\", "/")
-        return rel.replace("\\", "/")
 
     # ── DICOM directory update ────────────────────────────────────────────
 
-    def _update_dicom_directory(self, param_path=None):
-        """Export the orientation-corrected CT as DICOM and point TOPAS at it.
+    def _apply_dicom_directory(self, content, out_dir):
+        """Point the composed text at the CT geometry. Returns text or None.
 
         The aperture was designed from the CT viewer's current orientation
-        (F/G/N). We save that orientation to a DICOM series so TOPAS loads
-        the same geometry the collimator used, then zero out the patient
-        rotation parameters (orientation is now baked into the DICOM files).
+        (F/G/N). When that differs from identity we export a reoriented DICOM
+        series next to the run file so TOPAS loads exactly the geometry the
+        collimator used, and zero the patient rotations (now baked into the
+        exported slices). Purely in memory — the caller writes the result.
         """
-        ct = self.app.ct_panel
-        if not getattr(ct, "image", None):
-            QMessageBox.warning(
-                self, "CT Required", "Load a CT series in the CT Viewer first."
+        ct = getattr(self.app, "ct_panel", None)
+        if ct is None or getattr(ct, "image", None) is None:
+            # No CT loaded: leave whatever the template declares.
+            self._console_sig.emit(
+                "  [CT] no CT loaded — keeping the template's DicomDirectory\n"
             )
-            return False
-        target = param_path or self.parameter_file
-        if not target or not os.path.exists(target):
-            return False
+            return content
 
         import numpy as np
 
@@ -1130,72 +1250,36 @@ class MonteCarloPanel(BasePanel):
         )
 
         if is_identity:
-            dicom_path = getattr(ct, "dicom_series_path", None)
-            if not dicom_path or not os.path.isdir(dicom_path):
-                QMessageBox.warning(
-                    self,
-                    "CT Required",
-                    "No DICOM series path found. Load a DICOM CT first.",
+            dicom_dir = getattr(ct, "dicom_series_path", None)
+            if not dicom_dir or not os.path.isdir(dicom_dir):
+                self._console_sig.emit(
+                    "  [CT] no DICOM folder — keeping the template's "
+                    "DicomDirectory\n"
                 )
-                return False
-            dicom_dir = dicom_path
+                return content
             clear_rot = False
-            self._console_sig.emit("Orientation unchanged — using original DICOM.\n\n")
+            self._console_sig.emit(
+                "  [CT] orientation unchanged — using the original DICOM\n")
         else:
-            param_dir = os.path.dirname(target) or os.getcwd()
-            dicom_dir = os.path.join(param_dir, "dicom_export")
+            dicom_dir = os.path.join(out_dir or os.getcwd(), "dicom_export")
             try:
                 self._console_sig.emit(
-                    f"Exporting orientation-corrected DICOM to {dicom_dir}/ ...\n"
-                )
+                    f"  [CT] exporting reoriented DICOM → {dicom_dir}/\n")
                 from utils import save_dicom
 
-                save_dicom(
-                    ct.image, ct.F, ct.G, ct.N, dicom_dir, getattr(ct, "reader", None)
-                )
+                save_dicom(ct.image, ct.F, ct.G, ct.N, dicom_dir,
+                           getattr(ct, "reader", None))
             except Exception as exc:
                 QMessageBox.critical(
-                    self, "Export Failed", f"Could not write reoriented DICOM:\n{exc}"
+                    self, "Export Failed",
+                    f"Could not write reoriented DICOM:\n{exc}"
                 )
-                return False
+                return None
             clear_rot = True
 
-        try:
-            rel = self._relative_to_param(dicom_dir)
-            with open(target, encoding="utf-8") as f:
-                content = f.read()
-            content = _set_topas(content, "s:Ge/Patient/DicomDirectory", f'"{rel}"')
-            if clear_rot:
-                # Orientation baked into exported DICOM — no additional rotation needed.
-                for ax in ("X", "Y", "Z"):
-                    content = _set_topas(content, f"d:Ge/Patient/Rot{ax}", "0. deg")
-            with open(target, "w", encoding="utf-8") as f:
-                f.write(content)
-            self._console_sig.emit(f"Updated DICOM directory: {rel}\n\n")
-            return True
-        except Exception as exc:
-            QMessageBox.critical(
-                self, "Error", f"Failed to update parameter file:\n{exc}"
-            )
-            return False
-
-    def _update_output_filenames(self, param_path=None):
-        target = param_path or self.parameter_file
-        if not target or not os.path.exists(target):
-            return
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        try:
-            with open(target, encoding="utf-8") as f:
-                content = f.read()
-            content = re.sub(
-                r'(s:Sc/\w+/OutputFile\s*=\s*")[^"]*(")',
-                lambda m: f"{m.group(1)}dose_{ts}{m.group(2)}",
-                content,
-            )
-            with open(target, "w", encoding="utf-8") as f:
-                f.write(content)
-            self._console_sig.emit(f"Output files will use timestamp: {ts}\n\n")
-        except Exception as exc:
-            self._console_sig.emit(
-                f"Warning: could not update output filenames: {exc}\n"
-            )
+        rel = os.path.abspath(dicom_dir).replace("\\", "/")
+        content = _set_topas(content, "s:Ge/Patient/DicomDirectory", f'"{rel}"')
+        if clear_rot:
+            for ax in ("X", "Y", "Z"):
+                content = _set_topas(content, f"d:Ge/Patient/Rot{ax}", "0. deg")
+        return content

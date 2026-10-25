@@ -81,10 +81,13 @@ def save_study(title: str, app) -> Path:
 
     # ── File paths ──────────────────────────────────────────────────────────
     files: dict = {}
-    if getattr(ct, "dicom_series_path", None):
+    # ct_path is set by _load_path for both DICOM folders and NIfTI files;
+    # the other two are fallbacks for sessions started before it existed.
+    if getattr(ct, "ct_path", None):
+        files["ct"] = ct.ct_path
+    elif getattr(ct, "dicom_series_path", None):
         files["ct"] = ct.dicom_series_path
     elif getattr(ct, "image", None):
-        # NIfTI CT — no separate dicom_series_path, try reader path
         reader = getattr(ct, "reader", None)
         if reader and hasattr(reader, "GetFileName"):
             files["ct"] = reader.GetFileName()
@@ -140,7 +143,7 @@ def save_study(title: str, app) -> Path:
         data["normalization"] = {
             "prescription_dose": ct.prescription_dose_spin.value(),
             "target_pct": ct.ref_target_spin.value(),
-            "anchor_mode": getattr(ct, "ref_anchor_mode", "click"),
+            "anchor_mode": getattr(ct, "ref_anchor_mode", "centroid"),
             "structure": ct.ref_structure_combo.currentText(),
             "dvh_stat": ct.ref_dvh_stat_combo.currentText(),
             "ref_point_world": list(ref_pt) if ref_pt else None,
@@ -152,7 +155,8 @@ def save_study(title: str, app) -> Path:
     if cc is not None:
         try:
             data["collimator"] = {
-                "roi": cc.roi_combo.currentText(),
+                # PTV is owned by the CT tab; the CC tab derives from it.
+                "ptv": getattr(app.ct_panel, "ptv_name", None),
                 "margin": cc.margin_spin.value(),
                 "simplify": cc.simplify_combo.currentText(),
                 "tolerance": cc.tol_spin.value(),
@@ -198,74 +202,183 @@ def save_study(title: str, app) -> Path:
     studies_dir.mkdir(parents=True, exist_ok=True)
     safe = re.sub(r"[^A-Za-z0-9_\-]", "_", title) or "study"
     out_path = studies_dir / f"{safe}.yaml"
+
+    # ── Hand-drawn contours → .npz sidecar ────────────────────────────────────
+    # Masks are far too big for YAML, so they go next to the study file and are
+    # referenced by name. Saved compressed; a typical ROI packs to a few KB.
+    contours = _save_contours(ct, studies_dir / f"{safe}_contours.npz")
+    if contours:
+        data["contours"] = contours
+
     out_path.write_text(yaml.safe_dump(_to_python(data), allow_unicode=True, sort_keys=False))
     return out_path
+
+
+def _save_contours(ct, npz_path: Path):
+    """Write drawn structures to ``npz_path``; return the YAML index or None."""
+    volumes = {n: v for n, v in getattr(ct, "contour_volumes", {}).items()
+               if v is not None and v.any()}
+    if not volumes:
+        if npz_path.exists():
+            try:
+                npz_path.unlink()
+            except OSError:
+                pass
+        return None
+    try:
+        np.savez_compressed(npz_path, **{n: v.astype(np.uint8) for n, v in volumes.items()})
+    except Exception as exc:
+        log.warning("Study: could not write contours: %s", exc)
+        return None
+    return {
+        "file": npz_path.name,
+        "structures": {
+            name: {
+                "color": [float(c) for c in
+                          ct.structures.get(name, {}).get("color", (1.0, 0.65, 0.0))],
+                "axis_hint": int(getattr(ct, "contour_axis_hint", {}).get(name, 2)),
+            }
+            for name in volumes
+        },
+    }
+
+
+def _apply_contours(ct, d: dict, study_path: Path) -> None:
+    """Rebuild hand-drawn structures from the study's .npz sidecar."""
+    if not d or not getattr(ct, "image", None):
+        return
+    npz_path = study_path.parent / d.get("file", "")
+    if not npz_path.exists():
+        log.warning("Study: contour file missing: %s", npz_path)
+        return
+    dims = ct.image.GetDimensions()
+    expected = (dims[2], dims[1], dims[0])
+    meta = d.get("structures", {})
+    with np.load(npz_path) as bundle:
+        for name in bundle.files:
+            vol = bundle[name]
+            if tuple(vol.shape) != expected:
+                log.warning("Study: contour '%s' shape %s != CT %s — skipped",
+                            name, vol.shape, expected)
+                continue
+            info = meta.get(name, {})
+            color = tuple(info.get("color", (1.0, 0.65, 0.0)))
+            if name in ct.structures:      # don't collide with a loaded ROI
+                name_out = f"{name}_drawn"
+            else:
+                name_out = name
+            ct._contour_register_structure(name_out, vol.astype(np.uint8), color)
+            ct.contour_axis_hint[name_out] = int(info.get("axis_hint", 2))
 
 
 # ---------------------------------------------------------------------------
 # Load
 # ---------------------------------------------------------------------------
 
+def _step(label, fn, problems):
+    """Run one restore step; record the failure instead of aborting the load."""
+    try:
+        fn()
+    except Exception as exc:
+        log.warning("Study: %s failed: %s", label, exc, exc_info=True)
+        problems.append(f"{label}: {exc}")
+
+
 def load_study(path: str | Path, app) -> None:
-    """Restore a session from a study YAML file. Best-effort: missing files
-    produce warnings but loading continues for the rest."""
-    data = yaml.safe_load(Path(path).read_text())
+    """Restore a session from a study YAML file.
+
+    Best-effort by design: every section is restored independently, so a
+    missing file or a panel that has moved on since the study was written
+    degrades that one section instead of losing the whole study.
+    """
+    path = Path(path)
+    data = yaml.safe_load(path.read_text())
     if not isinstance(data, dict):
         raise ValueError("Invalid study file.")
 
     ct = app.ct_panel
+    problems: list[str] = []
+    missing: list[str] = []
 
     # ── 1. Files ─────────────────────────────────────────────────────────────
     files = data.get("files", {})
     ct_path = files.get("ct")
     if ct_path and Path(ct_path).exists():
         app.navigate_to("ct")
-        ct._load_path(ct_path)
+        _step("CT", lambda: ct._load_path(ct_path), problems)
     elif ct_path:
-        log.warning("Study: CT path not found: %s", ct_path)
-        QMessageBox.warning(None, "Open Study",
-                            f"CT path not found:\n{ct_path}\n\nContinuing with other data.")
+        missing.append(f"CT: {ct_path}")
 
-    rt_path = files.get("rtstruct")
-    if rt_path and Path(rt_path).exists():
-        ct._on_load_rtstruct_path(rt_path)
-    elif rt_path:
-        log.warning("Study: RTStruct path not found: %s", rt_path)
+    for key, label, loader_name in (
+        ("rtstruct", "RTStruct", "_on_load_rtstruct_path"),
+        ("nifti_seg", "NIfTI seg", "_on_load_nifti_seg_path"),
+        ("rtdose", "RTDose", "_on_load_rtdose_path"),
+    ):
+        p = files.get(key)
+        if not p:
+            continue
+        loader = getattr(ct, loader_name, None)
+        if not Path(p).exists():
+            missing.append(f"{label}: {p}")
+        elif loader is None:
+            problems.append(f"{label}: no loader available")
+        else:
+            _step(label, lambda p=p, fn=loader: fn(p), problems)
 
-    nifti_path = files.get("nifti_seg")
-    if nifti_path and Path(nifti_path).exists():
-        ct._on_load_nifti_seg_path(nifti_path)
-    elif nifti_path:
-        log.warning("Study: NIfTI seg path not found: %s", nifti_path)
-
-    dose_path = files.get("rtdose")
-    if dose_path and Path(dose_path).exists():
-        ct._on_load_rtdose_path(dose_path)
-    elif dose_path:
-        log.warning("Study: RTDose path not found: %s", dose_path)
-
-    # ── 2. CT view state ──────────────────────────────────────────────────────
-    _apply_ct_state(ct, data.get("ct", {}))
-    _apply_structures_state(ct, data.get("structures", {}))
+    # ── 2. CT view state + hand-drawn contours ────────────────────────────────
+    _step("CT view", lambda: _apply_ct_state(ct, data.get("ct", {})), problems)
+    _step("contours",
+          lambda: _apply_contours(ct, data.get("contours", {}), path), problems)
+    _step("structures",
+          lambda: _apply_structures_state(ct, data.get("structures", {})), problems)
 
     # ── 3. Dose (normalization first, then display so scale factor is set) ────
-    _apply_normalization_state(ct, data.get("normalization", {}))
-    _apply_dose_state(ct, data.get("dose", {}))
+    _step("normalization",
+          lambda: _apply_normalization_state(ct, data.get("normalization", {})),
+          problems)
+    _step("dose display",
+          lambda: _apply_dose_state(ct, data.get("dose", {})), problems)
 
     # ── 4. Other panels ────────────────────────────────────────────────────────
-    _apply_cc_state(getattr(app, "cc_panel", None), data.get("collimator", {}))
-    _apply_mc_state(getattr(app, "mc_panel", None), data.get("mc", {}))
-    _apply_dvh_state(getattr(app, "dvh_panel", None), data.get("dvh", {}))
+    _step("collimator",
+          lambda: _apply_cc_state(getattr(app, "cc_panel", None),
+                                  data.get("collimator", {})), problems)
+    _step("monte carlo",
+          lambda: _apply_mc_state(getattr(app, "mc_panel", None),
+                                  data.get("mc", {})), problems)
+    _step("DVH",
+          lambda: _apply_dvh_state(getattr(app, "dvh_panel", None),
+                                   data.get("dvh", {})), problems)
 
     # ── 5. Final render + refresh ─────────────────────────────────────────────
+    title = data.get("title") or path.stem
     try:
         ct.render_window.Render()
+        # Recompute DVHs and re-run tab readiness so the restored session is
+        # in exactly the state it was saved in, greens included.
+        if hasattr(ct, "_sync_dvh_panel"):
+            ct._sync_dvh_panel()
+        if hasattr(app, "update_workflow_status"):
+            app.update_workflow_status()
         app.home_panel.refresh_status()
-        title = data.get("title") or Path(path).stem
         app.setWindowTitle(f"FLASH TPS — {title}")
         app.statusBar().showMessage(f"Study loaded: {title}")
     except Exception as exc:
         log.warning("Study: post-load refresh error: %s", exc)
+        problems.append(f"refresh: {exc}")
+
+    if missing or problems:
+        detail = ""
+        if missing:
+            detail += "Files no longer at the saved path:\n  " + \
+                      "\n  ".join(missing) + "\n"
+        if problems:
+            detail += "\nSections that could not be restored:\n  " + \
+                      "\n  ".join(problems)
+        QMessageBox.warning(
+            None, "Study Loaded With Warnings",
+            f"'{title}' was loaded, but some parts were skipped.\n\n{detail}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -322,7 +435,7 @@ def _apply_normalization_state(ct, d: dict) -> None:
     anchor_text = {"click": "Click point",
                    "centroid": "Structure centroid",
                    "dvh_stat": "Structure DVH stat"}.get(
-        d.get("anchor_mode", "click"), "Click point")
+        d.get("anchor_mode", "centroid"), "Structure centroid")
     _set(ct.ref_anchor_combo, "setCurrentText", anchor_text)
     _set(ct.ref_structure_combo, "setCurrentText", d.get("structure"))
     _set(ct.ref_dvh_stat_combo, "setCurrentText", d.get("dvh_stat"))
@@ -338,7 +451,12 @@ def _apply_normalization_state(ct, d: dict) -> None:
 def _apply_cc_state(cc, d: dict) -> None:
     if cc is None or not d:
         return
-    _set(cc.roi_combo, "setCurrentText", d.get("roi"))
+    # PTV lives in the CT tab now; "roi" is the legacy key from old studies.
+    ptv = d.get("ptv") or d.get("roi")
+    if ptv:
+        ct = getattr(cc.app, "ct_panel", None)
+        if ct is not None and hasattr(ct, "ptv_combo"):
+            _set(ct.ptv_combo, "setCurrentText", ptv)
     _set(cc.margin_spin, "setValue", d.get("margin"))
     _set(cc.simplify_combo, "setCurrentText", d.get("simplify"))
     _set(cc.tol_spin, "setValue", d.get("tolerance"))
