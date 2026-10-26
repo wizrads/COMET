@@ -16,6 +16,7 @@ from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QMainWindow,
     QTabWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -110,7 +111,11 @@ class CenteredTabs(QTabWidget):
         bar = self.tabBar()
         bar.adjustSize()
         bar_w = bar.sizeHint().width()
-        x = max(0, (self.width() - bar_w) // 2)
+        # Keep the centered bar clear of the corner widget (theme toggle).
+        corner = self.cornerWidget(Qt.TopRightCorner)
+        corner_w = corner.sizeHint().width() if corner is not None else 0
+        avail = max(0, self.width() - corner_w)
+        x = max(0, (avail - bar_w) // 2)
         bar.move(x, bar.y())
 
 
@@ -143,6 +148,7 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._build_menubar()
+        self.update_workflow_status()
 
     # ------------------------------------------------------------------
     # UI
@@ -150,6 +156,17 @@ class MainWindow(QMainWindow):
 
     def _build_ui(self):
         self.tabs = CenteredTabs()
+
+        # Light / night toggle — lives in the tab strip's top-right corner, so
+        # it is visible and clickable from every tab.
+        self.theme_button = QToolButton()
+        self.theme_button.setObjectName("themeToggle")
+        self.theme_button.setAutoRaise(True)
+        self.theme_button.setCursor(Qt.PointingHandCursor)
+        self.theme_button.setFocusPolicy(Qt.NoFocus)
+        self.theme_button.clicked.connect(self._on_toggle_theme)
+        self.tabs.setCornerWidget(self.theme_button, Qt.TopRightCorner)
+        self._refresh_theme_button()
 
         central = QWidget()
         outer = QVBoxLayout(central)
@@ -257,6 +274,12 @@ class MainWindow(QMainWindow):
             view_menu.addAction(act)
 
         view_menu.addSeparator()
+        act = QAction("Toggle Light / Dark Mode", self)
+        act.setShortcut(QKeySequence("Ctrl+D"))
+        act.triggered.connect(self._on_toggle_theme)
+        view_menu.addAction(act)
+
+        view_menu.addSeparator()
         act = QAction("Reset Windowing", self)
         act.setShortcut(QKeySequence("R"))
         act.triggered.connect(ct._on_reset_windowing)
@@ -279,6 +302,121 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+
+    def _refresh_theme_button(self):
+        """Label the corner toggle with the mode it will switch *to*."""
+        btn = getattr(self, "theme_button", None)
+        if btn is None:
+            return
+        import theme
+
+        going_light = theme.current_mode() == "dark"
+        btn.setText("☀  Light" if going_light else "☾  Dark")
+        btn.setToolTip(
+            f"Switch to {'light' if going_light else 'dark'} mode  (Ctrl+D)"
+        )
+
+    def _on_toggle_theme(self):
+        from PySide6.QtWidgets import QApplication
+        import theme
+
+        mode = theme.toggle_theme(QApplication.instance())
+        self._refresh_theme_button()
+        # Repaint state-dependent inline styles (home status, tab colors).
+        self.home_panel.refresh_status()
+        self.update_workflow_status()
+        self.statusBar().showMessage(
+            f"{'Light' if mode == 'light' else 'Dark'} mode"
+        )
+
+    def update_workflow_status(self):
+        """Turn tab labels green (with a check mark) once each step has the
+        data it needs, so the user can see they may proceed.
+
+        Readiness rules (mirrors the planning workflow):
+          - CT: a CT volume is loaded
+          - Collimator: contours are loaded AND a PTV was chosen in the CT tab
+          - Monte Carlo: a BEV aperture has been extracted in the Collimator tab
+          - DVH: dose grid and at least one structure are loaded
+        """
+        if not hasattr(self, "_tab_index"):
+            return
+        from PySide6.QtGui import QColor
+
+        try:
+            import theme
+            ready_color = QColor(theme.current_colors()["ready"])
+        except Exception:
+            ready_color = QColor("#4ade80")
+
+        ct = self.ct_panel
+        cc = getattr(self, "cc_panel", None)
+        mc = getattr(self, "mc_panel", None)
+
+        has_ct = getattr(ct, "image", None) is not None
+        has_dose = getattr(ct, "dose_image", None) is not None
+        has_struct = bool(getattr(ct, "structures", {}))
+        ptv = getattr(ct, "ptv_name", None)
+        has_ptv = bool(ptv) and ptv in getattr(ct, "structures", {})
+        has_bev = bool(getattr(cc, "bev_points", None)) and \
+            len(cc.bev_points) >= 3
+        # The MC step only counts as reached once the aperture was actually
+        # pushed across with "Send to Monte Carlo →" in the Collimator tab.
+        aperture_sent = bool(getattr(mc, "aperture_sent", False))
+        normalized = getattr(ct, "ref_point_anchor_value", None) is not None
+
+        # Central workflow state — Home stepper and panels read this.
+        self.workflow_state = {
+            "ct":    has_ct,
+            "ptv":   has_struct and has_ptv,
+            "bev":   has_bev,
+            "dose":  has_dose,
+            "norm":  has_dose and normalized,
+            "dvh":   has_dose and has_struct,
+        }
+
+        if not has_struct:
+            cc_hint = "Load contours (RTStruct / NIfTI seg) in the CT tab"
+        elif not has_ptv:
+            cc_hint = "Select a PTV in the CT tab (Contours section)"
+        else:
+            cc_hint = ""
+
+        readiness = {
+            "ct":  (has_ct, "Load a CT volume to complete this step"),
+            "cc":  (has_struct and has_ptv, cc_hint),
+            "mc":  (aperture_sent,
+                    "Send the aperture to Monte Carlo from the Collimator tab"
+                    if has_bev else
+                    "Extract a BEV aperture in the Collimator tab, then "
+                    "click 'Send to Monte Carlo →'"),
+            "dvh": (has_dose and has_struct,
+                    "Requires dose + structures"
+                    if not (has_dose or has_struct) else
+                    ("Requires structures" if has_dose else
+                     "Requires a dose grid (run Monte Carlo or load RTDose)")),
+        }
+
+        bar = self.tabs.tabBar()
+        for key, (ok, hint) in readiness.items():
+            idx = self._tab_index.get(key)
+            if idx is None:
+                continue
+            label = self._NAV_LABELS.get(key, key.upper())
+            if ok:
+                self.tabs.setTabText(idx, f"✓ {label}")
+                bar.setTabTextColor(idx, ready_color)
+                self.tabs.setTabToolTip(idx, "Ready")
+            else:
+                self.tabs.setTabText(idx, label)
+                bar.setTabTextColor(idx, QColor())   # default text color
+                self.tabs.setTabToolTip(idx, hint)
+        self.tabs._center_tab_bar()
+
+        # Keep the Home stepper in sync (guard: home may not exist yet).
+        home = getattr(self, "home_panel", None)
+        if home is not None and hasattr(home, "update_stepper"):
+            home.update_stepper(self.workflow_state)
 
     def navigate_to(self, key):
         """Switch to a tab by key (``home`` / ``ct`` / ``cc`` / ``mc`` / ``dvh`` / ``ai``).
@@ -304,23 +442,30 @@ class MainWindow(QMainWindow):
         from PySide6.QtWidgets import QMessageBox
         import session as _session
 
-        if not getattr(self.ct_panel, "image", None):
+        if getattr(self.ct_panel, "image", None) is None:
             QMessageBox.information(self, "Save Study", "Load a CT scan first.")
             return
 
-        if self._current_study_path:
-            try:
-                from pathlib import Path
-                import yaml, re
-                title = (yaml.safe_load(Path(self._current_study_path).read_text()) or {}).get(
-                    "title", Path(self._current_study_path).stem
-                )
-                _session.save_study(title, self)
-                self.statusBar().showMessage(f"Study saved: {self._current_study_path}")
-            except Exception as exc:
-                QMessageBox.critical(self, "Save Study", f"Could not save study:\n{exc}")
-        else:
+        if not self._current_study_path:
             self._on_save_study_as()
+            return
+
+        from pathlib import Path
+        import yaml
+
+        try:
+            title = (yaml.safe_load(Path(self._current_study_path).read_text()) or {}).get(
+                "title", Path(self._current_study_path).stem
+            )
+        except Exception:
+            title = Path(self._current_study_path).stem
+        try:
+            out = _session.save_study(title, self)
+        except Exception as exc:
+            QMessageBox.critical(self, "Save Study", f"Could not save study:\n{exc}")
+            return
+        self._current_study_path = str(out)
+        self.statusBar().showMessage(f"Study saved: {out}")
 
     def _on_save_study_as(self):
         """Save study with a new title — always prompts."""
@@ -329,11 +474,12 @@ class MainWindow(QMainWindow):
         import session as _session
 
         ct = self.ct_panel
-        if not getattr(ct, "image", None):
+        if getattr(ct, "image", None) is None:
             QMessageBox.information(self, "Save Study", "Load a CT scan first.")
             return
 
-        default_title = Path(ct.dicom_series_path).name if getattr(ct, "dicom_series_path", None) else ""
+        source = getattr(ct, "ct_path", None) or getattr(ct, "dicom_series_path", None)
+        default_title = Path(source).name.replace(".nii.gz", "") if source else ""
         title, ok = QInputDialog.getText(self, "Save Study As", "Study title:", text=default_title)
         if not ok or not title.strip():
             return

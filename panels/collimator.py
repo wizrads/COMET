@@ -443,8 +443,8 @@ class CollimatorPanel(BasePanel):
         # ---- State ----
         self.rtstruct_path: str | None = None
         self.bev_contours: OrderedDict[str, dict] = OrderedDict()
-        self.roi_display_names: list[str] = []
         self.bev_points: list[tuple[float, float]] = []
+        self._ptv_display: str | None = None   # key into bev_contours for the PTV
         self.last_roi_name: str | None = None
         self.last_dicom_shift_mm: tuple[float, float] = (0.0, 0.0)
 
@@ -456,17 +456,17 @@ class CollimatorPanel(BasePanel):
         # ---- Sidebar ----
         sidebar_inner = QWidget()
         sb = QVBoxLayout(sidebar_inner)
-        sb.setContentsMargins(8, 8, 8, 8)
+        sb.setContentsMargins(10, 10, 10, 10)
+        sb.setSpacing(8)
 
-        sb.addWidget(self._separator())
+        # ── Target — read-only; the PTV is chosen in the CT tab ─────────────
+        _, tgt = self._collapsible_section("Target (PTV)", sb, expanded=True)
+        self.ptv_label = QLabel("No PTV selected — choose one in the CT tab\n"
+                                "(Contours → PTV).")
+        self.ptv_label.setWordWrap(True)
+        tgt.addWidget(self.ptv_label)
 
-        sb.addWidget(QLabel("ROI"))
-        self.roi_combo = QComboBox()
-        self.roi_combo.setEnabled(False)
-        sb.addWidget(self.roi_combo)
-        sb.addWidget(self._separator())
-
-        _, ap = self._collapsible_section("Aperture", sb)
+        _, ap = self._collapsible_section("Aperture", sb, expanded=True)
         simp_row = QHBoxLayout()
         simp_row.addWidget(QLabel("Simplify:"))
         self.simplify_combo = QComboBox()
@@ -520,38 +520,36 @@ class CollimatorPanel(BasePanel):
         )
         cx.addWidget(self.push_cax_cb)
 
-        sb.addWidget(self._separator())
-
-        self.btn_extract = QPushButton("Extract BEV")
-        # Force readable colours — Qt's "default" styling on this button
-        # was rendering white text on a light background.
-        self.btn_extract.setStyleSheet(
-            "QPushButton { color: white; background-color: #2a6fdb; "
-            "padding: 6px 12px; border-radius: 4px; font-weight: bold; } "
-            "QPushButton:hover { background-color: #3a82f0; } "
-            "QPushButton:pressed { background-color: #1f5cba; }"
-        )
+        self.btn_extract = QPushButton("Extract / Update BEV")
+        self.btn_extract.setObjectName("primaryButton")
         self.btn_extract.clicked.connect(self._on_extract_bev)
         sb.addWidget(self.btn_extract)
 
-        sb.addWidget(self._separator())
-
-        sb.addWidget(QLabel("Export"))
+        _, ex = self._collapsible_section("Export", sb, expanded=True)
         self.btn_export = QPushButton("Save .ap…")
         self.btn_export.setEnabled(False)
         self.btn_export.clicked.connect(self._on_export_ap)
-        sb.addWidget(self.btn_export)
+        ex.addWidget(self.btn_export)
         self.btn_to_mc = QPushButton("Send to Monte Carlo →")
         self.btn_to_mc.setEnabled(False)
         self.btn_to_mc.clicked.connect(self._on_send_to_mc)
-        sb.addWidget(self.btn_to_mc)
+        ex.addWidget(self.btn_to_mc)
 
         self.summary_label = QLabel("")
         self.summary_label.setWordWrap(True)
-        self.summary_label.setStyleSheet("color: #aab;")
+        self.summary_label.setObjectName("mutedLabel")
         sb.addWidget(self.summary_label)
 
         sb.addStretch()
+
+        # Re-extract automatically whenever an aperture parameter changes —
+        # the PTV itself is fixed in the CT tab, so this is always safe.
+        self.margin_spin.valueChanged.connect(self._on_aperture_param_changed)
+        self.tol_spin.valueChanged.connect(self._on_aperture_param_changed)
+        self.hull_cb.toggled.connect(self._on_aperture_param_changed)
+        self.simplify_combo.currentTextChanged.connect(
+            self._on_aperture_param_changed
+        )
 
         # ---- BEV preview ----
         self.preview = BEVPreview()
@@ -559,11 +557,10 @@ class CollimatorPanel(BasePanel):
         scroll = QScrollArea()
         scroll.setWidget(sidebar_inner)
         scroll.setWidgetResizable(True)
-        scroll.setFixedWidth(300)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
-        main_layout.addWidget(self.preview, 1)
-        main_layout.addWidget(scroll)
+        # Draggable split; sidebar width is shared with every other tab.
+        main_layout.addWidget(self._make_sidebar_splitter(self.preview, scroll))
 
         # Auto-pick whatever the CT panel already has loaded (RTStruct or NIfTI seg).
         self._on_use_ct_structures(silent=True)
@@ -583,15 +580,18 @@ class CollimatorPanel(BasePanel):
     # downstream doesn't care about the source.
 
     def sync_from_ct(self):
-        """Public hook called by the CT panel whenever its structures change.
-        Pulls them in silently and auto-extracts BEV for the default ROI so
-        the CC tab is always ready to go without user clicks."""
+        """Public hook called by the CT panel whenever its structures or the
+        selected PTV change. Pulls structures in silently and auto-extracts
+        the BEV for the PTV so this tab is always ready without extra clicks."""
         self._on_use_ct_structures(silent=True)
 
     def _on_use_ct_structures(self, silent=False):
         """Pull ROIs from the CT tab — works for RTStruct and NIfTI seg alike."""
         structures = getattr(self.app.ct_panel, "structures", None) or {}
         if not structures:
+            # CT tab was cleared — drop stale contours and reset the view.
+            self.bev_contours = OrderedDict()
+            self._sync_ptv_selection()
             if not silent:
                 QMessageBox.information(
                     self, "No structures in CT tab",
@@ -684,34 +684,49 @@ class CollimatorPanel(BasePanel):
         self._populate_rois(contours, path)
 
     def _populate_rois(self, contours: OrderedDict, descriptor: str):
-        """Fill the dropdown and reset BEV state. ``descriptor`` is shown in the
-        path field to communicate where the ROIs came from."""
+        """Store the contours and re-derive the PTV-driven BEV state.
+        ``descriptor`` is informational only (kept for parity with callers)."""
         self.bev_contours = contours
-        self.roi_display_names = list(contours.keys())
+        self._sync_ptv_selection()
 
-        self.roi_combo.blockSignals(True)
-        self.roi_combo.clear()
-        self.roi_combo.addItems(self.roi_display_names)
-        self.roi_combo.setEnabled(True)
-        self.roi_combo.blockSignals(False)
-        # Auto-extract whenever the ROI dropdown changes, so the user doesn't
-        # need to hit "Extract BEV" each time. Connect once.
-        if not getattr(self, "_roi_combo_wired", False):
-            self.roi_combo.currentIndexChanged.connect(
-                lambda _i: self._on_extract_bev()
-            )
-            self._roi_combo_wired = True
+    def _sync_ptv_selection(self):
+        """Resolve the CT tab's PTV against the loaded contours; auto-extract
+        the BEV when the PTV is available, otherwise show a guidance message.
+        The ROI is *never* selected in this tab — the CT tab owns that choice."""
+        ptv = getattr(self.app.ct_panel, "ptv_name", None)
 
-        self.bev_points = []
-        self.btn_export.setEnabled(False)
-        self.btn_to_mc.setEnabled(False)
-        self.preview.clear()
-        self.summary_label.setText(
-            f"Loaded {len(contours)} ROI(s) — extracting BEV…"
-        )
-        # Auto-extract for whatever the dropdown lands on first.
-        if self.roi_display_names:
+        display = None
+        if ptv:
+            if ptv in self.bev_contours:
+                display = ptv
+            else:
+                for key, payload in self.bev_contours.items():
+                    if payload.get("roi_name") == ptv:
+                        display = key
+                        break
+        self._ptv_display = display
+
+        if display is not None:
+            self.ptv_label.setText(f"PTV:  {self.bev_contours[display]['roi_name']}")
             self._on_extract_bev()
+        else:
+            self.bev_points = []
+            self.btn_export.setEnabled(False)
+            self.btn_to_mc.setEnabled(False)
+            self.preview.clear()
+            self.summary_label.setText("")
+            if not self.bev_contours:
+                self.ptv_label.setText(
+                    "No contours loaded — load an RTStruct or NIfTI seg in "
+                    "the CT tab."
+                )
+            else:
+                self.ptv_label.setText(
+                    "No PTV selected — choose one in the CT tab "
+                    "(Contours → PTV)."
+                )
+            if hasattr(self.app, "update_workflow_status"):
+                self.app.update_workflow_status()
 
     # ------------------------------------------------------------------
     # Extract / export
@@ -720,19 +735,26 @@ class CollimatorPanel(BasePanel):
     def _on_simplify_changed(self, method: str):
         self.tol_unit.setText("mm² (area)" if method == "Visvalingam-Whyatt" else "mm")
 
+    def _on_aperture_param_changed(self, *_args):
+        """Margin / hull / simplify changed — refresh the BEV automatically."""
+        if self._ptv_display:
+            self._on_extract_bev()
+
     def _on_extract_bev(self):
         if not self.bev_contours:
             QMessageBox.warning(
-                self, "No ROIs",
-                "No ROIs loaded. Load an RTStruct or NIfTI segmentation in the CT tab first.",
+                self, "No contours",
+                "Load an RTStruct or NIfTI segmentation in the CT tab first.",
             )
             return
-        idx = self.roi_combo.currentIndex()
-        if idx < 0 or idx >= len(self.roi_display_names):
-            QMessageBox.warning(self, "No ROI", "Select an ROI from the dropdown.")
+        display = self._ptv_display
+        if not display or display not in self.bev_contours:
+            QMessageBox.information(
+                self, "No PTV",
+                "Select a PTV in the CT tab (Contours → PTV) first — the "
+                "aperture is designed around that structure.",
+            )
             return
-
-        display = self.roi_display_names[idx]
         payload = self.bev_contours[display]
         roi_name = payload["roi_name"]
 
@@ -841,8 +863,12 @@ class CollimatorPanel(BasePanel):
         self.btn_export.setEnabled(True)
         self.btn_to_mc.setEnabled(True)
         self.app.statusBar().showMessage(
-            f"BEV extracted for {roi_name} ({len(processed)} points)"
+            f"BEV extracted for {roi_name} ({len(processed)} points) — "
+            "send it to Monte Carlo when the margin looks right"
         )
+        # BEV now exists → the Monte Carlo step is unlocked.
+        if hasattr(self.app, "update_workflow_status"):
+            self.app.update_workflow_status()
 
     def _on_export_ap(self):
         if not self._require_polygon():
@@ -884,8 +910,10 @@ class CollimatorPanel(BasePanel):
             mc._trans_x_spin.setValue(dx_mm / 10.0)
             mc._trans_y_spin.setValue(dy_mm / 10.0)
 
+        # silent=True: no "pick a TOPAS parameter file" popup — the user is
+        # simply taken to the Monte Carlo tab, where the choice lives anyway.
         try:
-            mc.set_aperture_file(tmp.name)
+            mc.set_aperture_file(tmp.name, silent=True)
         except Exception as exc:
             QMessageBox.critical(self, "Monte Carlo error",
                                  f"Failed to push aperture into MC tab:\n{exc}")

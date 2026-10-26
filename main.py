@@ -42,6 +42,10 @@ def main():
 
     app = QApplication(sys.argv)
     app.setApplicationName("FLASH TPS")
+
+    from theme import apply_theme
+    apply_theme(app)
+
     _icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.png")
     app.setWindowIcon(QIcon(_icon_path))
 

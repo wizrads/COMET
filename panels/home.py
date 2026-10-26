@@ -26,12 +26,43 @@ class HomePanel(BasePanel):
         root.setSpacing(18)
 
         title = QLabel("FLASH TPS")
+        title.setObjectName("appTitle")
         title.setAlignment(Qt.AlignCenter)
         f = title.font()
         f.setPointSize(28)
         f.setBold(True)
         title.setFont(f)
         root.addWidget(title)
+
+        subtitle = QLabel("For research use only")
+        subtitle.setObjectName("appSubtitle")
+        subtitle.setAlignment(Qt.AlignCenter)
+        root.addWidget(subtitle)
+
+        # ── Workflow stepper — mirrors MainWindow.workflow_state ────────────
+        stepper = QHBoxLayout()
+        stepper.setSpacing(6)
+        stepper.addStretch()
+        self._step_chips = []
+        steps = (
+            ("1", "Load CT",         "ct"),
+            ("2", "Contours + PTV",  "ptv"),
+            ("3", "Collimator BEV",  "bev"),
+            ("4", "Monte Carlo",     "dose"),
+            ("5", "Normalize",       "norm"),
+            ("6", "DVH Review",      "dvh"),
+        )
+        for i, (num, label, key) in enumerate(steps):
+            if i:
+                arrow = QLabel("→")
+                arrow.setObjectName("mutedLabel")
+                stepper.addWidget(arrow)
+            chip = QLabel(f"{num} · {label}")
+            chip.setAlignment(Qt.AlignCenter)
+            self._step_chips.append((key, f"{num} · {label}", chip))
+            stepper.addWidget(chip)
+        stepper.addStretch()
+        root.addLayout(stepper)
 
         status_box = QGroupBox("Workspace Status")
         sg = QGridLayout(status_box)
@@ -40,8 +71,9 @@ class HomePanel(BasePanel):
 
         rows = (
             ("CT Volume:",  "_ct_status",     "Not loaded"),
-            ("Dose:",       "_dose_status",   "Not loaded"),
             ("Structures:", "_struct_status", "Not loaded"),
+            ("PTV:",        "_ptv_status",    "Not selected"),
+            ("Dose:",       "_dose_status",   "Not loaded"),
         )
         for r, (caption, attr, default_text) in enumerate(rows):
             cap = QLabel(caption)
@@ -100,6 +132,8 @@ class HomePanel(BasePanel):
             ("Load RTSTRUCT…", self._load_rtstruct),
         ):
             b = QPushButton(text)
+            if text == "Load CT…":
+                b.setObjectName("primaryButton")
             b.clicked.connect(slot)
             actions.addWidget(b, 1)
         root.addLayout(actions)
@@ -110,9 +144,24 @@ class HomePanel(BasePanel):
 
     def refresh_status(self):
         """Re-read state from the CT panel and recents store, repaint labels."""
+        import theme
+
         ct = self.app.ct_panel
-        loaded_style = "color: green;"
-        empty_style = "color: gray;"
+        c = theme.current_colors()
+        loaded_style = f"color: {c['ready']}; font-weight: 600;"
+        empty_style = f"color: {c['muted']};"
+
+        # Tab readiness indicators track the same state — keep them in sync.
+        if hasattr(self.app, "update_workflow_status"):
+            self.app.update_workflow_status()
+
+        ptv = getattr(ct, "ptv_name", None)
+        if ptv and ptv in getattr(ct, "structures", {}):
+            self._ptv_status.setText(ptv)
+            self._ptv_status.setStyleSheet(loaded_style)
+        else:
+            self._ptv_status.setText("Not selected")
+            self._ptv_status.setStyleSheet(empty_style)
 
         if ct.image:
             d = ct.image.GetDimensions()
@@ -153,6 +202,41 @@ class HomePanel(BasePanel):
                     btn.setVisible(True)
                 else:
                     btn.setVisible(False)
+
+    def update_stepper(self, state):
+        """Repaint the workflow chips: green = done, blue = current step,
+        muted = upcoming. Called by MainWindow.update_workflow_status."""
+        if not hasattr(self, "_step_chips"):
+            return
+        import theme
+
+        c = theme.current_colors()
+        base = (
+            "padding: 3px 10px; border-radius: 10px; font-size: 12px;"
+            " font-weight: 600; border: 1px solid"
+        )
+        current_marked = False
+        for key, label, chip in self._step_chips:
+            done = bool(state.get(key))
+            if done:
+                chip.setText(f"✓ {label}")
+                chip.setStyleSheet(
+                    f"{base} {c['ready']}; color: {c['ready']};"
+                    " background: transparent;"
+                )
+            elif not current_marked:
+                current_marked = True
+                chip.setText(label)
+                chip.setStyleSheet(
+                    f"{base} {c['accent_hi']}; color: white;"
+                    f" background: {c['accent']};"
+                )
+            else:
+                chip.setText(label)
+                chip.setStyleSheet(
+                    f"{base} {c['border']}; color: {c['muted']};"
+                    " background: transparent;"
+                )
 
     def _make_recent_handler(self, category, btn):
         def _handler():

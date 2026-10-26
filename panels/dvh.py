@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QSplitter,
     QTabWidget,
@@ -60,6 +61,8 @@ from panels.base import BasePanel, NoScrollDoubleSpinBox, NoScrollSpinBox
 
 DOSE_THRESHOLD_GY = 0.01    # ignore bins below this in plots (suppresses noise)
 
+# UHDR (FLASH) zone marker — a modest green, since being inside it is good.
+UHDR_GREEN = "#2e8b57"      # sea green
 # Amber, readable on both light and dark table backgrounds.
 _COVERAGE_WARN_COLOR = QColor(200, 120, 0)
 _COVERAGE_TIP = ("Part of this structure lies outside the dose grid; this row "
@@ -76,9 +79,8 @@ class DVHPanel(BasePanel):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # ── Left sidebar (controls) ───────────────────────────────────
+        # ── Options sidebar (controls; placed on the right below) ─────
         sb_widget = QWidget()
-        sb_widget.setFixedWidth(260)
         sb = QVBoxLayout(sb_widget)
         sb.setContentsMargins(8, 8, 8, 8)
 
@@ -137,21 +139,6 @@ class DVHPanel(BasePanel):
         drvh_vbox.setContentsMargins(8, 8, 8, 8)
         drvh_vbox.setSpacing(4)
 
-        # Machine preset selector
-        _PRESETS = [
-            ("TrueBeam 9 MeV FLASH",  180.0, 3.2),
-            ("TrueBeam 6 MeV FLASH",  180.0, 3.2),
-            ("TrueBeam 12 MeV",       120.0, 3.2),
-            ("TrueBeam 16 MeV",        90.0, 3.2),
-            ("Custom",                  None, None),
-        ]
-        self._machine_presets = _PRESETS
-        self._preset_combo = QComboBox()
-        for label, *_ in _PRESETS:
-            self._preset_combo.addItem(label)
-        self._preset_combo.currentIndexChanged.connect(self._on_machine_preset_changed)
-        drvh_vbox.addWidget(self._preset_combo)
-
         drvh_form_widget = QWidget()
         drvh_form = QFormLayout(drvh_form_widget)
         drvh_form.setContentsMargins(0, 0, 0, 0)
@@ -198,10 +185,6 @@ class DVHPanel(BasePanel):
         drvh_form.addRow(self._drvh_status_lbl)
 
         sb.addWidget(drvh_box)
-        # Lock PRF + τ spinners for the initial non-Custom preset.
-        self._on_machine_preset_changed(0)
-
-        root.addWidget(sb_widget)
 
         # ── Right: tabbed DVH / DRVH views ───────────────────────────
         self._right_tabs = QTabWidget()
@@ -269,7 +252,19 @@ class DVHPanel(BasePanel):
         drvh_tab_layout.addWidget(drvh_splitter)
         self._right_tabs.addTab(drvh_tab, "DRVH")
 
-        root.addWidget(self._right_tabs, 1)
+        # Scroll wrapper so the sidebar can be narrowed freely by the splitter.
+        sb_scroll = QScrollArea()
+        sb_scroll.setWidget(sb_widget)
+        sb_scroll.setWidgetResizable(True)
+        sb_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+        # Draggable split; sidebar sits on the right and shares its width
+        # with every other tab.
+        root.addWidget(
+            self._make_sidebar_splitter(
+                self._right_tabs, sb_scroll, sidebar_side="right"
+            )
+        )
 
         # State
         self._dvhs = {}              # name → dict(dose, volume_pct, volume_cc, stats…)
@@ -289,6 +284,21 @@ class DVHPanel(BasePanel):
         super().showEvent(event)
         self._populate_structure_list()
         self._recompute_all()
+
+    # ── Public hook (called by the CT panel when dose / structures load) ──
+
+    def load_from_ct(self):
+        """Pull the CT panel's current dose + structures in and compute the
+        DVHs right away, so this tab holds a finished plan review before the
+        user ever opens it.
+
+        Called by ``CTViewerPanel._on_load_rtdose_path`` (which is also the
+        Monte-Carlo auto-load path) — the DVH tab therefore no longer needs a
+        visit or a manual Refresh to pick a new dose grid up.
+        """
+        self._populate_structure_list()
+        self._recompute_all()
+        return bool(self._dvhs)
 
     # ── Structure list ───────────────────────────────────────────────
 
@@ -326,21 +336,6 @@ class DVHPanel(BasePanel):
             for i in range(self.struct_list.count())
             if self.struct_list.item(i).checkState() == Qt.Checked
         ]
-
-    # ── Machine preset ────────────────────────────────────────────────
-
-    def _on_machine_preset_changed(self, index):
-        _, prf, tau = self._machine_presets[index]
-        is_custom = prf is None
-        if not is_custom:
-            self._prf_spin.blockSignals(True)
-            self._pulse_us_spin.blockSignals(True)
-            self._prf_spin.setValue(prf)
-            self._pulse_us_spin.setValue(tau)
-            self._prf_spin.blockSignals(False)
-            self._pulse_us_spin.blockSignals(False)
-        self._prf_spin.setEnabled(is_custom)
-        self._pulse_us_spin.setEnabled(is_custom)
 
     # ── DVH computation (mask-based, on the *scaled* dose) ──────────
 
@@ -702,11 +697,12 @@ class DVHPanel(BasePanel):
             self._drvh_plot_data.append({"name": name, "x_disp": xs, "y": ys, "color": d["color"]})
 
         if names:
-            ax.axvline(uhdr, color="red", linestyle="--", linewidth=1.2,
+            # UHDR region is the *desirable* FLASH zone — modest green.
+            ax.axvline(uhdr, color=UHDR_GREEN, linestyle="--", linewidth=1.2,
                        label=f"UHDR ({uhdr:.0f} Gy/s)")
             x_max = ax.get_xlim()[1]
             if x_max > uhdr:
-                ax.axvspan(uhdr, x_max, alpha=0.12, color="red")
+                ax.axvspan(uhdr, x_max, alpha=0.14, color=UHDR_GREEN)
 
         ax.set_xlabel("Dose Rate (Gy/s)")
         ax.set_ylabel("Volume (%)")

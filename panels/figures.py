@@ -10,6 +10,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.backends.backend_pdf import PdfPages
 
+# Shared with panels/dvh.py — UHDR (FLASH) zone marker colour.
+UHDR_GREEN = "#2e8b57"
+
 # --------------------------------------------------------------------------
 # Publication rcParams — applied locally so they don't bleed into the
 # interactive DVH plot that lives inside the Qt canvas.
@@ -114,11 +117,12 @@ def _build_drvh_figure(drvhs, drvh_plot_data, uhdr_threshold=40.0, title=""):
         ax_dr.plot(xs, ys, color=color, label=label)
 
     if drvh_plot_data:
-        ax_dr.axvline(uhdr_threshold, color="red", linestyle="--",
+        # Matches the interactive DRVH plot: the UHDR zone is shaded green.
+        ax_dr.axvline(uhdr_threshold, color=UHDR_GREEN, linestyle="--",
                       linewidth=1.2, label=f"UHDR ({uhdr_threshold:.0f} Gy/s)")
         xlim = ax_dr.get_xlim()
         if xlim[1] > uhdr_threshold:
-            ax_dr.axvspan(uhdr_threshold, xlim[1], alpha=0.12, color="red")
+            ax_dr.axvspan(uhdr_threshold, xlim[1], alpha=0.14, color=UHDR_GREEN)
 
     ax_dr.set_xlabel("Dose Rate (Gy/s)")
     ax_dr.set_ylabel("Volume (%)")
