@@ -26,6 +26,7 @@ from panels import (
     MonteCarloPanel,
 )
 from panels.ct_viewer import PRESET_KEYS, WINDOWING_PRESETS
+import icons
 import session as _session
 import theme
 from utils import RecentFilesManager
@@ -109,6 +110,7 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._build_menubar()
         self.update_workflow_status()
+        icons.apply_window_icons(self)
 
     def _build_ui(self):
         self.tabs = CenteredTabs()
@@ -221,6 +223,7 @@ class MainWindow(QMainWindow):
         going_light = theme.current_mode() == "dark"
         btn.setText("Light" if going_light else "Dark")
         btn.setToolTip(f"Switch to {'light' if going_light else 'dark'} mode (Ctrl+D)")
+        icons.apply_theme_button_icon(btn)
 
     def _on_toggle_theme(self):
         mode = theme.toggle_theme(QApplication.instance())
@@ -231,9 +234,12 @@ class MainWindow(QMainWindow):
             panel = getattr(self, attr, None)
             if panel is not None and hasattr(panel, "on_theme_changed"):
                 panel.on_theme_changed()
+        icons.apply_window_icons(self)
         for tl in QApplication.topLevelWidgets():
-            if tl is not self and hasattr(tl, "on_theme_changed"):
-                tl.on_theme_changed()
+            if tl is not self:
+                if hasattr(tl, "on_theme_changed"):
+                    tl.on_theme_changed()
+                icons.apply_dialog_icons(tl)
         self.statusBar().showMessage(f"{'Light' if mode == 'light' else 'Dark'} mode")
 
     def update_workflow_status(self):
