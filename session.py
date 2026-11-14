@@ -26,6 +26,17 @@ _ANCHOR_LABELS = {
     "dvh_stat": "Structure DVH stat",
 }
 
+_DOSE_DISPLAY_ALIASES = {
+    "Color wash": "Color Wash",
+    "Isodose contours": "Isodose Lines",
+    "Dose Rate – Wash": "Dose Rate (Wash)",
+    "Dose Rate - Wash": "Dose Rate (Wash)",
+    "Dose Rate – Isodose": "Dose Rate (Isodose)",
+    "Dose Rate - Isodose": "Dose Rate (Isodose)",
+}
+
+_NONE_ALIASES = {"(none)": "(None)"}
+
 
 def _to_python(obj):
     """Recursively convert numpy scalars and arrays to native Python types."""
@@ -335,9 +346,9 @@ def _restore_study(path, app) -> None:
         missing.append(f"CT: {ct_path}")
 
     for key, label, loader_name in (
-        ("rtstruct", "RTStruct", "_on_load_rtstruct_path"),
-        ("nifti_seg", "NIfTI seg", "_on_load_nifti_seg_path"),
-        ("rtdose", "RTDose", "_on_load_rtdose_path"),
+        ("rtstruct", "Structure Set", "_on_load_rtstruct_path"),
+        ("nifti_seg", "Segmentation", "_on_load_nifti_seg_path"),
+        ("rtdose", "RT Dose", "_on_load_rtdose_path"),
     ):
         p = files.get(key)
         if not p:
@@ -508,11 +519,17 @@ def _apply_dose_state(ct, d: dict) -> None:
             _set(ct.dose_scale_spin, "setValue", target_scale)
     _set(ct.isodose_width_slider, "setValue", d.get("isodose_width"))
     _set(ct.isodose_smooth_slider, "setValue", d.get("isodose_smooth"))
-    _set(ct.isodose_body_combo, "setCurrentText", d.get("isodose_body"))
+    body = d.get("isodose_body")
+    _set(ct.isodose_body_combo, "setCurrentText", _NONE_ALIASES.get(body, body))
     if d.get("isodose_levels") is not None:
         ct.isodose_levels_edit.setText(d["isodose_levels"])
         ct._on_isodose_levels_changed()
-    _set(ct.dose_display_combo, "setCurrentText", d.get("display"))
+    disp = d.get("display")
+    _set(
+        ct.dose_display_combo,
+        "setCurrentText",
+        _DOSE_DISPLAY_ALIASES.get(disp, disp),
+    )
 
 
 def _apply_normalization_state(ct, d: dict) -> None:
@@ -524,7 +541,8 @@ def _apply_normalization_state(ct, d: dict) -> None:
         d.get("anchor_mode", "centroid"), "Structure centroid"
     )
     _set(ct.ref_anchor_combo, "setCurrentText", anchor_text)
-    _set(ct.ref_structure_combo, "setCurrentText", d.get("structure"))
+    struct = d.get("structure")
+    _set(ct.ref_structure_combo, "setCurrentText", _NONE_ALIASES.get(struct, struct))
     _set(ct.ref_dvh_stat_combo, "setCurrentText", d.get("dvh_stat"))
     _set(ct.ref_point_radius_spin, "setValue", d.get("roi_radius_mm"))
 

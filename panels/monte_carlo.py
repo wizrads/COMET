@@ -64,7 +64,7 @@ def _muted(text: str = "") -> QLabel:
 class MonteCarloPanel(BasePanel):
     """Run TOPAS simulations and stream stdout to a console widget."""
 
-    title = "MC"
+    title = "Monte Carlo"
 
     _console_sig = Signal(str)
     _sim_done_sig = Signal(int)
@@ -168,22 +168,24 @@ class MonteCarloPanel(BasePanel):
         sb.setSpacing(6)
 
         exe_row = QHBoxLayout()
-        exe_row.addWidget(QLabel("TOPAS executable"))
+        exe_row.addWidget(QLabel("TOPAS Executable"))
         exe_row.addStretch()
         self._btn_topas = QPushButton("Select…")
         self._btn_topas.setMaximumWidth(90)
         self._btn_topas.clicked.connect(self._on_select_topas)
         exe_row.addWidget(self._btn_topas)
         sb.addLayout(exe_row)
-        self._lbl_topas = _muted("None selected")
+        self._lbl_topas = _muted("Not configured")
         sb.addWidget(self._lbl_topas)
 
-        # 1 · TOPAS template
-        _, s1 = self._collapsible_section("1 · TOPAS Template", sb, expanded=True)
-        s1.addWidget(_muted("Read-only — each run writes a new file next to the template."))
+        # Beam source / TOPAS template
+        _, s1 = self._collapsible_section("Beam Source", sb, expanded=True)
+        s1.addWidget(
+            _muted("Templates are read-only; each run writes a new file next to the source.")
+        )
 
-        self._rb_phsp_mode = QRadioButton("Template + phase space source")
-        self._rb_param_mode = QRadioButton("Self-contained parameter file")
+        self._rb_phsp_mode = QRadioButton("Template + Phase Space")
+        self._rb_param_mode = QRadioButton("Parameter File")
         self._beam_source_group = QButtonGroup(self)
         self._beam_source_group.addButton(self._rb_param_mode, 0)
         self._beam_source_group.addButton(self._rb_phsp_mode, 1)
@@ -222,11 +224,12 @@ class MonteCarloPanel(BasePanel):
         self._btn_edit_param.clicked.connect(self._on_edit_param)
         s1.addWidget(self._btn_edit_param)
 
-        # 2 · Phase space
+        # Phase space
         self._phsp_section_body, s2 = self._collapsible_section(
-            "2 · Phase Space", sb, expanded=True
+            "Phase Space", sb, expanded=True
         )
-        self._btn_phsp = QPushButton("Load Phase Space (.phsp)…")
+        self._btn_phsp = QPushButton("Load Phase Space…")
+        self._btn_phsp.setToolTip("Select a TOPAS phase space source file (.phsp).")
         self._btn_phsp.clicked.connect(self._on_select_phsp)
         s2.addWidget(self._btn_phsp)
         self._lbl_phsp = _muted("None selected")
@@ -249,8 +252,8 @@ class MonteCarloPanel(BasePanel):
         self._sync_histories_ui()
         self._cb_histories.currentIndexChanged.connect(self._on_histories_changed)
 
-        # 3 · Aperture
-        _, s3 = self._collapsible_section("3 · Aperture", sb, expanded=True)
+        # Aperture
+        _, s3 = self._collapsible_section("Aperture", sb, expanded=True)
         lib_row = QHBoxLayout()
         lib_row.addWidget(QLabel("Library:"))
         lib_row.addStretch()
@@ -266,7 +269,8 @@ class MonteCarloPanel(BasePanel):
         self._cb_premade.currentIndexChanged.connect(self._on_premade_changed)
         s3.addWidget(self._cb_premade)
 
-        self._btn_load_ec = QPushButton("Load .ap File…")
+        self._btn_load_ec = QPushButton("Load Aperture…")
+        self._btn_load_ec.setToolTip("Load a TOPAS aperture file (.ap).")
         self._btn_load_ec.clicked.connect(self._on_load_ec)
         s3.addWidget(self._btn_load_ec)
 
@@ -275,9 +279,9 @@ class MonteCarloPanel(BasePanel):
         self._lbl_ap_dir = _muted("")
         s3.addWidget(self._lbl_ap_dir)
 
-        # 4 · Patient position (optional)
-        _, s4 = self._collapsible_section("4 · Patient Position (optional)", sb)
-        self._apply_pos_cb = QCheckBox("Override template patient position")
+        # Patient alignment
+        _, s4 = self._collapsible_section("Patient Alignment", sb)
+        self._apply_pos_cb = QCheckBox("Override patient position")
         self._apply_pos_cb.setChecked(bool(self._cfg.get("apply_position", False)))
         self._apply_pos_cb.setToolTip(
             "Off: keep Ge/Patient/Trans* from the template.\n"
@@ -311,10 +315,8 @@ class MonteCarloPanel(BasePanel):
         self._lbl_pos_state = _muted("")
         s4.addWidget(self._lbl_pos_state)
 
-        # 5 · Preview geometry
-        _, s5 = self._collapsible_section(
-            "5 · Preview Geometry (optional)", sb, expanded=True
-        )
+        # Geometry preview
+        _, s5 = self._collapsible_section("Geometry Preview", sb, expanded=True)
         self._btn_preview = QPushButton("Preview Geometry (Qt)")
         self._btn_preview.setToolTip(
             "Launch TOPAS Qt OpenGL viewer (20 histories) to inspect beam and aperture."
@@ -322,9 +324,9 @@ class MonteCarloPanel(BasePanel):
         self._btn_preview.clicked.connect(self._on_preview_geometry)
         s5.addWidget(self._btn_preview)
 
-        # 6 · Run
-        _, s6 = self._collapsible_section("6 · Run", sb, expanded=True)
-        self._btn_run = QPushButton("Run TOPAS")
+        # Simulation
+        _, s6 = self._collapsible_section("Simulation", sb, expanded=True)
+        self._btn_run = QPushButton("Run Simulation")
         self._btn_run.setObjectName("primaryButton")
         self._btn_run.clicked.connect(self._on_run_mc)
         s6.addWidget(self._btn_run)
@@ -458,11 +460,11 @@ class MonteCarloPanel(BasePanel):
         self._cb_premade.blockSignals(True)
         self._cb_premade.clear()
         if files:
-            self._cb_premade.addItem(f"— {len(files)} aperture(s) found —")
+            self._cb_premade.addItem(f"({len(files)} aperture{'s' if len(files) != 1 else ''} available)")
             for f in files:
                 self._cb_premade.addItem(Path(f).stem.replace("_", " "))
         else:
-            self._cb_premade.addItem("— no .ap files in folder —")
+            self._cb_premade.addItem("(No apertures in folder)")
         self._cb_premade.setEnabled(bool(files))
         self._cb_premade.setCurrentIndex(0)
         self._cb_premade.blockSignals(False)
@@ -635,15 +637,15 @@ class MonteCarloPanel(BasePanel):
 
         if hasattr(self, "_lbl_run_state"):
             if running:
-                msg = "TOPAS is running…"
+                msg = "Simulation running…"
             elif not target or not os.path.exists(target):
-                msg = "Load a TOPAS template in step 1."
+                msg = "Load a TOPAS template or parameter file."
             elif self.beam_source_mode == "phsp" and not (
                 self.phsp_file and os.path.exists(self.phsp_file)
             ):
-                msg = "Load a phase space file in step 2."
+                msg = "Load a phase space file (.phsp)."
             else:
-                msg = f"Ready — run file will be written next to {Path(target).name}."
+                msg = f"Ready — run file written next to {Path(target).name}."
             self._lbl_run_state.setText(msg)
 
     # ── Aperture hand-off & validation ───────────────────────────────────
@@ -736,7 +738,7 @@ class MonteCarloPanel(BasePanel):
         source = self._active_param_path()
         if not source or not os.path.exists(source):
             QMessageBox.warning(
-                self, "Template Required", "Load a TOPAS template (step 1) first."
+                self, "Template Required", "Load a TOPAS template or parameter file first."
             )
             return None
         try:
@@ -748,7 +750,7 @@ class MonteCarloPanel(BasePanel):
         if self.beam_source_mode == "phsp":
             if not self.phsp_file or not os.path.exists(self.phsp_file):
                 QMessageBox.warning(
-                    self, "Phase Space Required", "Load a phase space file (step 2) first."
+                    self, "Phase Space Required", "Load a phase space file (.phsp) first."
                 )
                 return None
             phsp_stem = os.path.splitext(os.path.abspath(self.phsp_file))[0]
@@ -794,7 +796,7 @@ class MonteCarloPanel(BasePanel):
                         content, f"s:Ge/{name}/FileFormat", '"XYCoordinates"'
                     )
                 self._console_sig.emit(
-                    f"  [Aperture] {Path(self.aperture_file).name} -> {', '.join(names)}\n"
+                    f"  [Aperture] {Path(self.aperture_file).name} → {', '.join(names)}\n"
                 )
             else:
                 self._console_sig.emit(
@@ -912,7 +914,7 @@ class MonteCarloPanel(BasePanel):
             reason = "reoriented" if not is_identity else "NIfTI"
             try:
                 self._console_sig.emit(
-                    f"  [CT] exporting {reason} CT as DICOM -> {dicom_dir}/\n"
+                    f"  [CT] exporting {reason} CT as DICOM → {dicom_dir}/\n"
                 )
                 from utils import save_dicom
 
@@ -1053,7 +1055,7 @@ class MonteCarloPanel(BasePanel):
         self._console_sig.emit(
             f"--- Preview Launched (PID {self.preview_process.pid}) ---\n"
             f"Preview file: {preview_path}\n"
-            "Close via 'exit' in the TOPAS command prompt or File -> Quit.\n\n"
+            "Close via 'exit' in the TOPAS command prompt or File → Quit.\n\n"
         )
 
     def _on_stop_mc(self):
@@ -1109,7 +1111,7 @@ class MonteCarloPanel(BasePanel):
                 self._console_sig.emit(
                     "Output files:\n"
                     + "\n".join(f"  {p}" for p in other)
-                    + "\n(No DICOM dose found — convert or load manually via CT -> Data.)\n"
+                    + "\n(No DICOM RT Dose found — load manually via CT → Data.)\n"
                 )
             return
 
@@ -1117,7 +1119,7 @@ class MonteCarloPanel(BasePanel):
         reply = QMessageBox.question(
             self,
             "Simulation Complete",
-            "Load the simulated dose into the CT viewer to review the plan?\n\n"
+            "Load the simulated RT Dose into the CT viewer to review the plan?\n\n"
             f"{Path(dose_path).name}",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.Yes,
@@ -1125,7 +1127,7 @@ class MonteCarloPanel(BasePanel):
         if reply != QMessageBox.Yes:
             self._console_sig.emit(
                 f"Dose output ready: {dose_path}\n"
-                "(Load later via CT tab -> Data -> Load RTDose.)\n"
+                "(Load later via CT → Data → Load RT Dose…)\n"
             )
             return
 
@@ -1135,13 +1137,13 @@ class MonteCarloPanel(BasePanel):
             ct._on_load_rtdose_path(dose_path)
         except Exception as exc:
             QMessageBox.critical(
-                self, "Dose Load Failed", f"Could not load dose:\n{exc}"
+                self, "RT Dose Load Failed", f"Could not load RT Dose:\n{exc}"
             )
             return
 
         self.app.recents.add("dose", dose_path)
         try:
-            ct.dose_display_combo.setCurrentText("Color wash")
+            ct.dose_display_combo.setCurrentText("Color Wash")
         except Exception:
             pass
         ct.open_section("dose")
@@ -1149,5 +1151,5 @@ class MonteCarloPanel(BasePanel):
         if hasattr(self.app, "home_panel"):
             self.app.home_panel.refresh_status()
         self.app.statusBar().showMessage(
-            "Dose loaded into CT and DVH tabs — set normalization in Dose, then review DVH."
+            "RT Dose loaded into CT and DVH — normalize in Dose, then review DVH"
         )

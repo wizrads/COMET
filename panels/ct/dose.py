@@ -92,11 +92,14 @@ class DoseMixin:
     ]
 
     def _build_dose_section(self, dv):
-        dv.addWidget(QLabel("Dose display"))
+        dv.addWidget(QLabel("Display Mode"))
         self.dose_display_combo = QComboBox()
         self.dose_display_combo.addItems([
-            "Off", "Color wash", "Isodose contours",
-            "Dose Rate – Wash", "Dose Rate – Isodose",
+            "Off",
+            "Color Wash",
+            "Isodose Lines",
+            "Dose Rate (Wash)",
+            "Dose Rate (Isodose)",
         ])
         self.dose_display_combo.currentIndexChanged.connect(
             self._on_dose_display_changed
@@ -104,6 +107,7 @@ class DoseMixin:
         dv.addWidget(self.dose_display_combo)
 
         self.dose_opacity_slider = self._make_slider(0, 100, 40)
+        self.dose_opacity_slider.setToolTip("2D dose wash overlay opacity (%).")
         self.dose_opacity_slider.valueChanged.connect(self._on_dose_opacity_changed)
         dv.addLayout(self._labeled_slider("Opacity %:", self.dose_opacity_slider))
 
@@ -123,18 +127,18 @@ class DoseMixin:
         dv.addWidget(self._isodose_label)
         self.isodose_levels_edit = QLineEdit("20, 50, 80, 95, 100, 110")
         self.isodose_levels_edit.setToolTip(
-            "Comma-separated isodose levels as percentages, e.g. '20, 50, 80, 95, 100, 110'."
+            "Comma-separated isodose levels as percentages, e.g. 20, 50, 80, 95, 100, 110."
         )
         self.isodose_levels_edit.editingFinished.connect(
             self._on_isodose_levels_changed
         )
         dv.addWidget(self.isodose_levels_edit)
 
-        dv.addWidget(QLabel("Clip to body"))
+        dv.addWidget(QLabel("Clip to Structure"))
         self.isodose_body_combo = QComboBox()
-        self.isodose_body_combo.addItem("(none)")
+        self.isodose_body_combo.addItem("(None)")
         self.isodose_body_combo.setToolTip(
-            "Limit isodose contours to inside the selected structure."
+            "Restrict isodose lines to the interior of the selected structure."
         )
         self.isodose_body_combo.currentIndexChanged.connect(
             self._on_isodose_body_changed
@@ -147,41 +151,51 @@ class DoseMixin:
 
         self.isodose_smooth_slider = self._make_slider(0, 50, 10)
         self.isodose_smooth_slider.setToolTip(
-            "Gaussian smoothing applied to the dose slab before contouring."
+            "Gaussian smoothing applied to the dose slice before isodose contouring."
         )
         self.isodose_smooth_slider.valueChanged.connect(
             self._on_isodose_smooth_changed
         )
-        dv.addLayout(self._labeled_slider("Smoothness:", self.isodose_smooth_slider))
+        dv.addLayout(self._labeled_slider("Smoothing:", self.isodose_smooth_slider))
 
         dv.addWidget(self._separator())
-        self.dose_3d_cb = QCheckBox("Show dose in 3D view")
+        self.dose_3d_cb = QCheckBox("Show 3D dose volume")
         self.dose_3d_cb.setChecked(True)
         self.dose_3d_cb.setToolTip(
-            "Volume-render the dose cloud on top of the CT in the 3D viewport."
+            "Volume-render the dose distribution in the 3D viewport."
         )
         self.dose_3d_cb.toggled.connect(self._on_dose_3d_toggled)
         dv.addWidget(self.dose_3d_cb)
 
         self.dose_3d_opacity_slider = self._make_slider(0, 100, 45)
-        self.dose_3d_opacity_slider.setToolTip("Overall opacity of the 3D dose cloud.")
+        self.dose_3d_opacity_slider.setToolTip("Overall opacity of the 3D dose volume (%).")
         self.dose_3d_opacity_slider.valueChanged.connect(
             self._on_dose_3d_opacity_changed
         )
         dv.addLayout(
-            self._labeled_slider("3D dose %:", self.dose_3d_opacity_slider)
+            self._labeled_slider("3D opacity:", self.dose_3d_opacity_slider)
         )
 
         self.dose_3d_floor_slider = self._make_slider(1, 90, 20)
         self.dose_3d_floor_slider.setToolTip(
-            "Lower display threshold as a % of the dose maximum."
+            "Lower display threshold (% of reference maximum) for 3D dose rendering."
         )
         self.dose_3d_floor_slider.valueChanged.connect(
             self._on_dose_3d_floor_changed
         )
         dv.addLayout(
-            self._labeled_slider("3D threshold %:", self.dose_3d_floor_slider)
+            self._labeled_slider("Threshold:", self.dose_3d_floor_slider)
         )
+
+    def _refresh_isodose_label(self):
+        if not hasattr(self, "_isodose_label"):
+            return
+        if self._dose_display_mode() == "dose_rate_iso":
+            self._isodose_label.setText("Dose Rate Levels (Gy/s)")
+        elif self._is_dose_normalized():
+            self._isodose_label.setText("Isodose Levels (% of Rx)")
+        else:
+            self._isodose_label.setText("Isodose Levels (% of max)")
 
     def _sync_dvh_panel(self, force=False):
         """Recompute the DVH tab from the current dose + structures."""
@@ -620,7 +634,7 @@ class DoseMixin:
 
         if is_dr_iso:
             level_list = self._isodose_dr_levels
-            header_txt = "Dose rate (Gy/s)"
+            header_txt = "Dose Rate (Gy/s)"
             basis = 1.0
         else:
             level_list = self._isodose_levels
@@ -631,6 +645,7 @@ class DoseMixin:
                 basis = float(self._max_dose)
                 basis_label = "max"
             header_txt = f"Isodose (% {basis_label})"
+        self._refresh_isodose_label()
 
         for view_name, actors in list(self.isodose_actors.items()):
             ren = ren_map.get(view_name)
@@ -785,24 +800,23 @@ class DoseMixin:
 
         if hasattr(self, "_dose_scale_lbl"):
             self._dose_scale_lbl.setText(
-                "Dose Scale (×) -> DR (Gy/s)" if is_dose_rate else "Dose Scale (×)"
+                "Dose Scale (×, Gy/s)" if is_dose_rate else "Dose Scale (×)"
             )
         if hasattr(self, "_isodose_label"):
+            self._refresh_isodose_label()
             if mode == "dose_rate_iso":
-                self._isodose_label.setText("DR Isodose Levels (Gy/s)")
                 self.isodose_levels_edit.setText(
                     ", ".join(f"{v:g}" for v, _ in self._isodose_dr_levels)
                 )
                 self.isodose_levels_edit.setToolTip(
-                    "Absolute dose rate levels in Gy/s (40 Gy/s = FLASH threshold)."
+                    "Absolute dose rate levels in Gy/s (40 Gy/s = UHDR threshold)."
                 )
             else:
-                self._isodose_label.setText("Isodose Levels (% of max)")
                 self.isodose_levels_edit.setText(
                     ", ".join(f"{v * 100:g}" for v, _ in self._isodose_levels)
                 )
                 self.isodose_levels_edit.setToolTip(
-                    "Comma-separated isodose levels as percentages, e.g. '20, 50, 80, 95, 100, 110'."
+                    "Comma-separated isodose levels as percentages, e.g. 20, 50, 80, 95, 100, 110."
                 )
 
         wash = bool(mode in ("wash", "dose_rate_wash"))
@@ -907,7 +921,11 @@ class DoseMixin:
 
     def _on_isodose_body_changed(self, _idx):
         name = self.isodose_body_combo.currentText()
-        mask_vtk = None if name == "(none)" else self.structures.get(name, {}).get("vtk_mask")
+        mask_vtk = (
+            None
+            if not name or name.startswith("(")
+            else self.structures.get(name, {}).get("vtk_mask")
+        )
         if mask_vtk is None:
             self._isodose_body_name = None
             self._isodose_body_reslices = {}
@@ -935,7 +953,7 @@ class DoseMixin:
         current = self.isodose_body_combo.currentText()
         self.isodose_body_combo.blockSignals(True)
         self.isodose_body_combo.clear()
-        self.isodose_body_combo.addItem("(none)")
+        self.isodose_body_combo.addItem("(None)")
         for name in self.structures:
             self.isodose_body_combo.addItem(name)
         idx = self.isodose_body_combo.findText(current)

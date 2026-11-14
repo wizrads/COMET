@@ -340,14 +340,16 @@ class InteractionMixin:
                 utils.save_nifti(
                     self.image, self.F, self.G, self.N, "reoriented_scan.nii.gz"
                 )
-                self.app.statusBar().showMessage("Saved: reoriented_scan.nii.gz")
+                self.app.statusBar().showMessage(
+                    "Exported CT (NIfTI): reoriented_scan.nii.gz"
+                )
         elif key == "d":
             if self.image:
                 utils.save_dicom(
                     self.image, self.F, self.G, self.N, "dicom_export", self.reader,
                     dicom_series_path=self.dicom_series_path,
                 )
-                self.app.statusBar().showMessage("Saved: dicom_export/")
+                self.app.statusBar().showMessage("Exported CT (DICOM): dicom_export/")
         elif key == "Escape" and (
             self._contour_stroke is not None
             or (

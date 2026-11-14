@@ -62,12 +62,12 @@ class HomePanel(BasePanel):
         stepper.addStretch()
         self._step_chips = []
         steps = (
-            ("1", "Load CT",        "ct"),
-            ("2", "Contours + PTV", "ptv"),
-            ("3", "Collimator BEV", "bev"),
-            ("4", "Monte Carlo",    "dose"),
-            ("5", "Normalize",      "norm"),
-            ("6", "DVH Review",     "dvh"),
+            ("1", "Load CT",          "ct"),
+            ("2", "Structures & PTV", "ptv"),
+            ("3", "Collimator (BEV)", "bev"),
+            ("4", "Monte Carlo",      "dose"),
+            ("5", "Normalize Dose",   "norm"),
+            ("6", "DVH Evaluation",   "dvh"),
         )
         for i, (num, label, key) in enumerate(steps):
             if i:
@@ -90,10 +90,10 @@ class HomePanel(BasePanel):
         sg.setVerticalSpacing(6)
 
         rows = (
-            ("CT Volume",  "_ct_status",     "Not loaded"),
-            ("Structures", "_struct_status", "Not loaded"),
-            ("PTV",        "_ptv_status",    "Not selected"),
-            ("Dose",       "_dose_status",   "Not loaded"),
+            ("CT Volume",    "_ct_status",     "Not loaded"),
+            ("Structures",   "_struct_status", "Not loaded"),
+            ("Target (PTV)", "_ptv_status",    "Not selected"),
+            ("RT Dose",      "_dose_status",   "Not loaded"),
         )
         for r, (caption, attr, default_text) in enumerate(rows):
             cap = QLabel(caption)
@@ -115,9 +115,9 @@ class HomePanel(BasePanel):
         self._recent_btn_lists = {}
         self._recent_empty_labels = {}
         recent_columns = (
-            ("ct",       "CT Data"),
-            ("dose",     "Dose Files"),
-            ("rtstruct", "RT Structs"),
+            ("ct",       "CT Volumes"),
+            ("rtstruct", "Structure Sets"),
+            ("dose",     "RT Dose"),
         )
         for category, label in recent_columns:
             col = QVBoxLayout()
@@ -152,11 +152,11 @@ class HomePanel(BasePanel):
         actions.setSpacing(8)
         self._action_btns = []
         for text, slot in (
-            ("Save Study…",    self._save_study),
-            ("Open Study…",    self._open_study),
-            ("Load CT…",       self._load_ct),
-            ("Load Dose…",     self._load_dose),
-            ("Load RTSTRUCT…", self._load_rtstruct),
+            ("Open Study…",         self._open_study),
+            ("Save Study",          self._save_study),
+            ("Load CT…",            self._load_ct),
+            ("Load Structure Set…", self._load_rtstruct),
+            ("Load RT Dose…",       self._load_dose),
         ):
             b = QPushButton(text)
             if text == "Load CT…":
@@ -197,14 +197,16 @@ class HomePanel(BasePanel):
         if ct.image:
             d = ct.image.GetDimensions()
             sp = ct.image.GetSpacing()
-            self._ct_status.setText(f"{d[0]}×{d[1]}×{d[2]} vox  ·  {sp[0]:.3f} mm")
+            self._ct_status.setText(
+                f"{d[0]} × {d[1]} × {d[2]}  ·  {sp[0]:.3f} × {sp[1]:.3f} × {sp[2]:.3f} mm"
+            )
             _set_state_object_name(self._ct_status, "statusReady")
         else:
             self._ct_status.setText("Not loaded")
             _set_state_object_name(self._ct_status, "statusEmpty")
 
         if ct.dose_image:
-            self._dose_status.setText(f"Loaded (max {format_dose_stat(ct._max_dose, 2)} Gy)")
+            self._dose_status.setText(f"Max {format_dose_stat(ct._max_dose, 2)} Gy")
             _set_state_object_name(self._dose_status, "statusReady")
         else:
             self._dose_status.setText("Not loaded")
@@ -212,7 +214,7 @@ class HomePanel(BasePanel):
 
         n = len(ct.structures)
         if n:
-            self._struct_status.setText(f"{n} structure{'s' if n != 1 else ''} loaded")
+            self._struct_status.setText(f"{n} structure{'s' if n != 1 else ''}")
             _set_state_object_name(self._struct_status, "statusReady")
         else:
             self._struct_status.setText("Not loaded")
@@ -262,7 +264,7 @@ class HomePanel(BasePanel):
                 ct._load_path(path)
                 return
             if not ct.image:
-                QMessageBox.warning(self, "No CT", "Load a CT scan first.")
+                QMessageBox.warning(self, "No CT Loaded", "Load a CT volume first.")
                 return
             self.app.navigate_to("ct")
             if category == "rtstruct":
@@ -290,17 +292,17 @@ class HomePanel(BasePanel):
         self.app.activateWindow()
         msg = QMessageBox(self)
         msg.setWindowTitle("Load CT")
-        msg.setText("DICOM folder or NIfTI file?")
-        btn_dicom = msg.addButton("DICOM Folder", QMessageBox.YesRole)
-        btn_nifti = msg.addButton("NIfTI File", QMessageBox.NoRole)
+        msg.setText("Select CT input format:")
+        btn_dicom = msg.addButton("DICOM Series…", QMessageBox.YesRole)
+        btn_nifti = msg.addButton("NIfTI Volume…", QMessageBox.NoRole)
         msg.addButton(QMessageBox.Cancel)
         msg.exec()
         path = None
         if msg.clickedButton() == btn_dicom:
-            path = QFileDialog.getExistingDirectory(self, "Select DICOM folder")
+            path = QFileDialog.getExistingDirectory(self, "Select CT DICOM Folder")
         elif msg.clickedButton() == btn_nifti:
             path, _ = QFileDialog.getOpenFileName(
-                self, "Select NIfTI file", "", "NIfTI (*.nii *.nii.gz)"
+                self, "Select CT NIfTI Volume", "", "NIfTI (*.nii *.nii.gz)"
             )
         if path:
             self.app.recents.add("ct", path)
@@ -311,7 +313,7 @@ class HomePanel(BasePanel):
         if getattr(self.app.ct_panel, "busy", False):
             return
         if not self.app.ct_panel.image:
-            QMessageBox.warning(self, "No CT", "Load a CT scan first.")
+            QMessageBox.warning(self, "No CT Loaded", "Load a CT volume first.")
             return
         self.app.navigate_to("ct")
         self.app.ct_panel._on_load_rtdose()
@@ -321,10 +323,10 @@ class HomePanel(BasePanel):
             return
         self.app.activateWindow()
         if not self.app.ct_panel.image:
-            QMessageBox.warning(self, "No CT", "Load a CT scan first.")
+            QMessageBox.warning(self, "No CT Loaded", "Load a CT volume first.")
             return
         path, _ = QFileDialog.getOpenFileName(
-            self, "Open RTStruct DICOM", "", "DICOM (*.dcm *.DCM);;All files (*)"
+            self, "Load RT Structure Set", "", "DICOM (*.dcm *.DCM);;All files (*)"
         )
         if path:
             self.app.recents.add("rtstruct", path)

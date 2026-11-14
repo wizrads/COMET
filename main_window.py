@@ -147,7 +147,7 @@ class MainWindow(QMainWindow):
         self._tab_index = {}
         for key in self._TAB_ORDER:
             panel = panels[key]
-            label = getattr(panel, "title", None) or key.upper()
+            label = self._NAV_LABELS.get(key) or getattr(panel, "title", None) or key.upper()
             self._tab_index[key] = self.tabs.addTab(panel, label)
 
     def _add_action(self, menu, label, slot, shortcut=None):
@@ -162,19 +162,19 @@ class MainWindow(QMainWindow):
         mb = self.menuBar()
         ct = self.ct_panel
 
-        file_menu = mb.addMenu("File")
-        a_open_ct = self._add_action(file_menu, "Open CT…", ct._on_load, "Ctrl+L")
+        self._file_menu = file_menu = mb.addMenu("File")
+        a_open_ct = self._add_action(file_menu, "Load CT…", ct._on_load, "Ctrl+L")
         file_menu.addSeparator()
-        a_seg = self._add_action(file_menu, "Load NIfTI Seg…", ct._on_load_nifti_seg, "Ctrl+Shift+N")
-        a_rt = self._add_action(file_menu, "Load RTStruct…", ct._on_load_rtstruct, "Ctrl+Shift+R")
-        a_dose = self._add_action(file_menu, "Load RTDose…", ct._on_load_rtdose, "Ctrl+Shift+D")
+        a_rt = self._add_action(file_menu, "Load Structure Set…", ct._on_load_rtstruct, "Ctrl+Shift+R")
+        a_seg = self._add_action(file_menu, "Load Segmentation…", ct._on_load_nifti_seg, "Ctrl+Shift+N")
+        a_dose = self._add_action(file_menu, "Load RT Dose…", ct._on_load_rtdose, "Ctrl+Shift+D")
         file_menu.addSeparator()
-        self._add_action(file_menu, "Save NIfTI", ct._on_save_nifti, "Ctrl+S")
-        self._add_action(file_menu, "Save DICOM", ct._on_save_dicom, "Ctrl+Shift+S")
+        self._add_action(file_menu, "Export CT (NIfTI)…", ct._on_save_nifti, "Ctrl+S")
+        self._add_action(file_menu, "Export CT (DICOM)…", ct._on_save_dicom, "Ctrl+Shift+S")
         file_menu.addSeparator()
+        a_study = self._add_action(file_menu, "Open Study…", self._on_open_study, "Ctrl+Shift+O")
         a_save_study = self._add_action(file_menu, "Save Study", self._on_save_study, "Ctrl+Shift+W")
         a_save_study_as = self._add_action(file_menu, "Save Study As…", self._on_save_study_as)
-        a_study = self._add_action(file_menu, "Open Study…", self._on_open_study, "Ctrl+Shift+O")
         self._add_action(file_menu, "Set Studies Folder…", self._on_set_studies_folder)
         file_menu.addSeparator()
         self._add_action(file_menu, "Quit", self.close, "Ctrl+Q")
@@ -187,7 +187,7 @@ class MainWindow(QMainWindow):
                 lambda busy: [a.setEnabled(not busy) for a in self._load_actions]
             )
 
-        view_menu = mb.addMenu("View")
+        self._view_menu = view_menu = mb.addMenu("View")
         for key, name in PRESET_KEYS.items():
             wl, ww = WINDOWING_PRESETS[name]
             self._add_action(
@@ -197,12 +197,12 @@ class MainWindow(QMainWindow):
                 key,
             )
         view_menu.addSeparator()
-        self._add_action(view_menu, "Toggle Light / Dark Mode", self._on_toggle_theme, "Ctrl+D")
+        self._add_action(view_menu, "Switch Theme", self._on_toggle_theme, "Ctrl+D")
         view_menu.addSeparator()
-        self._add_action(view_menu, "Reset Windowing", ct._on_reset_windowing, "R")
+        self._add_action(view_menu, "Reset Window/Level", ct._on_reset_windowing, "R")
         self._add_action(view_menu, "Toggle Rulers", ct._on_toggle_rulers, "T")
 
-        nav_menu = mb.addMenu("Navigate")
+        self._nav_menu = nav_menu = mb.addMenu("Navigate")
         for idx, key in enumerate(self._TAB_ORDER):
             self._add_action(
                 nav_menu,
@@ -229,6 +229,9 @@ class MainWindow(QMainWindow):
             panel = getattr(self, attr, None)
             if panel is not None and hasattr(panel, "on_theme_changed"):
                 panel.on_theme_changed()
+        for tl in QApplication.topLevelWidgets():
+            if tl is not self and hasattr(tl, "on_theme_changed"):
+                tl.on_theme_changed()
         self.statusBar().showMessage(f"{'Light' if mode == 'light' else 'Dark'} mode")
 
     def update_workflow_status(self):
@@ -260,26 +263,26 @@ class MainWindow(QMainWindow):
         }
 
         if not has_struct:
-            cc_hint = "Load contours (RTStruct / NIfTI seg) in the CT tab"
+            cc_hint = "Load a Structure Set or Segmentation in the CT tab"
         elif not has_ptv:
-            cc_hint = "Select a PTV in the CT tab (Structures section)"
+            cc_hint = "Select a Target (PTV) in the CT tab"
         else:
             cc_hint = ""
 
         readiness = {
-            "ct":  (has_ct, "Load a CT volume to complete this step"),
+            "ct":  (has_ct, "Load a CT volume to begin"),
             "cc":  (has_struct and has_ptv, cc_hint),
             "mc":  (
                 aperture_sent,
-                "Send the aperture to Monte Carlo from the Collimator tab"
+                "Send the BEV aperture to Monte Carlo from the Collimator tab"
                 if has_bev
-                else "Extract a BEV aperture in the Collimator tab, then send to Monte Carlo",
+                else "Generate a BEV aperture in the Collimator tab, then send to Monte Carlo",
             ),
             "dvh": (
                 has_dose and has_struct,
-                "Requires dose + structures"
+                "Requires RT Dose and Structures"
                 if not (has_dose or has_struct)
-                else ("Requires structures" if has_dose else "Requires a dose grid"),
+                else ("Requires Structures" if has_dose else "Requires RT Dose"),
             ),
         }
 
@@ -310,7 +313,7 @@ class MainWindow(QMainWindow):
 
     def _on_save_study(self):
         if getattr(self.ct_panel, "image", None) is None:
-            QMessageBox.information(self, "Save Study", "Load a CT scan first.")
+            QMessageBox.information(self, "No CT Loaded", "Load a CT volume first.")
             return
         if not self._current_study_path:
             self._on_save_study_as()
@@ -332,7 +335,7 @@ class MainWindow(QMainWindow):
     def _on_save_study_as(self):
         ct = self.ct_panel
         if getattr(ct, "image", None) is None:
-            QMessageBox.information(self, "Save Study", "Load a CT scan first.")
+            QMessageBox.information(self, "No CT Loaded", "Load a CT volume first.")
             return
 
         source = getattr(ct, "ct_path", None) or getattr(ct, "dicom_series_path", None)

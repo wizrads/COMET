@@ -204,11 +204,14 @@ class CTViewerPanel(
         tb_layout.setContentsMargins(8, 3, 8, 3)
         tb_layout.setSpacing(4)
 
-        preset_lbl = QLabel("Preset")
+        preset_lbl = QLabel("Window")
         preset_lbl.setObjectName("mutedLabel")
+        preset_lbl.setToolTip("CT window/level presets (keys 1–4)")
         tb_layout.addWidget(preset_lbl)
         for preset_name in ("Soft Tissue", "Lung", "Bone", "Brain"):
+            wl, ww = WINDOWING_PRESETS[preset_name]
             btn_p = QPushButton(preset_name)
+            btn_p.setToolTip(f"{preset_name} — WL {wl} HU, WW {ww} HU")
             btn_p.clicked.connect(
                 lambda _checked=False, n=preset_name: self._apply_preset(
                     *WINDOWING_PRESETS[n]
@@ -222,19 +225,21 @@ class CTViewerPanel(
         tb_layout.addWidget(vsep)
 
         btn_zoom_in = QPushButton("+")
-        btn_zoom_in.setFixedWidth(30)
+        btn_zoom_in.setObjectName("compactButton")
+        btn_zoom_in.setFixedWidth(32)
         btn_zoom_in.setToolTip("Zoom in MPR views (Shift+scroll or right-drag)")
         btn_zoom_in.clicked.connect(self._on_zoom_in)
         tb_layout.addWidget(btn_zoom_in)
 
         btn_zoom_out = QPushButton("−")
-        btn_zoom_out.setFixedWidth(30)
+        btn_zoom_out.setObjectName("compactButton")
+        btn_zoom_out.setFixedWidth(32)
         btn_zoom_out.setToolTip("Zoom out MPR views")
         btn_zoom_out.clicked.connect(self._on_zoom_out)
         tb_layout.addWidget(btn_zoom_out)
 
         btn_reset_cam = QPushButton("Fit")
-        btn_reset_cam.setToolTip("Reset camera framing in all views")
+        btn_reset_cam.setToolTip("Fit image to viewport in all views")
         btn_reset_cam.clicked.connect(self._on_reset_camera_all)
         tb_layout.addWidget(btn_reset_cam)
         tb_layout.addStretch()
@@ -338,9 +343,7 @@ class CTViewerPanel(
         main_layout.addWidget(self._main_splitter)
 
         self._apply_chrome_theme()
-        self.app.statusBar().showMessage(
-            "Ready — click 'Open CT (DICOM / NIfTI)…' to load data"
-        )
+        self.app.statusBar().showMessage("Ready — Load CT to begin")
 
     def _make_slice_bar(self, view_name):
         bar = QWidget(self._vtk_area)

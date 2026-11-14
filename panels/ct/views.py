@@ -35,6 +35,7 @@ _CROSSHAIR_Z = 0.02
 def _style_ruler_axis(axis):
     """Apply clean, non-italic clinical typography to a vtkAxisActor2D."""
     axis.PickableOff()
+    axis.TitleVisibilityOff()
     axis.GetProperty().SetColor(*RULER_COLOR)
     axis.GetProperty().SetLineWidth(1.0)
     axis.GetProperty().SetOpacity(0.65)
@@ -48,14 +49,17 @@ def _style_ruler_axis(axis):
 
 class ViewsMixin:
     def _build_views_section(self, vc):
-        vc.addWidget(QLabel("Windowing"))
+        vc.addWidget(QLabel("Window / Level (HU)"))
         self.wl_window_slider = self._make_slider(1, 6000, 400)
+        self.wl_window_slider.setToolTip("Window Width in Hounsfield Units (HU).")
         self.wl_level_slider = self._make_slider(-1024, 4000, 40)
+        self.wl_level_slider.setToolTip("Window Level in Hounsfield Units (HU).")
         for slider in (self.wl_window_slider, self.wl_level_slider):
             slider.valueChanged.connect(self._on_wl_sliders_changed)
-        vc.addLayout(self._labeled_slider("Window:", self.wl_window_slider))
-        vc.addLayout(self._labeled_slider("Level:", self.wl_level_slider))
-        btn_reset = QPushButton("Reset Windowing")
+        vc.addLayout(self._labeled_slider("WL (HU):", self.wl_level_slider))
+        vc.addLayout(self._labeled_slider("WW (HU):", self.wl_window_slider))
+        btn_reset = QPushButton("Reset Window/Level")
+        btn_reset.setToolTip("Reset WL and WW to the full CT HU range (key R).")
         btn_reset.clicked.connect(self._on_reset_windowing)
         vc.addWidget(btn_reset)
         vc.addWidget(self._separator())
@@ -79,20 +83,23 @@ class ViewsMixin:
         self._iso_timer.timeout.connect(self._flush_iso_surface)
 
         self.iso_slider = self._make_slider(-1000, 2000, 800)
+        self.iso_slider.setToolTip("3D isosurface threshold in Hounsfield Units (HU).")
         self.opacity_3d_slider = self._make_slider(0, 100, 20)
+        self.opacity_3d_slider.setToolTip("3D isosurface opacity (%).")
         self.iso_slider.valueChanged.connect(self._on_iso_changed)
         self.iso_slider.sliderReleased.connect(self._flush_iso_surface)
         self.opacity_3d_slider.valueChanged.connect(self._on_3d_opacity_changed)
         vc.addLayout(self._labeled_slider("ISO (HU):", self.iso_slider))
-        vc.addLayout(self._labeled_slider("3D Opacity %:", self.opacity_3d_slider))
+        vc.addLayout(self._labeled_slider("Opacity %:", self.opacity_3d_slider))
         vc.addWidget(self._separator())
 
-        btn_rulers = QPushButton("Toggle Rulers")
+        btn_rulers = QPushButton("Toggle Rulers (mm)")
+        btn_rulers.setToolTip("Show or hide millimeter scale rulers on MPR views (key T).")
         btn_rulers.clicked.connect(self._on_toggle_rulers)
         vc.addWidget(btn_rulers)
 
     def _build_flip_section(self, sb):
-        _, flip_layout = self._collapsible_section("Flip", sb)
+        _, flip_layout = self._collapsible_section("Orientation", sb)
         flip_row = QHBoxLayout()
         for axis in ("X", "Y", "Z"):
             btn = QPushButton(f"Flip {axis}")
@@ -561,7 +568,9 @@ class ViewsMixin:
             for s in (self.wl_window_slider, self.wl_level_slider):
                 s.blockSignals(False)
             self._render()
-        self.app.statusBar().showMessage(f"Windowing: WL={level:g}  WW={window:g}")
+        self.app.statusBar().showMessage(
+            f"Window/Level: WL {level:g} HU, WW {window:g} HU"
+        )
 
     def _on_reset_windowing(self):
         if not self.image:
@@ -603,7 +612,7 @@ class ViewsMixin:
                 view["left_axis"].SetVisibility(bool(self.show_rulers))
             self._render()
         self.app.statusBar().showMessage(
-            f"Rulers: {'ON' if self.show_rulers else 'OFF'}"
+            f"Rulers (mm): {'On' if self.show_rulers else 'Off'}"
         )
 
     def _update_orient_label(self):

@@ -93,6 +93,7 @@ QMainWindow, QDialog {{
 }}
 QWidget {{
     color: {c['text']};
+    font-family: "Arial", "Helvetica Neue", "Helvetica", sans-serif;
     font-size: 13px;
 }}
 QLabel {{
@@ -275,6 +276,9 @@ QPushButton#primaryButton:disabled {{
     color: {c['disabled']};
     background: {c['card']};
     border-color: {c['border']};
+}}
+QPushButton#compactButton {{
+    padding: 4px 0px;
 }}
 QPushButton#recentItem {{
     background: transparent;
@@ -556,14 +560,24 @@ QPlainTextEdit, QTextEdit {{
     background: {c['bg_alt']};
     border: 1px solid {c['border']};
     border-radius: 5px;
+    font-family: "SF Mono", "Menlo", "Monaco", "Consolas", monospace;
     selection-background-color: {c['accent']};
     selection-color: #ffffff;
 }}
 """
 
 
+_CLINICAL_SANS = ["Arial", "Helvetica Neue", "Helvetica", "DejaVu Sans"]
+
+
 def style_mpl(fig, axes=None, grid=True):
     """Style a Matplotlib Figure and Axes using the active clinical palette."""
+    import matplotlib as mpl
+
+    mpl.rcParams["font.family"] = "sans-serif"
+    mpl.rcParams["font.sans-serif"] = list(_CLINICAL_SANS)
+    mpl.rcParams["axes.unicode_minus"] = True
+
     c = current_colors()
     fig.patch.set_facecolor(c["bg"])
 
@@ -589,6 +603,14 @@ def style_mpl(fig, axes=None, grid=True):
         ax.xaxis.label.set_color(c["text"])
         ax.yaxis.label.set_color(c["text"])
         ax.title.set_color(c["text"])
+        for lbl in (
+            *ax.get_xticklabels(),
+            *ax.get_yticklabels(),
+            ax.xaxis.label,
+            ax.yaxis.label,
+            ax.title,
+        ):
+            lbl.set_fontfamily(_CLINICAL_SANS)
         if grid:
             ax.grid(True, color=c["border"], linewidth=0.6, alpha=0.7)
         leg = ax.get_legend()
@@ -598,6 +620,7 @@ def style_mpl(fig, axes=None, grid=True):
             frame.set_edgecolor(c["border"])
             for txt in leg.get_texts():
                 txt.set_color(c["text"])
+                txt.set_fontfamily(_CLINICAL_SANS)
     return c
 
 

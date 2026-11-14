@@ -1,9 +1,10 @@
-"""Collimator panel — Beam's-Eye View (BEV) aperture extraction and TOPAS .ap export.
+"""Collimator panel — Beam's Eye View (BEV) aperture extraction and TOPAS .ap export.
 
-Projects the CT tab's selected PTV onto the anterior BEV plane ``(LPS-X, LPS-Z)``,
-centers the aperture on the ROI centroid, applies radial margin / convex hull /
-polygon simplification, overlays a cached CT maximum-intensity DRR backdrop, and
-exports or pushes the resulting ``XYCoordinates`` aperture to Monte Carlo.
+Projects the CT tab's selected Target (PTV) onto the anterior BEV plane
+``(LPS-X, LPS-Z)``, centers the aperture on the Central Axis ``CAX (0, 0)`` at
+the ROI centroid, applies radial margin, convex hull, and pure-NumPy polygon
+simplification, renders a clinical collimator portal over a cached radiograph
+DRR backdrop, and exports or sends the ``XYCoordinates`` aperture to Monte Carlo.
 """
 
 from __future__ import annotations
@@ -18,7 +19,16 @@ import numpy as np
 import pydicom
 import vtk
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QBrush, QColor, QImage, QPainter, QPen, QPolygonF
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QFont,
+    QImage,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPolygonF,
+)
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -36,14 +46,15 @@ from PySide6.QtWidgets import (
 from vtk.util.numpy_support import numpy_to_vtk, vtk_to_numpy
 
 import theme
+import utils
 from panels.base import BasePanel, NoScrollDoubleSpinBox
 
 SIMPLIFY_METHODS = ("None", "RDP", "Visvalingam-Whyatt")
 
 
 def _nice_grid_step(span: float) -> float:
-    """Choose a 1-2-5 mm grid step targeting ~8 divisions across ``span``."""
-    raw = max(float(span), 1e-3) / 8.0
+    """Choose a 1-2-5 mm grid step targeting ~7-8 divisions across ``span``."""
+    raw = max(float(span), 1e-3) / 7.5
     exp = 10.0 ** math.floor(math.log10(raw))
     frac = raw / exp
     if frac <= 1.5:
@@ -55,23 +66,90 @@ def _nice_grid_step(span: float) -> float:
     return 10.0 * exp
 
 
+def _fmt_signed_mm(val: float, decimals: int = 2) -> str:
+    """Format signed millimeter coordinate using a true Unicode minus sign."""
+    if abs(val) < 0.5 * (10.0 ** (-decimals)):
+        val = 0.0
+    txt = f"{val:+.{decimals}f}"
+    return txt.replace("-", "−")
+
+
+def _fmt_ruler_mm(val: float) -> str:
+    """Format ruler tick label cleanly using a true Unicode minus sign."""
+    if abs(val) < 1e-9:
+        return "0"
+    txt = f"{val:g}"
+    return txt.replace("-", "−")
+
+
+def _polygon_area_mm2(points) -> float:
+    """Compute planar polygon area (mm²) via the Shoelace formula."""
+    if not points or len(points) < 3:
+        return 0.0
+    pts = np.asarray(points, dtype=np.float64)
+    x = pts[:, 0]
+    y = pts[:, 1]
+    return 0.5 * float(abs(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))))
+
+
+def _unique_vertex_count(points) -> int:
+    if not points:
+        return 0
+    if len(points) >= 2:
+        p0, p1 = points[0], points[-1]
+        if abs(p0[0] - p1[0]) <= 1e-6 and abs(p0[1] - p1[1]) <= 1e-6:
+            return len(points) - 1
+    return len(points)
+
+
+def _clinical_font(point_size: float, bold: bool = False) -> QFont:
+    font = QFont("Arial")
+    font.setStyleHint(QFont.SansSerif)
+    font.setPointSizeF(point_size)
+    font.setBold(bold)
+    return font
+
+
 # ---------------------------------------------------------------------------
-# BEV preview widget
+# BEV Collimator Portal widget
 # ---------------------------------------------------------------------------
 
 
 class BEVPreview(QWidget):
-    """Theme-aware QPainter preview of the extracted BEV aperture polygon (mm)."""
+    """Clinical Beam's Eye View (BEV) collimator portal preview (mm)."""
+
+    _LEFT_GUTTER = 38
+    _BOTTOM_GUTTER = 26
+    _TOP_PAD = 10
+    _RIGHT_PAD = 12
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMinimumSize(360, 360)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setMouseTracking(True)
+
         self._points: list[tuple[float, float]] = []
         self._original_points: list[tuple[float, float]] = []
+        self._original_loops: list[list[tuple[float, float]]] = []
         self._meta = ""
+        self._roi_name = ""
         self._drr_image: QImage | None = None
         self._drr_extent: tuple[float, float, float, float] | None = None
+        # Canonical Anterior BEV (+X = Patient Left, +Y = Patient Superior):
+        # screen left (-X) = R, screen right (+X) = L, top (+Y) = S, bottom (-Y) = I.
+        self._orient_labels: dict[str, str] = {"L": "R", "R": "L", "T": "S", "B": "I"}
+
+        self._zoom: float = 1.0
+        self._pan_mm: tuple[float, float] = (0.0, 0.0)
+        self._drag_last_pos: QPointF | None = None
+        self._hover_mm: tuple[float, float] | None = None
+
+    def reset_view(self):
+        """Reset interactive zoom and pan to the default framed portal view."""
+        self._zoom = 1.0
+        self._pan_mm = (0.0, 0.0)
+        self.update()
 
     def set_bev(
         self,
@@ -80,12 +158,27 @@ class BEVPreview(QWidget):
         meta: str = "",
         drr_image: QImage | None = None,
         drr_extent: tuple | None = None,
+        roi_name: str = "",
+        orient_labels: dict[str, str] | None = None,
+        original_loops=None,
     ):
+        if roi_name and roi_name != self._roi_name:
+            self._zoom = 1.0
+            self._pan_mm = (0.0, 0.0)
         self._points = list(points)
         self._original_points = list(original_points)
+        if original_loops is not None:
+            self._original_loops = [list(lp) for lp in original_loops if len(lp) >= 3]
+        else:
+            self._original_loops = (
+                [self._original_points] if len(self._original_points) >= 3 else []
+            )
         self._meta = meta
+        self._roi_name = roi_name
         self._drr_image = drr_image
         self._drr_extent = drr_extent
+        if orient_labels:
+            self._orient_labels = dict(orient_labels)
         self.update()
 
     def set_polygon(self, points, meta=""):
@@ -95,6 +188,9 @@ class BEVPreview(QWidget):
 
     def set_original_polygon(self, points):
         self._original_points = list(points)
+        self._original_loops = (
+            [self._original_points] if len(self._original_points) >= 3 else []
+        )
         self.update()
 
     def set_drr(self, qimage: QImage | None, extent: tuple | None):
@@ -105,24 +201,184 @@ class BEVPreview(QWidget):
     def clear(self):
         self._points = []
         self._original_points = []
+        self._original_loops = []
         self._meta = ""
+        self._roi_name = ""
         self._drr_image = None
         self._drr_extent = None
+        self._zoom = 1.0
+        self._pan_mm = (0.0, 0.0)
+        self._hover_mm = None
         self.update()
 
+    def _portal_rect(self) -> QRectF:
+        r = self.rect().adjusted(
+            self._LEFT_GUTTER,
+            self._TOP_PAD,
+            -self._RIGHT_PAD,
+            -self._BOTTOM_GUTTER,
+        )
+        return QRectF(r)
+
+    def _view_transform(self, view_rect: QRectF):
+        """Return ``(cx_mm, cy_mm, px_per_mm)`` for the current portal state."""
+        has_drr = self._drr_image is not None and self._drr_extent is not None
+        all_pts = self._points + self._original_points
+
+        if all_pts:
+            arr = np.asarray(all_pts, dtype=np.float64)
+            x_min, y_min = map(float, arr.min(axis=0))
+            x_max, y_max = map(float, arr.max(axis=0))
+            ap_span = max(x_max - x_min, y_max - y_min, 1.0)
+            mid_x, mid_y = 0.5 * (x_min + x_max), 0.5 * (y_min + y_max)
+            base_cx = 0.0 if abs(mid_x) <= ap_span else mid_x
+            base_cy = 0.0 if abs(mid_y) <= ap_span else mid_y
+
+            if has_drr:
+                dx0, dx1, dy0, dy1 = self._drr_extent
+                drr_span = max(dx1 - dx0, dy1 - dy0, 1.0)
+                fit_span = min(
+                    drr_span * 1.05,
+                    max(ap_span * 2.8, min(drr_span * 0.52, max(ap_span * 3.8, 26.0))),
+                )
+            else:
+                fit_span = ap_span * 1.65
+        elif has_drr:
+            dx0, dx1, dy0, dy1 = self._drr_extent
+            base_cx = 0.5 * (dx0 + dx1)
+            base_cy = 0.5 * (dy0 + dy1)
+            fit_span = max(dx1 - dx0, dy1 - dy0, 1.0) * 1.08
+        else:
+            return 0.0, 0.0, 1.0
+
+        base_scale = min(view_rect.width(), view_rect.height()) / max(fit_span, 1e-3)
+        scale = max(base_scale * self._zoom, 1e-3)
+        cx_mm = base_cx + self._pan_mm[0]
+        cy_mm = base_cy + self._pan_mm[1]
+        return cx_mm, cy_mm, scale
+
+    # ── Interactive zoom, pan & live cursor tracking ─────────────────────
+
+    def wheelEvent(self, event):
+        has_drr = self._drr_image is not None and self._drr_extent is not None
+        if not self._points and not has_drr:
+            event.ignore()
+            return
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return
+        view_rect = self._portal_rect()
+        if view_rect.width() <= 10 or view_rect.height() <= 10:
+            return
+
+        pos = event.position()
+        cx_before, cy_before, scale_before = self._view_transform(view_rect)
+        vw_cx, vw_cy = view_rect.center().x(), view_rect.center().y()
+        mx = cx_before + (pos.x() - vw_cx) / scale_before
+        my = cy_before - (pos.y() - vw_cy) / scale_before
+
+        factor = 1.18 if delta > 0 else (1.0 / 1.18)
+        self._zoom = float(np.clip(self._zoom * factor, 0.15, 40.0))
+
+        cx_after_0, cy_after_0, scale_after = self._view_transform(view_rect)
+        base_cx = cx_after_0 - self._pan_mm[0]
+        base_cy = cy_after_0 - self._pan_mm[1]
+        new_cx = mx - (pos.x() - vw_cx) / scale_after
+        new_cy = my + (pos.y() - vw_cy) / scale_after
+        self._pan_mm = (new_cx - base_cx, new_cy - base_cy)
+
+        if view_rect.contains(pos):
+            self._hover_mm = (mx, my)
+        self.update()
+        event.accept()
+
+    def mousePressEvent(self, event):
+        view_rect = self._portal_rect()
+        if event.button() == Qt.LeftButton and view_rect.contains(event.position()):
+            self._drag_last_pos = event.position()
+            self.setCursor(Qt.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        view_rect = self._portal_rect()
+        pos = event.position()
+        has_content = bool(self._points) or (
+            self._drr_image is not None and self._drr_extent is not None
+        )
+        if not has_content or view_rect.width() <= 10 or view_rect.height() <= 10:
+            return
+
+        if self._drag_last_pos is not None and (event.buttons() & Qt.LeftButton):
+            _, _, scale = self._view_transform(view_rect)
+            dx_px = pos.x() - self._drag_last_pos.x()
+            dy_px = pos.y() - self._drag_last_pos.y()
+            self._pan_mm = (
+                self._pan_mm[0] - dx_px / scale,
+                self._pan_mm[1] + dy_px / scale,
+            )
+            self._drag_last_pos = pos
+
+        if view_rect.contains(pos):
+            if self._drag_last_pos is None:
+                self.setCursor(Qt.CrossCursor)
+            cx_mm, cy_mm, scale = self._view_transform(view_rect)
+            mx = cx_mm + (pos.x() - view_rect.center().x()) / scale
+            my = cy_mm - (pos.y() - view_rect.center().y()) / scale
+            self._hover_mm = (mx, my)
+        else:
+            if self._drag_last_pos is None:
+                self.setCursor(Qt.ArrowCursor)
+            self._hover_mm = None
+        self.update()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._drag_last_pos is not None:
+            self._drag_last_pos = None
+            view_rect = self._portal_rect()
+            self.setCursor(
+                Qt.CrossCursor if view_rect.contains(event.position()) else Qt.ArrowCursor
+            )
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.reset_view()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def leaveEvent(self, event):
+        if self._hover_mm is not None:
+            self._hover_mm = None
+            self.update()
+        super().leaveEvent(event)
+
+    # ── HUD & Painting ───────────────────────────────────────────────────
+
     @staticmethod
-    def _draw_hud_pill(painter: QPainter, rect: QRectF, text: str, align: Qt.AlignmentFlag,
-                       text_color: QColor, bg_color: QColor, border_color: QColor):
+    def _draw_hud_pill(
+        painter: QPainter,
+        rect: QRectF,
+        text: str,
+        align: Qt.AlignmentFlag,
+        text_color: QColor,
+        bg_color: QColor,
+        border_color: QColor,
+    ):
         if not text:
             return
         fm = painter.fontMetrics()
         flags = int(align) | int(Qt.TextWordWrap)
         bounds = fm.boundingRect(rect.toRect(), flags, text)
-        pad_x, pad_y = 7, 4
+        pad_x, pad_y = 8, 4
         pill = QRectF(bounds).adjusted(-pad_x, -pad_y, pad_x, pad_y)
-        painter.setPen(QPen(border_color, 1))
+        painter.setPen(QPen(border_color, 1.0))
         painter.setBrush(QBrush(bg_color))
-        painter.drawRoundedRect(pill, 5, 5)
+        painter.drawRoundedRect(pill, 5.0, 5.0)
         painter.setPen(text_color)
         painter.drawText(bounds, flags, text)
 
@@ -130,161 +386,414 @@ class BEVPreview(QWidget):
         c = theme.current_colors()
         is_light = theme.current_mode() == "light"
         has_drr = self._drr_image is not None and self._drr_extent is not None
-        dark_canvas = has_drr or not is_light
+        dark_portal = has_drr or not is_light
 
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
         p.setRenderHint(QPainter.SmoothPixmapTransform, True)
 
         p.fillRect(self.rect(), QColor(c["bg"]))
-        rect = self.rect().adjusted(10, 10, -10, -10)
-        canvas_bg = QColor("#0b0d10") if has_drr else QColor(c["card"])
-        p.fillRect(rect, canvas_bg)
 
-        font = self.font()
         if not self._points and not has_drr:
-            p.setPen(QPen(QColor(c["border"]), 1))
-            p.setBrush(Qt.NoBrush)
-            p.drawRect(rect)
-            font.setPointSize(11)
-            p.setFont(font)
+            empty_rect = QRectF(self.rect().adjusted(12, 12, -12, -12))
+            p.setPen(QPen(QColor(c["border"]), 1.0))
+            p.setBrush(QBrush(QColor(c["card"])))
+            p.drawRoundedRect(empty_rect, 6.0, 6.0)
+            p.setFont(_clinical_font(11.0, bold=False))
             p.setPen(QColor(c["muted"]))
             p.drawText(
-                rect,
-                Qt.AlignCenter,
-                "No BEV aperture yet\n\nLoad CT + contours, select a PTV in the CT tab,\n"
-                "and click Extract / Update BEV.",
+                empty_rect.adjusted(24, 24, -24, -24),
+                Qt.AlignCenter | Qt.TextWordWrap,
+                "No Beam's Eye View (BEV) aperture\n\n"
+                "Load CT and structures, select a Target (PTV) in the CT tab,\n"
+                "and open Collimator to inspect the beam portal.",
             )
             return
 
-        all_pts = self._points + self._original_points
-        if all_pts:
-            arr = np.asarray(all_pts, dtype=float)
-            x_min, y_min = map(float, arr.min(axis=0))
-            x_max, y_max = map(float, arr.max(axis=0))
-        else:
-            x_min, x_max, y_min, y_max = self._drr_extent
+        view_rect = self._portal_rect()
+        if view_rect.width() < 40 or view_rect.height() < 40:
+            return
 
-        if has_drr:
-            dx0, dx1, dy0, dy1 = self._drr_extent
-            x_min, x_max = min(x_min, dx0), max(x_max, dx1)
-            y_min, y_max = min(y_min, dy0), max(y_max, dy1)
-
-        x_span = max(x_max - x_min, 1.0)
-        y_span = max(y_max - y_min, 1.0)
-        pad = 0.14
-        scale = min(
-            rect.width() / (x_span * (1.0 + 2.0 * pad)),
-            rect.height() / (y_span * (1.0 + 2.0 * pad)),
-        )
-        cx_w, cy_w = rect.center().x(), rect.center().y()
-        cx_d, cy_d = 0.5 * (x_min + x_max), 0.5 * (y_min + y_max)
+        cx_d, cy_d, scale = self._view_transform(view_rect)
+        cx_w, cy_w = view_rect.center().x(), view_rect.center().y()
 
         def to_px(x: float, y: float) -> QPointF:
             return QPointF(cx_w + (x - cx_d) * scale, cy_w - (y - cy_d) * scale)
 
+        vx0 = cx_d - 0.5 * view_rect.width() / scale
+        vx1 = cx_d + 0.5 * view_rect.width() / scale
+        vy0 = cy_d - 0.5 * view_rect.height() / scale
+        vy1 = cy_d + 0.5 * view_rect.height() / scale
+        step = _nice_grid_step(max(vx1 - vx0, vy1 - vy0))
+
+        # ── 1. Portal interior: DRR radiograph + collimator block veil ───
         p.save()
-        p.setClipRect(rect)
+        p.setClipRect(view_rect)
+
+        portal_bg = (
+            QColor("#0a0c10")
+            if has_drr
+            else (QColor("#151922") if not is_light else QColor("#ffffff"))
+        )
+        p.fillRect(view_rect, portal_bg)
 
         if has_drr:
             dx0, dx1, dy0, dy1 = self._drr_extent
             target = QRectF(to_px(dx0, dy1), to_px(dx1, dy0)).normalized()
             p.drawImage(target, self._drr_image)
 
-        step = _nice_grid_step(max(x_span, y_span))
-        if self._points:
-            grid_pen = (
-                QColor(255, 255, 255, 30) if dark_canvas else QColor(c["border"])
-            )
-            p.setPen(QPen(grid_pen, 1, Qt.DotLine))
-            x_lo = x_min - x_span * pad
-            x_hi = x_max + x_span * pad
-            y_lo = y_min - y_span * pad
-            y_hi = y_max + y_span * pad
+        # Physical collimator plate block shading outside open aperture portal
+        if len(self._points) >= 3:
+            ap_poly = QPolygonF([to_px(x, y) for x, y in self._points])
+            outer_path = QPainterPath()
+            outer_path.addRect(view_rect.adjusted(-2.0, -2.0, 2.0, 2.0))
+            portal_path = QPainterPath()
+            portal_path.addPolygon(ap_poly)
+            portal_path.closeSubpath()
+            block_path = outer_path.subtracted(portal_path)
 
-            gx_start = math.floor(x_lo / step) * step
-            n_gx = min(int(math.ceil((x_hi - gx_start) / step)) + 1, 64)
-            for k in range(n_gx):
-                gx = gx_start + k * step
-                p.drawLine(to_px(gx, y_lo), to_px(gx, y_hi))
-
-            gy_start = math.floor(y_lo / step) * step
-            n_gy = min(int(math.ceil((y_hi - gy_start) / step)) + 1, 64)
-            for k in range(n_gy):
-                gy = gy_start + k * step
-                p.drawLine(to_px(x_lo, gy), to_px(x_hi, gy))
-
-            axis_pen = (
-                QColor(255, 255, 255, 78) if dark_canvas else QColor(c["border_hi"])
-            )
-            p.setPen(QPen(axis_pen, 1))
-            p.drawLine(to_px(x_lo, 0.0), to_px(x_hi, 0.0))
-            p.drawLine(to_px(0.0, y_lo), to_px(0.0, y_hi))
-
-            if self._original_points:
-                orig_poly = QPolygonF([to_px(x, y) for x, y in self._original_points])
-                orig_col = (
-                    QColor(251, 191, 36, 150)
-                    if dark_canvas
-                    else QColor(180, 83, 9, 150)
-                )
-                p.setPen(QPen(orig_col, 1.0, Qt.DashLine))
-                p.setBrush(Qt.NoBrush)
-                p.drawPolygon(orig_poly)
-
-            poly = QPolygonF([to_px(x, y) for x, y in self._points])
-            stroke = QColor("#fbbf24") if dark_canvas else QColor("#d97706")
-            fill = (
-                QColor(251, 191, 36, 44)
-                if dark_canvas
-                else QColor(217, 119, 6, 34)
-            )
-            dot_col = QColor("#fde68a") if dark_canvas else QColor("#b45309")
-            p.setPen(QPen(stroke, 1.8))
-            p.setBrush(QBrush(fill))
-            p.drawPolygon(poly)
-
+            if has_drr:
+                veil = QColor(9, 11, 16, 148)
+            elif is_light:
+                veil = QColor(100, 116, 139, 56)
+            else:
+                veil = QColor(8, 10, 14, 138)
             p.setPen(Qt.NoPen)
-            p.setBrush(QBrush(dot_col))
-            for x, y in self._points:
-                p.drawEllipse(to_px(x, y), 2.2, 2.2)
+            p.setBrush(QBrush(veil))
+            p.drawPath(block_path)
+        else:
+            ap_poly = None
+
+        # Subtle planar coordinate grid
+        grid_col = QColor(255, 255, 255, 20) if dark_portal else QColor(15, 23, 42, 18)
+        p.setPen(QPen(grid_col, 0.8, Qt.DotLine))
+
+        gx_start = math.floor(vx0 / step) * step
+        n_gx = min(int(math.ceil((vx1 - gx_start) / step)) + 1, 80)
+        for k in range(n_gx):
+            gx = gx_start + k * step
+            if abs(gx) > 1e-6:
+                px = cx_w + (gx - cx_d) * scale
+                p.drawLine(QPointF(px, view_rect.top()), QPointF(px, view_rect.bottom()))
+
+        gy_start = math.floor(vy0 / step) * step
+        n_gy = min(int(math.ceil((vy1 - gy_start) / step)) + 1, 80)
+        for k in range(n_gy):
+            gy = gy_start + k * step
+            if abs(gy) > 1e-6:
+                py = cy_w - (gy - cy_d) * scale
+                p.drawLine(QPointF(view_rect.left(), py), QPointF(view_rect.right(), py))
+
+        # Center-gapped Central Axis (CAX) reticle at (0, 0)
+        cax_px = to_px(0.0, 0.0)
+        gap = 5.5
+        reticle_col = (
+            QColor(255, 255, 255, 110) if dark_portal else QColor(30, 41, 59, 105)
+        )
+        p.setPen(QPen(reticle_col, 1.0))
+        if view_rect.top() <= cax_px.y() <= view_rect.bottom():
+            if cax_px.x() - gap > view_rect.left():
+                p.drawLine(QPointF(view_rect.left(), cax_px.y()), QPointF(cax_px.x() - gap, cax_px.y()))
+            if cax_px.x() + gap < view_rect.right():
+                p.drawLine(QPointF(cax_px.x() + gap, cax_px.y()), QPointF(view_rect.right(), cax_px.y()))
+        if view_rect.left() <= cax_px.x() <= view_rect.right():
+            if cax_px.y() - gap > view_rect.top():
+                p.drawLine(QPointF(cax_px.x(), view_rect.top()), QPointF(cax_px.x(), cax_px.y() - gap))
+            if cax_px.y() + gap < view_rect.bottom():
+                p.drawLine(QPointF(cax_px.x(), cax_px.y() + gap), QPointF(cax_px.x(), view_rect.bottom()))
+
+        # Subtle graduation ticks along CAX crosswires
+        for k in range(n_gx):
+            gx = gx_start + k * step
+            if abs(gx) > 1e-6:
+                px = cx_w + (gx - cx_d) * scale
+                p.drawLine(QPointF(px, cax_px.y() - 2.5), QPointF(px, cax_px.y() + 2.5))
+        for k in range(n_gy):
+            gy = gy_start + k * step
+            if abs(gy) > 1e-6:
+                py = cy_w - (gy - cy_d) * scale
+                p.drawLine(QPointF(cax_px.x() - 2.5, py), QPointF(cax_px.x() + 2.5, py))
+
+        # Unexpanded Target (PTV) contour loops (dashed cyan/teal, no cross-loop jump chords)
+        ptv_col = QColor("#22d3ee") if dark_portal else QColor("#0891b2")
+        loops_to_draw = (
+            self._original_loops
+            if self._original_loops
+            else ([self._original_points] if len(self._original_points) >= 3 else [])
+        )
+        if loops_to_draw:
+            ptv_pen = QPen(ptv_col, 1.35)
+            ptv_pen.setDashPattern([5.0, 3.5])
+            ptv_pen.setJoinStyle(Qt.RoundJoin)
+            p.setPen(ptv_pen)
+            p.setBrush(Qt.NoBrush)
+            for lp in loops_to_draw:
+                if len(lp) >= 3:
+                    p.drawPolygon(QPolygonF([to_px(x, y) for x, y in lp]))
+
+        # Machined Collimator Aperture boundary (crisp amber/gold)
+        ap_col = QColor("#f59e0b") if dark_portal else QColor("#d97706")
+        if ap_poly is not None:
+            ap_pen = QPen(ap_col, 1.85)
+            ap_pen.setJoinStyle(Qt.RoundJoin)
+            p.setPen(ap_pen)
+            p.setBrush(Qt.NoBrush)
+            p.drawPolygon(ap_poly)
+
+            n_uniq = _unique_vertex_count(self._points)
+            if n_uniq <= 60 or self._zoom >= 3.0:
+                dot_fill = QColor("#fde68a") if dark_portal else QColor("#b45309")
+                dot_edge = QColor(15, 17, 21, 180) if dark_portal else QColor(255, 255, 255, 210)
+                p.setPen(QPen(dot_edge, 0.8))
+                p.setBrush(QBrush(dot_fill))
+                for x, y in self._points[:n_uniq]:
+                    p.drawEllipse(to_px(x, y), 2.1, 2.1)
+
+        # Inward frame ruler tick marks along left and bottom portal edges
+        tick_col = QColor(255, 255, 255, 135) if dark_portal else QColor(c["muted"])
+        p.setPen(QPen(tick_col, 1.0))
+        half_step = 0.5 * step
+
+        hx_start = math.floor(vx0 / half_step) * half_step
+        n_hx = min(int(math.ceil((vx1 - hx_start) / half_step)) + 1, 160)
+        for k in range(n_hx):
+            xv = hx_start + k * half_step
+            px = cx_w + (xv - cx_d) * scale
+            if view_rect.left() + 2 <= px <= view_rect.right() - 2:
+                is_major = abs(round(xv / step) * step - xv) <= 1e-5 * max(step, 1.0)
+                tlen = 6.0 if is_major else 3.2
+                p.drawLine(QPointF(px, view_rect.bottom()), QPointF(px, view_rect.bottom() - tlen))
+
+        hy_start = math.floor(vy0 / half_step) * half_step
+        n_hy = min(int(math.ceil((vy1 - hy_start) / half_step)) + 1, 160)
+        for k in range(n_hy):
+            yv = hy_start + k * half_step
+            py = cy_w - (yv - cy_d) * scale
+            if view_rect.top() + 2 <= py <= view_rect.bottom() - 2:
+                is_major = abs(round(yv / step) * step - yv) <= 1e-5 * max(step, 1.0)
+                tlen = 6.0 if is_major else 3.2
+                p.drawLine(QPointF(view_rect.left(), py), QPointF(view_rect.left() + tlen, py))
+
+        # ── 2. Orientation letters (R / L / S / I) at 4 portal mid-edges ─
+        p.setFont(_clinical_font(10.0, bold=True))
+        orient_fg = QColor("#e2e8f0") if dark_portal else QColor(c["text"])
+        orient_bg = QColor(12, 14, 19, 165) if dark_portal else QColor(255, 255, 255, 195)
+        fm_or = p.fontMetrics()
+
+        edge_positions = [
+            (self._orient_labels.get("T", "S"), QPointF(cx_w, view_rect.top() + 14)),
+            (self._orient_labels.get("B", "I"), QPointF(cx_w, view_rect.bottom() - 14)),
+            (self._orient_labels.get("L", "R"), QPointF(view_rect.left() + 16, cy_w)),
+            (self._orient_labels.get("R", "L"), QPointF(view_rect.right() - 16, cy_w)),
+        ]
+        for letter, center_pt in edge_positions:
+            bw = max(fm_or.horizontalAdvance(letter) + 10, 18)
+            bh = fm_or.height() + 2
+            box = QRectF(center_pt.x() - 0.5 * bw, center_pt.y() - 0.5 * bh, bw, bh)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QBrush(orient_bg))
+            p.drawRoundedRect(box, 3.5, 3.5)
+            p.setPen(orient_fg)
+            p.drawText(box, Qt.AlignCenter, letter)
+
+        # ── 3. Physical mm scale bar (bottom-right) ──────────────────────
+        bar_mm = _nice_grid_step((68.0 / scale) * 7.5)
+        bar_px = bar_mm * scale
+        if bar_px > view_rect.width() * 0.30:
+            bar_mm *= 0.5
+            bar_px = bar_mm * scale
+
+        hud_text = QColor("#e6e9ef") if dark_portal else QColor(c["text"])
+        hud_bg = QColor(14, 17, 23, 196) if dark_portal else QColor(255, 255, 255, 224)
+        hud_border = (
+            QColor(255, 255, 255, 38) if dark_portal else QColor(c["border_hi"])
+        )
+
+        p.setFont(_clinical_font(9.5, bold=False))
+        fm_hud = p.fontMetrics()
+        bar_label = f"{bar_mm:g} mm"
+        pill_w = max(bar_px + 18.0, fm_hud.horizontalAdvance(bar_label) + 18.0)
+        pill_h = fm_hud.height() + 14.0
+        sb_rect = QRectF(
+            view_rect.right() - pill_w - 8.0,
+            view_rect.bottom() - pill_h - 8.0,
+            pill_w,
+            pill_h,
+        )
+        p.setPen(QPen(hud_border, 1.0))
+        p.setBrush(QBrush(hud_bg))
+        p.drawRoundedRect(sb_rect, 5.0, 5.0)
+
+        bx0 = sb_rect.center().x() - 0.5 * bar_px
+        bx1 = sb_rect.center().x() + 0.5 * bar_px
+        by = sb_rect.bottom() - 6.0
+        p.setPen(QPen(hud_text, 1.6))
+        p.drawLine(QPointF(bx0, by), QPointF(bx1, by))
+        p.drawLine(QPointF(bx0, by - 3.0), QPointF(bx0, by + 1.5))
+        p.drawLine(QPointF(bx1, by - 3.0), QPointF(bx1, by + 1.5))
+        p.setPen(hud_text)
+        p.drawText(
+            QRectF(sb_rect.left(), sb_rect.top() + 2.0, sb_rect.width(), fm_hud.height()),
+            Qt.AlignCenter,
+            bar_label,
+        )
+
+        # ── 4. Top-right contour key (PTV vs Aperture) ───────────────────
+        if self._points:
+            has_orig = len(self._original_points) >= 3
+            key_items = []
+            if has_orig:
+                key_items.append(("PTV", ptv_col, True))
+            key_items.append(("Aperture", ap_col, False))
+
+            item_gap = 12.0
+            sw_len = 15.0
+            total_w = 14.0 + sum(
+                sw_len + 5.0 + fm_hud.horizontalAdvance(lbl) for lbl, _, _ in key_items
+            ) + item_gap * max(len(key_items) - 1, 0)
+            key_h = fm_hud.height() + 8.0
+            key_rect = QRectF(
+                view_rect.right() - total_w - 8.0,
+                view_rect.top() + 8.0,
+                total_w,
+                key_h,
+            )
+            p.setPen(QPen(hud_border, 1.0))
+            p.setBrush(QBrush(hud_bg))
+            p.drawRoundedRect(key_rect, 5.0, 5.0)
+
+            kx = key_rect.left() + 7.0
+            ky = key_rect.center().y()
+            for lbl, col, is_dashed in key_items:
+                sw_pen = QPen(col, 1.6 if not is_dashed else 1.35)
+                if is_dashed:
+                    sw_pen.setDashPattern([3.5, 2.5])
+                p.setPen(sw_pen)
+                p.drawLine(QPointF(kx, ky), QPointF(kx + sw_len, ky))
+                kx += sw_len + 5.0
+                tw = fm_hud.horizontalAdvance(lbl)
+                p.setPen(hud_text)
+                p.drawText(
+                    QRectF(kx, key_rect.top(), tw + 2.0, key_h),
+                    Qt.AlignLeft | Qt.AlignVCenter,
+                    lbl,
+                )
+                kx += tw + item_gap
+
+        # ── 5. Top-left minimal clinical summary pill ────────────────────
+        max_left_w = max(140.0, view_rect.width() * 0.43)
+        if self._points:
+            pts_arr = np.asarray(self._points, dtype=np.float64)
+            px0, py0 = pts_arr.min(axis=0)
+            px1, py1 = pts_arr.max(axis=0)
+            fw = float(px1 - px0)
+            fh = float(py1 - py0)
+            area_mm2 = _polygon_area_mm2(self._points)
+            area_cm2 = area_mm2 / 100.0
+            n_uniq = _unique_vertex_count(self._points)
+            lines = []
+            if self._roi_name:
+                lines.append(f"Target: {self._roi_name}")
+            lines.append(
+                f"Field {fw:.1f} × {fh:.1f} mm · {area_mm2:.1f} mm² ({area_cm2:.2f} cm²) · {n_uniq} pts"
+            )
+            if self._meta:
+                lines.append(self._meta)
+            top_left_txt = "\n".join(lines)
+        else:
+            top_left_txt = self._meta
+
+        if top_left_txt:
+            tl_box = QRectF(
+                view_rect.left() + 8.0,
+                view_rect.top() + 8.0,
+                max_left_w,
+                view_rect.height() * 0.36,
+            )
+            self._draw_hud_pill(
+                p,
+                tl_box,
+                top_left_txt,
+                Qt.AlignTop | Qt.AlignLeft,
+                hud_text,
+                hud_bg,
+                hud_border,
+            )
+
+        # ── 6. Bottom-left live cursor (X, Y) mm / zoom readout ──────────
+        bl_txt = ""
+        if self._hover_mm is not None:
+            hx, hy = self._hover_mm
+            bl_txt = f"CAX (X, Y): ({_fmt_signed_mm(hx)}, {_fmt_signed_mm(hy)}) mm"
+        elif abs(self._zoom - 1.0) > 0.02 or abs(self._pan_mm[0]) > 1e-3 or abs(self._pan_mm[1]) > 1e-3:
+            bl_txt = f"Zoom {self._zoom:.1f}× · Double-click to reset"
+        elif self._points:
+            bl_txt = "CAX (0, 0) mm · Scroll to zoom"
+
+        if bl_txt:
+            bl_box = QRectF(
+                view_rect.left() + 8.0,
+                view_rect.bottom() - 48.0,
+                max_left_w,
+                40.0,
+            )
+            self._draw_hud_pill(
+                p,
+                bl_box,
+                bl_txt,
+                Qt.AlignBottom | Qt.AlignLeft,
+                hud_text,
+                hud_bg,
+                hud_border,
+            )
 
         p.restore()
 
-        p.setPen(QPen(QColor(c["border"]), 1))
+        # ── 7. Crisp portal border + external tabular Arial ruler labels ──
+        p.setPen(QPen(QColor(c["border_hi"]), 1.0))
         p.setBrush(Qt.NoBrush)
-        p.drawRect(rect)
+        p.drawRect(view_rect)
 
-        font.setPointSize(9)
-        p.setFont(font)
-        hud_text = QColor("#e6e9ef") if dark_canvas else QColor(c["text"])
-        hud_bg = (
-            QColor(15, 17, 21, 190) if has_drr else QColor(c["card_hi"])
-        )
-        hud_border = (
-            QColor(255, 255, 255, 36) if has_drr else QColor(c["border"])
-        )
-        inner_hud = QRectF(rect.adjusted(10, 10, -10, -10))
+        p.setFont(_clinical_font(9.0, bold=False))
+        p.setPen(QColor(c["muted"]))
+        fm_r = p.fontMetrics()
 
-        if self._meta:
-            self._draw_hud_pill(
-                p, inner_hud, self._meta, Qt.AlignTop | Qt.AlignLeft,
-                hud_text, hud_bg, hud_border,
-            )
-        if self._points:
-            pts_arr = np.asarray(self._points, dtype=float)
-            px0, py0 = pts_arr.min(axis=0)
-            px1, py1 = pts_arr.max(axis=0)
-            bbox_txt = (
-                f"{len(self._points)} pts  ·  "
-                f"x [{px0:.1f}, {px1:.1f}] mm  ·  "
-                f"y [{py0:.1f}, {py1:.1f}] mm  ·  "
-                f"grid {step:g} mm"
-            )
-            self._draw_hud_pill(
-                p, inner_hud, bbox_txt, Qt.AlignBottom | Qt.AlignLeft,
-                hud_text, hud_bg, hud_border,
-            )
+        # Bottom X (mm) ruler labels
+        last_x_right = -1e9
+        for k in range(n_gx):
+            gx = gx_start + k * step
+            px = cx_w + (gx - cx_d) * scale
+            if view_rect.left() + 8.0 <= px <= view_rect.right() - 8.0:
+                lbl = _fmt_ruler_mm(gx)
+                tw = fm_r.horizontalAdvance(lbl)
+                lx = px - 0.5 * tw
+                if lx < last_x_right + 6.0:
+                    continue
+                p.drawText(
+                    QRectF(lx - 2.0, view_rect.bottom() + 4.0, tw + 4.0, fm_r.height() + 2.0),
+                    Qt.AlignHCenter | Qt.AlignTop,
+                    lbl,
+                )
+                last_x_right = lx + tw
+
+        # Left Y (mm) ruler labels
+        last_y_top = 1e9
+        for k in range(n_gy):
+            gy = gy_start + k * step
+            py = cy_w - (gy - cy_d) * scale
+            if view_rect.top() + 10.0 <= py <= view_rect.bottom() - 10.0:
+                lbl = _fmt_ruler_mm(gy)
+                th = fm_r.height()
+                ty = py - 0.5 * th
+                if ty + th > last_y_top - 3.0:
+                    continue
+                p.drawText(
+                    QRectF(2.0, ty, self._LEFT_GUTTER - 7.0, th),
+                    Qt.AlignRight | Qt.AlignVCenter,
+                    lbl,
+                )
+                last_y_top = ty
 
 
 # ---------------------------------------------------------------------------
@@ -315,23 +824,96 @@ def _convex_hull(points):
         return None
 
 
-def _simplify_rdp(points, tolerance):
-    try:
-        import rdp
+def _rdp_open_2d(pts: np.ndarray, tolerance: float) -> np.ndarray:
+    """Iterative pure-NumPy 2D Ramer-Douglas-Peucker on an open polyline."""
+    n = len(pts)
+    if n <= 2:
+        return pts.copy()
+    keep = np.zeros(n, dtype=bool)
+    keep[0] = True
+    keep[-1] = True
+    stack = [(0, n - 1)]
 
-        out = rdp.rdp(np.asarray(points, dtype=np.float64), epsilon=tolerance)
+    while stack:
+        i0, i1 = stack.pop()
+        if i1 - i0 <= 1:
+            continue
+        p0 = pts[i0]
+        chord = pts[i1] - p0
+        seg = pts[i0 + 1 : i1]
+        l2 = float(chord[0] * chord[0] + chord[1] * chord[1])
+        if l2 <= 1e-18:
+            dists = np.hypot(seg[:, 0] - p0[0], seg[:, 1] - p0[1])
+        else:
+            t = np.clip(((seg - p0) @ chord) / l2, 0.0, 1.0)
+            proj = p0 + t[:, None] * chord
+            dists = np.hypot(seg[:, 0] - proj[:, 0], seg[:, 1] - proj[:, 1])
+        rel_idx = int(np.argmax(dists))
+        if float(dists[rel_idx]) > tolerance:
+            split = i0 + 1 + rel_idx
+            keep[split] = True
+            stack.append((i0, split))
+            stack.append((split, i1))
+
+    return pts[keep]
+
+
+def _simplify_rdp(points, tolerance):
+    """Pure-NumPy 2D Ramer-Douglas-Peucker simplification (closed-loop safe)."""
+    if not points or len(points) < 3 or tolerance <= 0:
+        return [tuple(map(float, p)) for p in points]
+
+    arr = np.asarray(points, dtype=np.float64)
+    is_closed = float(np.hypot(*(arr[0] - arr[-1]))) <= 1e-6
+    if is_closed:
+        ring = arr[:-1]
+        if len(ring) < 3:
+            return [tuple(p) for p in ring.tolist()]
+        anchor = int(np.argmin(ring[:, 0] + ring[:, 1]))
+        rolled = np.roll(ring, -anchor, axis=0)
+        opp = int(np.argmax(np.sum((rolled - rolled[0]) ** 2, axis=1)))
+        if opp <= 0 or opp >= len(rolled):
+            out = _rdp_open_2d(rolled, float(tolerance))
+        else:
+            half1 = _rdp_open_2d(rolled[: opp + 1], float(tolerance))
+            half2 = _rdp_open_2d(
+                np.vstack((rolled[opp:], rolled[0:1])), float(tolerance)
+            )
+            out = np.vstack((half1[:-1], half2[:-1]))
         return [tuple(p) for p in out.tolist()]
-    except ImportError:
-        return None
+
+    out = _rdp_open_2d(arr, float(tolerance))
+    return [tuple(p) for p in out.tolist()]
 
 
 def _simplify_vw(points, area_threshold):
+    """Visvalingam-Whyatt simplification with pure-NumPy closed-ring fallback."""
+    if not points or len(points) < 4 or area_threshold <= 0:
+        return [tuple(map(float, p)) for p in points]
     try:
         from simplification.cutil import simplify_coords_vw
 
         return [tuple(p) for p in simplify_coords_vw(list(points), area_threshold)]
     except ImportError:
-        return None
+        pts = [tuple(map(float, p)) for p in points]
+        if len(pts) >= 2 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) <= 1e-6:
+            pts = pts[:-1]
+        while len(pts) > 3:
+            m = len(pts)
+            min_area = float("inf")
+            min_idx = -1
+            for i in range(m):
+                ax, ay = pts[(i - 1) % m]
+                bx, by = pts[i]
+                cx, cy = pts[(i + 1) % m]
+                area = 0.5 * abs(ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+                if area < min_area:
+                    min_area = area
+                    min_idx = i
+            if min_area >= area_threshold or min_idx < 0:
+                break
+            pts.pop(min_idx)
+        return pts
 
 
 def _bev_axis_decomposition(proj_axis_ijk: int):
@@ -355,9 +937,10 @@ def _vtk_volume_to_numpy(vtk_image):
         return None
 
 
-def cross_section_polygon_from_mask(vtk_mask, proj_axis_ijk: int):
-    """Extract ordered 3D world-space contour vertices on the max-area BEV slice.
+def cross_section_loops_from_mask(vtk_mask, proj_axis_ijk: int):
+    """Extract ordered 3D world-space contour loops on the max-area BEV slice.
 
+    Returns ``list[list[tuple[float, float, float]]]`` sorted largest-loop-first.
     Pads the 2D binary slice with a 1-voxel zero border before running
     ``vtkContourFilter`` + ``vtkStripper`` so structures touching the CT
     grid boundary still produce closed loops.
@@ -426,12 +1009,22 @@ def cross_section_polygon_from_mask(vtk_mask, proj_axis_ijk: int):
         return []
 
     loops.sort(key=len, reverse=True)
-    xy = np.vstack(loops).astype(np.float64)
-    world = np.broadcast_to(origin, (xy.shape[0], 3)).copy()
-    world[:, proj_axis_ijk] += float(best_idx) * float(spacing[proj_axis_ijk])
-    world[:, cols_ijk] += xy[:, 0]
-    world[:, rows_ijk] += xy[:, 1]
-    return [tuple(row) for row in world.tolist()]
+    world_loops: list[list[tuple[float, float, float]]] = []
+    proj_offset = float(best_idx) * float(spacing[proj_axis_ijk])
+    for lp in loops:
+        xy = lp.astype(np.float64)
+        world = np.broadcast_to(origin, (xy.shape[0], 3)).copy()
+        world[:, proj_axis_ijk] += proj_offset
+        world[:, cols_ijk] += xy[:, 0]
+        world[:, rows_ijk] += xy[:, 1]
+        world_loops.append([tuple(row) for row in world.tolist()])
+    return world_loops
+
+
+def cross_section_polygon_from_mask(vtk_mask, proj_axis_ijk: int):
+    """Extract ordered 3D world-space contour vertices on the max-area BEV slice."""
+    world_loops = cross_section_loops_from_mask(vtk_mask, proj_axis_ijk)
+    return [pt for lp in world_loops for pt in lp]
 
 
 def apply_margin_and_simplify(points, margin_mm, method, tolerance, use_convex_hull):
@@ -455,19 +1048,9 @@ def apply_margin_and_simplify(points, margin_mm, method, tolerance, use_convex_h
             points = hulled
 
     if method == "RDP" and tolerance > 0:
-        out = _simplify_rdp(points, tolerance)
-        if out is None:
-            warnings.append("rdp not installed — skipped RDP simplification")
-        else:
-            points = out
+        points = _simplify_rdp(_ensure_closed(points), tolerance)
     elif method == "Visvalingam-Whyatt" and tolerance > 0:
-        out = _simplify_vw(points, tolerance * tolerance)
-        if out is None:
-            warnings.append(
-                "simplification not installed — skipped Visvalingam-Whyatt"
-            )
-        else:
-            points = out
+        points = _simplify_vw(_ensure_closed(points), tolerance * tolerance)
 
     return points, warnings
 
@@ -478,9 +1061,9 @@ def apply_margin_and_simplify(points, margin_mm, method, tolerance, use_convex_h
 
 
 class CollimatorPanel(BasePanel):
-    """Beam's-eye-view aperture designer and TOPAS .ap exporter."""
+    """Beam's Eye View (BEV) aperture designer and TOPAS .ap exporter."""
 
-    title = "CC"
+    title = "Collimator"
 
     def _build(self):
         self.rtstruct_path: str | None = None
@@ -504,7 +1087,7 @@ class CollimatorPanel(BasePanel):
 
         _, tgt = self._collapsible_section("Target (PTV)", sb, expanded=True)
         self.ptv_label = QLabel(
-            "No PTV selected — choose one in the CT tab (Structures → PTV)."
+            "No Target (PTV) selected. Choose one in the CT tab (Structures → PTV)."
         )
         self.ptv_label.setWordWrap(True)
         self.ptv_label.setObjectName("mutedLabel")
@@ -514,6 +1097,15 @@ class CollimatorPanel(BasePanel):
         ap_form = QFormLayout()
         ap_form.setContentsMargins(0, 0, 0, 0)
         ap_form.setSpacing(4)
+
+        self.margin_spin = NoScrollDoubleSpinBox()
+        self.margin_spin.setRange(0.0, 50.0)
+        self.margin_spin.setSingleStep(0.1)
+        self.margin_spin.setDecimals(2)
+        self.margin_spin.setValue(0.0)
+        self.margin_spin.setSuffix(" mm")
+        self.margin_spin.setToolTip("Radial aperture margin around Target (PTV) in mm.")
+        ap_form.addRow("Margin:", self.margin_spin)
 
         self.simplify_combo = QComboBox()
         self.simplify_combo.addItems(SIMPLIFY_METHODS)
@@ -537,42 +1129,33 @@ class CollimatorPanel(BasePanel):
         tol_row.addWidget(self.tol_unit)
         tol_row.addStretch()
         ap_form.addRow("Tolerance:", tol_row)
-
-        self.margin_spin = NoScrollDoubleSpinBox()
-        self.margin_spin.setRange(0.0, 50.0)
-        self.margin_spin.setSingleStep(0.1)
-        self.margin_spin.setDecimals(2)
-        self.margin_spin.setValue(0.0)
-        self.margin_spin.setSuffix(" mm")
-        ap_form.addRow("Margin:", self.margin_spin)
         ap.addLayout(ap_form)
 
-        self.hull_cb = QCheckBox("Apply convex hull")
+        self.hull_cb = QCheckBox("Convex hull")
         self.hull_cb.setChecked(True)
         ap.addWidget(self.hull_cb)
 
-        _, cx = self._collapsible_section("DICOM Shift", sb)
-        self.push_cax_cb = QCheckBox("Push DICOM shift to MC (Patient/TransX,Y)")
+        _, cx = self._collapsible_section("Central Axis (CAX)", sb)
+        self.push_cax_cb = QCheckBox("Align Target (PTV) to CAX in Monte Carlo")
         self.push_cax_cb.setChecked(True)
         self.push_cax_cb.setToolTip(
-            "When sending to Monte Carlo, enable Patient/TransX and "
-            "Patient/TransY override so the DICOM volume aligns the ROI "
-            "centroid with the aperture CAX."
+            "When sending to Monte Carlo, set Patient/TransX and Patient/TransY "
+            "so the CT volume aligns the PTV centroid with the Central Axis (CAX)."
         )
         cx.addWidget(self.push_cax_cb)
 
-        self.btn_extract = QPushButton("Extract / Update BEV")
+        self.btn_extract = QPushButton("Update BEV")
         self.btn_extract.setObjectName("primaryButton")
         self.btn_extract.clicked.connect(lambda: self._on_extract_bev(silent=False))
         sb.addWidget(self.btn_extract)
 
         _, ex = self._collapsible_section("Export", sb, expanded=True)
-        self.btn_export = QPushButton("Save .ap…")
+        self.btn_export = QPushButton("Export Aperture (.ap)…")
         self.btn_export.setEnabled(False)
         self.btn_export.clicked.connect(self._on_export_ap)
         ex.addWidget(self.btn_export)
 
-        self.btn_to_mc = QPushButton("Send to Monte Carlo →")
+        self.btn_to_mc = QPushButton("Send to Monte Carlo")
         self.btn_to_mc.setEnabled(False)
         self.btn_to_mc.clicked.connect(self._on_send_to_mc)
         ex.addWidget(self.btn_to_mc)
@@ -619,8 +1202,8 @@ class CollimatorPanel(BasePanel):
             if not silent:
                 QMessageBox.information(
                     self,
-                    "No structures in CT tab",
-                    "Load an RTStruct or NIfTI segmentation in the CT tab first.",
+                    "No Structures",
+                    "Load a Structure Set or segmentation in the CT tab first.",
                 )
             return
 
@@ -633,7 +1216,7 @@ class CollimatorPanel(BasePanel):
                 "roi_name": name,
                 "vtk_mask": mask,
                 "n_planes": None,
-                "source": "ct-structures",
+                "source": "CT",
             }
 
         stale = set(self._contour_cache) - set(contours)
@@ -644,13 +1227,13 @@ class CollimatorPanel(BasePanel):
             if not silent:
                 QMessageBox.information(
                     self,
-                    "No usable structures",
+                    "No Usable Structures",
                     "The CT tab's structures contained no mask volumes.",
                 )
             return
 
         rt_path = getattr(self.app.ct_panel, "rtstruct_path", None)
-        descriptor = f"From CT panel — {len(contours)} ROI(s)" + (
+        descriptor = f"From CT — {len(contours)} structure(s)" + (
             f" ({Path(rt_path).name})" if rt_path else ""
         )
         self._populate_rois(contours, descriptor, silent=silent)
@@ -660,7 +1243,7 @@ class CollimatorPanel(BasePanel):
             self,
             "Open RT Structure Set",
             "",
-            "RTSTRUCT (*.dcm *.DCM);;All files (*)",
+            "RT Structure Set (*.dcm *.DCM);;All files (*)",
         )
         if path:
             self._load_rtstruct(path)
@@ -669,19 +1252,19 @@ class CollimatorPanel(BasePanel):
         try:
             ds = pydicom.dcmread(path, force=True)
         except Exception as exc:
-            QMessageBox.critical(self, "Error", f"Could not read RTStruct:\n{exc}")
+            QMessageBox.critical(self, "Load Failed", f"Could not read Structure Set:\n{exc}")
             return
 
         if getattr(ds, "Modality", None) != "RTSTRUCT":
             QMessageBox.warning(
-                self, "Not an RTSTRUCT", "Selected file is not an RT Structure Set."
+                self, "Invalid Modality", "Selected file is not an RT Structure Set."
             )
             return
 
         if not hasattr(ds, "StructureSetROISequence") or not hasattr(ds, "ROIContourSequence"):
             QMessageBox.warning(
                 self,
-                "Empty RTSTRUCT",
+                "Empty Structure Set",
                 "RT Structure Set has no ROI definitions or contour data.",
             )
             return
@@ -707,11 +1290,11 @@ class CollimatorPanel(BasePanel):
                     "roi_name": name,
                     "planes": planes,
                     "n_planes": len(planes),
-                    "source": "rtstruct",
+                    "source": "RT Structure Set",
                 }
 
         if not contours:
-            QMessageBox.information(self, "Empty RTSTRUCT", "No contour data found.")
+            QMessageBox.information(self, "Empty Structure Set", "No contour data found.")
             return
 
         self.rtstruct_path = path
@@ -735,7 +1318,7 @@ class CollimatorPanel(BasePanel):
         self._ptv_display = display
 
         if display is not None:
-            self.ptv_label.setText(f"PTV: {self.bev_contours[display]['roi_name']}")
+            self.ptv_label.setText(f"Target (PTV): {self.bev_contours[display]['roi_name']}")
             self._on_extract_bev(silent=silent)
         else:
             self.bev_points = []
@@ -745,11 +1328,11 @@ class CollimatorPanel(BasePanel):
             self.summary_label.setText("")
             if not self.bev_contours:
                 self.ptv_label.setText(
-                    "No contours loaded — load an RTStruct or NIfTI seg in the CT tab."
+                    "No structures loaded. Load a Structure Set or segmentation in the CT tab."
                 )
             else:
                 self.ptv_label.setText(
-                    "No PTV selected — choose one in the CT tab (Structures → PTV)."
+                    "No Target (PTV) selected. Choose one in the CT tab (Structures → PTV)."
                 )
             if hasattr(self.app, "update_workflow_status"):
                 self.app.update_workflow_status()
@@ -759,7 +1342,7 @@ class CollimatorPanel(BasePanel):
     # ------------------------------------------------------------------
 
     def _on_simplify_changed(self, method: str):
-        self.tol_unit.setText("mm² (area)" if method == "Visvalingam-Whyatt" else "mm")
+        self.tol_unit.setText("mm²" if method == "Visvalingam-Whyatt" else "mm")
 
     def _on_aperture_param_changed(self, *_args):
         if self._ptv_display:
@@ -772,17 +1355,34 @@ class CollimatorPanel(BasePanel):
         cached = self._contour_cache.get(name)
         if cached is not None and cached[0] == key:
             return cached[1]
-        pts_3d = cross_section_polygon_from_mask(mask_vtk, proj_axis_ijk)
-        self._contour_cache[name] = (key, pts_3d)
-        return pts_3d
+        loops_3d = cross_section_loops_from_mask(mask_vtk, proj_axis_ijk)
+        self._contour_cache[name] = (key, loops_3d)
+        return loops_3d
+
+    def _bev_orientation_labels(self, r_img, u_img) -> dict[str, str]:
+        """Compute exact BEV portal edge labels verified against LPS projection."""
+        ct = self.app.ct_panel
+        M = np.column_stack((
+            np.asarray(ct.F, dtype=np.float64),
+            np.asarray(ct.G, dtype=np.float64),
+            np.asarray(ct.N, dtype=np.float64),
+        ))
+        r_lps = (M @ np.asarray(r_img, dtype=np.float64)).tolist()
+        u_lps = (M @ np.asarray(u_img, dtype=np.float64)).tolist()
+        return {
+            "R": utils.lps_to_label(r_lps),
+            "L": utils.lps_to_label([-v for v in r_lps]),
+            "T": utils.lps_to_label(u_lps),
+            "B": utils.lps_to_label([-v for v in u_lps]),
+        }
 
     def _on_extract_bev(self, silent: bool = False):
         if not self.bev_contours:
             if not silent:
                 QMessageBox.warning(
                     self,
-                    "No contours",
-                    "Load an RTStruct or NIfTI segmentation in the CT tab first.",
+                    "No Structures",
+                    "Load a Structure Set or segmentation in the CT tab first.",
                 )
             return
 
@@ -791,8 +1391,8 @@ class CollimatorPanel(BasePanel):
             if not silent:
                 QMessageBox.information(
                     self,
-                    "No PTV",
-                    "Select a PTV in the CT tab (Structures → PTV) first.",
+                    "No Target (PTV)",
+                    "Select a Target (PTV) in the CT tab (Structures → PTV) first.",
                 )
             return
 
@@ -800,7 +1400,7 @@ class CollimatorPanel(BasePanel):
             r_img, u_img, image_origin, proj_axis_ijk = self._bev_projection_axes()
         except RuntimeError as exc:
             if not silent:
-                QMessageBox.warning(self, "No CT loaded", str(exc))
+                QMessageBox.warning(self, "No CT Loaded", str(exc))
             else:
                 self.summary_label.setText(str(exc))
             return
@@ -810,27 +1410,37 @@ class CollimatorPanel(BasePanel):
         origin = np.asarray(image_origin, dtype=np.float64)
 
         if "vtk_mask" in payload:
-            pts_3d = self._cached_mask_contour(
+            loops_3d = self._cached_mask_contour(
                 display, payload["vtk_mask"], proj_axis_ijk
             )
-            origin_text = f"A/P cross-section: {len(pts_3d)} source pts"
+            pts_3d = [pt for lp in loops_3d for pt in lp]
+            origin_text = f"{len(pts_3d)} contour pts"
         else:
             planes = payload.get("planes")
             pts_3d = max(planes, key=len) if planes else payload.get("points_3d", [])
-            origin_text = f"Source plane: {len(pts_3d)} pts"
+            loops_3d = [pts_3d] if pts_3d else []
+            origin_text = f"{len(pts_3d)} source pts"
 
         if not pts_3d:
             if not silent:
-                QMessageBox.warning(self, "No data", "ROI has no usable contour data.")
+                QMessageBox.warning(self, "No Contour Data", "Selected Target (PTV) has no usable contour points.")
             else:
-                self.summary_label.setText("Selected PTV contains no contour points.")
+                self.summary_label.setText("Selected Target (PTV) contains no contour points.")
             return
 
+        proj_mat = np.column_stack((r_img, u_img))
         offsets = np.asarray(pts_3d, dtype=np.float64) - origin
-        proj = offsets @ np.column_stack((r_img, u_img))
+        proj = offsets @ proj_mat
         roi_cx, roi_cy = float(proj[:, 0].mean()), float(proj[:, 1].mean())
-        rel_arr = proj - np.array([roi_cx, roi_cy])
+        cax_shift = np.array([roi_cx, roi_cy])
+        rel_arr = proj - cax_shift
         relative = [tuple(pt) for pt in rel_arr.tolist()]
+
+        rel_loops: list[list[tuple[float, float]]] = []
+        for lp in loops_3d:
+            if len(lp) >= 3:
+                lp_proj = (np.asarray(lp, dtype=np.float64) - origin) @ proj_mat - cax_shift
+                rel_loops.append(_ensure_closed([tuple(pt) for pt in lp_proj.tolist()]))
 
         dicom_cx, dicom_cy = self._dicom_center_bev(r_img, u_img)
         delta_x = roi_cx - dicom_cx
@@ -842,14 +1452,19 @@ class CollimatorPanel(BasePanel):
         tol = self.tol_spin.value()
         use_hull = self.hull_cb.isChecked()
 
+        source_for_ap = (
+            relative
+            if use_hull or not rel_loops
+            else rel_loops[0][:-1]
+        )
         processed, warnings = apply_margin_and_simplify(
-            relative, margin, method, tol, use_hull
+            source_for_ap, margin, method, tol, use_hull
         )
         if len(processed) < 3:
             if not silent:
                 QMessageBox.warning(
                     self,
-                    "Polygon too small",
+                    "Aperture Too Small",
                     "Fewer than 3 vertices remain after simplification. "
                     "Reduce tolerance and try again.",
                 )
@@ -867,28 +1482,36 @@ class CollimatorPanel(BasePanel):
             r_img, u_img, proj_axis_ijk, roi_cx, roi_cy
         )
         dx, dy = self.last_dicom_shift_mm
-        meta = (
-            f"PTV: {roi_name}  ({payload['source']})\n"
-            f"margin {margin:.1f} mm  ·  {method} (tol {tol:.2f})  ·  "
-            f"hull {'on' if use_hull else 'off'}\n"
-            f"DICOM shift ({dx:.1f}, {dy:.1f}) mm"
-        )
+        parts = [f"Margin {margin:.2f} mm"]
+        if method != "None":
+            parts.append(f"{method} ({tol:.2f})")
+        if use_hull:
+            parts.append("Hull")
+        parts.append(f"CAX shift ({_fmt_signed_mm(dx, 1)}, {_fmt_signed_mm(dy, 1)}) mm")
+        meta = " · ".join(parts)
+
+        orient_labels = self._bev_orientation_labels(r_img, u_img)
         self.preview.set_bev(
             processed,
-            original_points=_ensure_closed(relative),
+            original_points=rel_loops[0] if rel_loops else _ensure_closed(relative),
             meta=meta,
             drr_image=drr_img,
             drr_extent=drr_extent,
+            roi_name=roi_name,
+            orient_labels=orient_labels,
+            original_loops=rel_loops,
         )
 
+        n_uniq = _unique_vertex_count(processed)
+        area_mm2 = _polygon_area_mm2(processed)
         warn_txt = ("\n" + "\n".join(f"Note: {w}" for w in warnings)) if warnings else ""
         self.summary_label.setText(
-            f"Aperture: {len(processed)} vertices · {origin_text}{warn_txt}"
+            f"Aperture: {n_uniq} vertices · {area_mm2:.1f} mm² · {origin_text}{warn_txt}"
         )
         self.btn_export.setEnabled(True)
         self.btn_to_mc.setEnabled(True)
         self.app.statusBar().showMessage(
-            f"BEV extracted for {roi_name} ({len(processed)} pts)"
+            f"BEV updated for {roi_name} ({n_uniq} vertices, {area_mm2:.1f} mm²)"
         )
         if hasattr(self.app, "update_workflow_status"):
             self.app.update_workflow_status()
@@ -898,7 +1521,7 @@ class CollimatorPanel(BasePanel):
             return
         path, _ = QFileDialog.getSaveFileName(
             self,
-            "Export TOPAS aperture",
+            "Export TOPAS Aperture",
             self._suggest_filename(),
             "TOPAS aperture (*.ap);;All files (*)",
         )
@@ -907,11 +1530,11 @@ class CollimatorPanel(BasePanel):
         try:
             self._write_ap_file(path, self.bev_points)
         except OSError as exc:
-            QMessageBox.critical(self, "Export failed", f"Could not write file:\n{exc}")
+            QMessageBox.critical(self, "Export Failed", f"Could not write file:\n{exc}")
             return
         self.app.statusBar().showMessage(f"Exported aperture: {path}")
         QMessageBox.information(
-            self, "Exported", f"Wrote {len(self.bev_points)} points to:\n{path}"
+            self, "Aperture Exported", f"Wrote {len(self.bev_points)} points to:\n{path}"
         )
 
     def _on_send_to_mc(self):
@@ -930,7 +1553,7 @@ class CollimatorPanel(BasePanel):
             tmp.close()
             self._temp_ap_path = tmp.name
         except OSError as exc:
-            QMessageBox.critical(self, "Failed", f"Could not write temp .ap:\n{exc}")
+            QMessageBox.critical(self, "Export Failed", f"Could not write temporary .ap:\n{exc}")
             return
 
         if prev_tmp and prev_tmp != self._temp_ap_path and os.path.exists(prev_tmp):
@@ -952,8 +1575,8 @@ class CollimatorPanel(BasePanel):
         except Exception as exc:
             QMessageBox.critical(
                 self,
-                "Monte Carlo error",
-                f"Failed to push aperture into MC tab:\n{exc}",
+                "Monte Carlo Error",
+                f"Failed to send aperture to Monte Carlo:\n{exc}",
             )
             return
 
@@ -968,7 +1591,7 @@ class CollimatorPanel(BasePanel):
         self.app.statusBar().showMessage(msg)
 
     # ------------------------------------------------------------------
-    # Orientation / cached DRR helpers
+    # Orientation / cached radiograph DRR helpers
     # ------------------------------------------------------------------
 
     def _bev_projection_axes(self):
@@ -976,7 +1599,7 @@ class CollimatorPanel(BasePanel):
         ct = self.app.ct_panel
         if getattr(ct, "image", None) is None:
             raise RuntimeError(
-                "Load a CT in the CT tab first — BEV needs the volume orientation."
+                "No CT loaded. Load a CT volume in the CT tab first."
             )
         F = np.asarray(ct.F, dtype=np.float64)
         G = np.asarray(ct.G, dtype=np.float64)
@@ -999,7 +1622,7 @@ class CollimatorPanel(BasePanel):
         return float(center_offset @ r_img), float(center_offset @ u_img)
 
     def _compute_drr(self, r_img, u_img, proj_axis_ijk, cax_x, cax_y):
-        """Cached anterior MIP DRR in ROI-centroid-relative BEV mm coordinates."""
+        """Cached planar radiograph DRR (ray-sum attenuation + bone emphasis)."""
         ct = self.app.ct_panel
         image = getattr(ct, "image", None)
         if image is None:
@@ -1027,11 +1650,40 @@ class CollimatorPanel(BasePanel):
             spacing = image.GetSpacing()
             np_axis, rows_ijk, cols_ijk = _bev_axis_decomposition(proj_axis_ijk)
 
-            mip = vol.max(axis=np_axis).astype(np.float32, copy=False)
-            lo, hi = np.percentile(mip, [2.0, 98.0])
-            if hi <= lo:
-                hi = lo + 1.0
-            gray = (np.clip((mip - lo) / (hi - lo), 0.0, 1.0) * 255.0).astype(np.uint8)
+            # Physical linear attenuation ray-sum (mu/mu_water = 1 + HU/1000) + bone emphasis
+            hu_clamped = np.maximum(vol, -1000)
+            ray_sum = (hu_clamped.mean(axis=np_axis, dtype=np.float32) + 1000.0) * 1e-3
+
+            bone_excess = np.maximum(vol, 170) - 170
+            bone_mean = bone_excess.mean(axis=np_axis, dtype=np.float32)
+            bone_mip = bone_excess.max(axis=np_axis).astype(np.float32, copy=False)
+
+            fg = ray_sum > 0.025
+            has_fg = int(np.count_nonzero(fg)) >= 16
+            sample_soft = ray_sum[fg] if has_fg else ray_sum.ravel()
+            s_lo, s_hi = np.percentile(sample_soft, [2.0, 99.6])
+            if s_hi <= s_lo:
+                s_hi = s_lo + 1e-3
+            soft_norm = np.clip((ray_sum - float(s_lo)) / float(s_hi - s_lo), 0.0, 1.0)
+            soft_comp = np.log1p(2.4 * soft_norm) / math.log1p(2.4)
+
+            bm_ref = float(np.percentile(bone_mean[fg] if has_fg else bone_mean, 99.7))
+            bx_ref = float(np.percentile(bone_mip[fg] if has_fg else bone_mip, 99.8))
+            bone_norm = 0.0
+            if bm_ref > 1e-6 or bx_ref > 1e-6:
+                b_mean_n = np.clip(bone_mean / max(bm_ref, 1e-6), 0.0, 1.1)
+                b_mip_n = np.clip(bone_mip / max(bx_ref, 1e-6), 0.0, 1.1)
+                bone_norm = 0.65 * b_mean_n + 0.35 * b_mip_n
+
+            blended = 0.56 * soft_comp + 0.44 * bone_norm
+            b_sample = blended[fg] if has_fg else blended.ravel()
+            b_lo, b_hi = np.percentile(b_sample, [1.5, 99.85])
+            if b_hi <= b_lo:
+                b_hi = b_lo + 1e-3
+            norm_img = np.clip((blended - float(b_lo)) / float(b_hi - b_lo), 0.0, 1.0)
+            if has_fg and np.any(~fg):
+                norm_img = np.where(fg, 0.05 + 0.85 * norm_img, 0.0)
+            gray = (norm_img * 255.0).astype(np.uint8)
 
             M = np.column_stack((
                 np.asarray(ct.F, dtype=np.float64),
@@ -1074,7 +1726,7 @@ class CollimatorPanel(BasePanel):
     def _require_polygon(self):
         if not self.bev_points or len(self.bev_points) < 3:
             QMessageBox.warning(
-                self, "No polygon", "Extract a BEV polygon first."
+                self, "No Aperture", "Extract a Beam's Eye View (BEV) aperture first."
             )
             return False
         return True

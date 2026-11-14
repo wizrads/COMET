@@ -4,11 +4,12 @@
 
 A PySide6 + VTK treatment-planning shell for clinical and preclinical (UHDR /
 small-animal) FLASH radiotherapy with centered five-tab navigation (`Home`,
-`CT`, `CC`, `MC`, `DVH`) and a dark/light clinical theme (`Ctrl+D`). The CT tab
-is a 2×2 MPR + 3D viewer with a five-section accordion sidebar; `Collimator`
-extracts BEV apertures over a DRR, `Monte Carlo` composes and runs TOPAS
-simulations without modifying user templates, and `DVH` computes cached DVHs,
-DRVHs, and publication PDF exports.
+`CT`, `Collimator`, `Monte Carlo`, `DVH`), clinical Arial typography, and a
+dark/light clinical theme (`Ctrl+D`). The CT tab is a 2×2 MPR + 3D viewer with a
+five-section accordion sidebar; `Collimator` extracts BEV apertures over a
+radiograph DRR portal, `Monte Carlo` composes and runs TOPAS simulations without
+modifying user templates, and `DVH` computes cached DVHs, live reactive DRVHs,
+and publication PDF exports.
 
 A minimal pure-VTK fallback (`archive/vtk_ct_view.py`) is invoked via the
 `--vtk` flag and bypasses Qt entirely.
@@ -93,24 +94,24 @@ Centered tab bar above the content frame with a top-right `Light` / `Dark`
 theme toggle (`Ctrl+D`). `Ctrl+1`…`Ctrl+5` jump to the corresponding tab via
 `MainWindow.navigate_to(key)`.
 
-| Key   | Tab label | Menu label  | Panel           |
-| ----- | --------- | ----------- | --------------- |
-| home  | Home      | Home        | HomePanel       |
-| ct    | CT        | CT          | CTViewerPanel   |
-| cc    | CC        | Collimator  | CollimatorPanel |
-| mc    | MC        | Monte Carlo | MonteCarloPanel |
-| dvh   | DVH       | DVH         | DVHPanel        |
+| Key   | Tab label   | Menu label  | Panel           |
+| ----- | ----------- | ----------- | --------------- |
+| home  | Home        | Home        | HomePanel       |
+| ct    | CT          | CT          | CTViewerPanel   |
+| cc    | Collimator  | Collimator  | CollimatorPanel |
+| mc    | Monte Carlo | Monte Carlo | MonteCarloPanel |
+| dvh   | DVH         | DVH         | DVHPanel        |
 
 ## Home panel layout
 
 Centered container (`max-width: 940 px`) stacked top-to-bottom:
 
 - Title: **FLASH TPS** + subtitle *For research use only*
-- **Workflow stepper**: 6 compact chips (`Load CT` → `Contours + PTV` → `Collimator BEV` → `Monte Carlo` → `Normalize` → `DVH Review`)
-- **Workspace Status** group: 4 rows — CT Volume, Structures, PTV, Dose
-- **Recent Files** group: 3 columns — CT Data, Dose Files, RT Structs
+- **Workflow stepper**: 6 compact chips (`Load CT` → `Structures & PTV` → `Collimator (BEV)` → `Monte Carlo` → `Normalize Dose` → `DVH Evaluation`)
+- **Workspace Status** group: 4 rows — CT Volume, Structures, Target (PTV), RT Dose
+- **Recent Files** group: 3 columns — CT Volumes, RT Dose, Structure Sets
   (categories `ct`, `dose`, `rtstruct` in `RecentFilesManager(max_items=10)`)
-- **Action row**: `Save Study…` · `Open Study…` · `Load CT…` · `Load Dose…` · `Load RTSTRUCT…`
+- **Action row**: `Save Study` · `Open Study…` · `Load CT…` · `Load RT Dose…` · `Load Structure Set…`
 
 Status labels, workflow badges, and recent-file buttons refresh via
 `HomePanel.refresh_status()`. While `ct_panel.busy` is active, load/study
@@ -152,12 +153,12 @@ Sidebar is on the right, scrollable (`QScrollArea`).
 Five accordion sections (one open at a time); loading something opens its
 section.
 
-- **Data**: Load CT / RTStruct / NIfTI Seg / RTDose
-- **View**: Window/Level, 3D Surface ISO + opacity, rulers
-- **Structures**: structure list, opacity, fill, contouring
-- **Dose**: dose overlay + opacity, isodose, **Dose Normalization** (below)
+- **Data**: Load CT / Structure Set / Segmentation / RT Dose
+- **View**: Window/Level (HU), 3D Surface Threshold (HU) + Opacity, Toggle Rulers (mm)
+- **Structures**: structure list, Target (PTV) selector, opacity, fill, interactive contouring
+- **Dose**: Color Wash / Isodose Lines / Dose Rate (Wash & Isodose) + opacity, **Dose Normalization** (below)
 - **More**: independent collapsibles — RCF Film Overlay (see below), Trim
-  Contours, Flip, Export (Save NIfTI / DICOM)
+  Contours, Orientation, Export (`Export CT (NIfTI)…` / `Export CT (DICOM)…`)
 
 Window presets and zoom are in the viewer toolbar; slice sliders are on each
 MPR view.
@@ -268,6 +269,19 @@ See the file layout; method names below live in the matching `panels/ct/` module
 - `_on_load_rtdose()` — opens file dialog (used by HomePanel "Load Dose…")
 - `cleanup()` — disables slice planes, finalizes VTK widget
 
+## Collimator panel — BEV portal & TOPAS `.ap` export
+
+Projects the CT tab's selected `Target (PTV)` onto the anterior BEV plane
+`(LPS-X, LPS-Z)` centered on `CAX (0, 0)` at the PTV centroid, preserving
+multi-loop target contours (`cross_section_loops_from_mask`), optional radial
+margin, convex hull, and pure-NumPy 2D polygon simplification (`RDP` or
+`Visvalingam-Whyatt`). `BEVPreview` renders a clinical collimator portal with
+exterior `QPainterPath` block shading, log-attenuation + bone-emphasized cached
+DRR radiograph, verified `R/L/S/I` edge labels, exterior millimeter frame
+rulers, scale bar, and mouse-wheel zoom / drag pan / double-click reset, then
+exports `.ap` or hands off aperture + `Patient/TransX,Y` CAX shift directly to
+Monte Carlo.
+
 ## Monte Carlo panel — read-only template composition
 
 The MC sidebar treats user templates and parameter files as **read-only**:
@@ -359,7 +373,7 @@ A TOPAS scorer covers the cropped simulation CT while structures are drawn
 on the full uncropped one, so step 1's resample silently discards whatever
 falls outside the dose grid. `utils.dose_grid_coverage()` reports the
 covered fraction (exact box test — both grids are axis-aligned in LPS).
-It appears as the **Dose cov.** column in both metrics tables and in the CT
+It appears as the **Coverage** column in both metrics tables and in the CT
 panel's normalization label when the anchor is a `Structure DVH stat`. Below
 `utils.DOSE_COVERAGE_WARN_THRESHOLD` it is flagged amber, never refused.
 Covered by `tests/test_dose_coverage.py`.
@@ -368,12 +382,15 @@ Covered by `tests/test_dose_coverage.py`.
 the coverage alongside it, so all three call sites (both DVH paths and
 `_compute_dvh_stat`) share one implementation.
 
-UI: matplotlib `FigureCanvasQTAgg` + `NavigationToolbar2QT` (pan /
-zoom / save), structure-list sidebar with checkboxes, DVH and UHDR DRVH tabs
-(`T_total = (N_p - 1)/PRF + tau`), metrics tables, CSV export, and white-canvas
+UI: matplotlib `FigureCanvasQTAgg` + streamlined Light/Dark-tinted
+`NavigationToolbar2QT` (`Home`, `Back`, `Forward`, `Pan`, `Zoom`, `Save`),
+structure-list sidebar with color-swatch checkboxes, DVH and live-reactive UHDR
+DRVH tabs (`T_total = (N_p - 1)/PRF + tau`, `103.5%` ceiling so `100%` plateaus
+never clip, hairline crosshair hover readout, scroll-wheel zoom / double-click
+reset, and clickable table-row curve highlighting), CSV export, and white-canvas
 publication PDF export (`panels/figures.py`). Resampled masks are cached per
-structure/dose grid so checkbox, axis, and theme switches do zero VTK reslices.
-`adaptive_dose_floor()` (`TPS-003`) keeps the `0.01 Gy` noise floor for
+structure/dose grid so checkbox, axis, highlight, and theme switches do zero VTK
+reslices. `adaptive_dose_floor()` (`TPS-003`) keeps the `0.01 Gy` noise floor for
 clinical (`>= 1 Gy`) plans while scaling to `0.1%` of `max_dose` for raw
 sub-cGy Monte Carlo runs, and `format_dose_stat()` / `format_volume_cc()`
 (`TPS-004`) preserve significant digits for sub-cGy doses and sub-0.1 cm³

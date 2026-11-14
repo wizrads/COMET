@@ -36,11 +36,12 @@ class NormalizationMixin:
             "Rescales display and DVH only (not an absolute Gy/history calibration)."
         ))
 
-        dn.addWidget(QLabel("Prescription Dose (Gy)"))
+        dn.addWidget(QLabel("Prescription (Rx)"))
         self.prescription_dose_spin = NoScrollDoubleSpinBox()
         self.prescription_dose_spin.setRange(0.0, 1.0e6)
         self.prescription_dose_spin.setDecimals(3)
         self.prescription_dose_spin.setSingleStep(0.5)
+        self.prescription_dose_spin.setSuffix(" Gy")
         self.prescription_dose_spin.setValue(self.prescription_dose)
         self.prescription_dose_spin.setMaximumWidth(130)
         self.prescription_dose_spin.valueChanged.connect(
@@ -57,12 +58,12 @@ class NormalizationMixin:
         self.ref_target_spin.setValue(self.ref_target_pct)
         self.ref_target_spin.setMaximumWidth(130)
         self.ref_target_spin.setToolTip(
-            "Anchor value as a percentage of Rx (e.g. 95 -> D95 = 95 % of Rx)."
+            "Target dose at the anchor as a percentage of Rx (e.g. 95% sets D95 = 95% of Rx)."
         )
         self.ref_target_spin.valueChanged.connect(self._on_ref_target_changed)
         dn.addWidget(self.ref_target_spin)
 
-        dn.addWidget(QLabel("Anchor method"))
+        dn.addWidget(QLabel("Normalization Anchor"))
         self.ref_anchor_combo = QComboBox()
         self.ref_anchor_combo.addItems([
             "Click point",
@@ -83,7 +84,7 @@ class NormalizationMixin:
         sr.setSpacing(2)
         sr.addWidget(QLabel("Structure"))
         self.ref_structure_combo = QComboBox()
-        self.ref_structure_combo.addItem("(none)")
+        self.ref_structure_combo.addItem("(None)")
         self.ref_structure_combo.currentIndexChanged.connect(
             self._on_ref_structure_changed
         )
@@ -94,7 +95,7 @@ class NormalizationMixin:
         dr = QVBoxLayout(self._ref_dvh_row)
         dr.setContentsMargins(0, 0, 0, 0)
         dr.setSpacing(2)
-        dr.addWidget(QLabel("DVH stat"))
+        dr.addWidget(QLabel("DVH Metric"))
         self.ref_dvh_stat_combo = QComboBox()
         self.ref_dvh_stat_combo.addItems([
             "D5", "D10", "D25", "D50", "D75", "D90", "D95", "D98", "D99", "Mean"
@@ -110,10 +111,10 @@ class NormalizationMixin:
         cwl = QVBoxLayout(self._ref_click_row_widget)
         cwl.setContentsMargins(0, 0, 0, 0)
         cwl.setSpacing(4)
-        self.ref_point_btn = QPushButton("Set / Move Ref Point")
+        self.ref_point_btn = QPushButton("Place Reference Point")
         self.ref_point_btn.setCheckable(True)
         self.ref_point_btn.setToolTip(
-            "Toggle on with 'Click point' anchor method, then click any MPR view "
+            "Toggle on in 'Click point' mode, then click any MPR view "
             "to place or move the reference point."
         )
         self.ref_point_btn.toggled.connect(self._on_ref_point_toggle)
@@ -127,7 +128,7 @@ class NormalizationMixin:
         self.ref_point_radius_spin.setMaximumWidth(130)
         self.ref_point_radius_spin.setValue(self.ref_point_radius_mm)
         self.ref_point_radius_spin.setToolTip(
-            "Sphere radius for ROI averaging in Click and Centroid modes "
+            "Spherical ROI radius for point and centroid averaging "
             "(use 0.2–0.5 mm for small-animal targets)."
         )
         self.ref_point_radius_spin.valueChanged.connect(
@@ -145,8 +146,7 @@ class NormalizationMixin:
         self._btn_normalize.setObjectName("primaryButton")
         self._btn_normalize.setEnabled(False)
         self._btn_normalize.setToolTip(
-            "Compute scale factor from the current anchor value and update "
-            "MPR wash, isodose contours, 3D dose, and DVH."
+            "Scale dose so the selected anchor equals Target % of Rx across MPR, 3D, and DVH."
         )
         self._btn_normalize.clicked.connect(self._on_normalize_clicked)
         dn.addWidget(self._btn_normalize)
@@ -163,14 +163,16 @@ class NormalizationMixin:
         current = self.ref_structure_combo.currentText()
         self.ref_structure_combo.blockSignals(True)
         self.ref_structure_combo.clear()
-        self.ref_structure_combo.addItem("(none)")
+        self.ref_structure_combo.addItem("(None)")
         for name in self.structures:
             self.ref_structure_combo.addItem(name)
         idx = self.ref_structure_combo.findText(current)
         self.ref_structure_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.ref_structure_combo.blockSignals(False)
         selected = self.ref_structure_combo.currentText()
-        self.ref_structure_name = None if selected == "(none)" else selected
+        self.ref_structure_name = (
+            None if not selected or selected.startswith("(") else selected
+        )
 
     def _apply_ref_anchor_visibility(self):
         if not hasattr(self, "ref_anchor_combo"):
@@ -200,7 +202,7 @@ class NormalizationMixin:
             if self.contour_draw_btn.isChecked():
                 self.contour_draw_btn.setChecked(False)
         self.ref_point_btn.setText(
-            "Click MPR, Toggle" if checked else "Set / Move Ref Point"
+            "Click MPR View" if checked else "Place Reference Point"
         )
 
     def _capture_ref_point(self, x_pixel, y_pixel, renderer):
@@ -400,7 +402,9 @@ class NormalizationMixin:
         mode_index = self.ref_anchor_combo.currentIndex()
         self.ref_anchor_mode = ("click", "centroid", "dvh_stat")[mode_index]
         selected = self.ref_structure_combo.currentText()
-        self.ref_structure_name = None if selected == "(none)" else selected
+        self.ref_structure_name = (
+            None if not selected or selected.startswith("(") else selected
+        )
         self.ref_dvh_stat = self.ref_dvh_stat_combo.currentText()
         self.ref_target_pct = float(self.ref_target_spin.value())
         self.prescription_dose = float(self.prescription_dose_spin.value())
@@ -409,7 +413,7 @@ class NormalizationMixin:
             self.ref_dose_scale_factor = 1.0
             self.ref_point_anchor_value = None
             return self._normalize_failed(
-                interactive, "Load a dose distribution (RTDose) first."
+                interactive, "Load an RT Dose grid first."
             )
 
         anchor_value, n_voxels, summary = None, None, ""
@@ -431,8 +435,8 @@ class NormalizationMixin:
                 return self._normalize_failed(
                     interactive,
                     "No reference point placed yet.\n\nToggle "
-                    "'Set / Move Ref Point' on and click an MPR view, "
-                    "then press Normalize.",
+                    "'Place Reference Point' on and click an MPR view, "
+                    "then click Normalize.",
                 )
             result = self._ref_point_mean_dose()
             if result is None:
@@ -564,6 +568,8 @@ class NormalizationMixin:
             )
 
     def _refresh_ref_point_label(self, summary="", zero=False):
+        if hasattr(self, "_refresh_isodose_label"):
+            self._refresh_isodose_label()
         if self.ref_point_world is None:
             self._clear_ref_point_markers()
         if not hasattr(self, "ref_point_lbl"):
@@ -588,13 +594,15 @@ class NormalizationMixin:
             )
             self.ref_point_lbl.setText(
                 f"{coord}{summary}\n"
-                f"Raw {self.ref_point_anchor_value:.6g} Gy -> "
+                f"Raw {self.ref_point_anchor_value:.6g} Gy → "
                 f"{target_dose:.2f} Gy "
                 f"({self.ref_target_pct:.1f}% × Rx, ×{eff_scale:.3f})"
             )
 
     def _on_prescription_dose_changed(self, value):
         self.prescription_dose = float(value)
+        if hasattr(self, "_refresh_isodose_label"):
+            self._refresh_isodose_label()
 
     def _on_ref_point_radius_changed(self, value):
         self.ref_point_radius_mm = float(value)
@@ -608,7 +616,9 @@ class NormalizationMixin:
 
     def _on_ref_structure_changed(self, _idx):
         name = self.ref_structure_combo.currentText()
-        self.ref_structure_name = None if name == "(none)" else name
+        self.ref_structure_name = (
+            None if not name or name.startswith("(") else name
+        )
 
     def _on_ref_dvh_stat_changed(self, _idx):
         self.ref_dvh_stat = self.ref_dvh_stat_combo.currentText()

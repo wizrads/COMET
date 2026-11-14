@@ -4,7 +4,8 @@ Computes DVH and DRVH curves directly from the scaled dose array displayed
 by the CT viewer (``CTViewerPanel._dose_raw * dose_scale_spin``) so histogram
 values always match the MPR color wash and isodose contours. Resampled VTK
 structure masks and per-structure curves are cached so checkbox toggles,
-axis switches, hover readouts, and theme switches redraw instantaneously.
+axis switches, table-row curve highlighting, live DRVH parameter edits,
+crosshair hover readouts, and theme switches redraw instantaneously.
 """
 
 from __future__ import annotations
@@ -18,8 +19,8 @@ from matplotlib.backends.backend_qtagg import (
     NavigationToolbar2QT,
 )
 from matplotlib.figure import Figure
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QIcon, QPixmap
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QBrush, QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -45,21 +46,49 @@ import theme
 import utils
 from panels.base import BasePanel, NoScrollDoubleSpinBox, NoScrollSpinBox
 from panels.figures import (
+    CLINICAL_FONT_STACK,
     UHDR_GREEN,
     apply_mpl_theme,
     export_dvh_pdf,
     format_dose_stat,
     format_volume_cc,
     legible_color,
+    safe_tight_layout,
     style_mpl_toolbar,
 )
 
 DOSE_THRESHOLD_GY = 0.01  # sub-clinical noise floor for clinical (>= 1 Gy) plans
 
 _COVERAGE_TIP = (
-    "Part of this structure lies outside the dose grid; this row "
-    "describes the covered part only."
+    "Part of this structure lies outside the scored dose grid; "
+    "statistics reflect the covered volume fraction only."
 )
+
+_DVH_COLUMNS = [
+    ("Structure", "Evaluated structure (ROI) — click row to highlight curve"),
+    ("Vol (cm³)", "Evaluated structure volume inside the dose grid (cm³)"),
+    ("Mean (Gy)", "Mean structure dose (Gy)"),
+    ("Max (Gy)", "Maximum structure point dose (Gy)"),
+    ("Min (Gy)", "Minimum structure point dose (Gy)"),
+    ("D95 (Gy)", "Dose covering 95% of structure volume (Gy)"),
+    ("D50 (Gy)", "Median dose covering 50% of structure volume (Gy)"),
+    ("D5 (Gy)", "Near-maximum dose covering 5% of structure volume (Gy)"),
+    ("Coverage", "Fraction of structure volume inside the scored dose grid (%)"),
+]
+
+_DRVH_COLUMNS = [
+    ("Structure", "Evaluated structure (ROI) — click row to highlight curve"),
+    ("Vol (cm³)", "Evaluated structure volume inside the dose grid (cm³)"),
+    ("Mean (Gy/s)", "Mean dose rate MDR = Dose / T_total (Gy/s)"),
+    ("Max (Gy/s)", "Maximum dose rate (Gy/s)"),
+    ("DR95 (Gy/s)", "Dose rate covering 95% of structure volume (Gy/s)"),
+    ("DR50 (Gy/s)", "Median dose rate covering 50% of structure volume (Gy/s)"),
+    ("DR5 (Gy/s)", "Near-maximum dose rate covering 5% of structure volume (Gy/s)"),
+    ("UHDR (%)", "Structure volume fraction receiving at least the UHDR threshold (%)"),
+    ("DPP (Gy)", "Mean dose per pulse (Gy/pulse)"),
+    ("IDR (Gy/s)", "Mean instantaneous intra-pulse dose rate (Gy/s)"),
+    ("Coverage", "Fraction of structure volume inside the scored dose grid (%)"),
+]
 
 
 def adaptive_dose_floor(max_scaled_dose: float) -> float:
@@ -75,6 +104,20 @@ def adaptive_dose_floor(max_scaled_dose: float) -> float:
     if top >= 1.0:
         return DOSE_THRESHOLD_GY
     return min(DOSE_THRESHOLD_GY, top * 1e-3)
+
+
+def _make_swatch_icon(rgb: tuple[float, float, float], border_hex: str, size: int = 12) -> QIcon:
+    """Render a crisp antialiased rounded color swatch icon."""
+    pix = QPixmap(size, size)
+    pix.fill(Qt.transparent)
+    painter = QPainter(pix)
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    r, g, b = (int(round(max(0.0, min(1.0, float(v))) * 255)) for v in rgb[:3])
+    painter.setBrush(QBrush(QColor(r, g, b)))
+    painter.setPen(QPen(QColor(border_hex), 0.9))
+    painter.drawRoundedRect(QRectF(1.0, 1.0, size - 2.0, size - 2.0), 2.5, 2.5)
+    painter.end()
+    return QIcon(pix)
 
 
 class DVHPanel(BasePanel):
@@ -100,7 +143,7 @@ class DVHPanel(BasePanel):
         sec_struct.addWidget(self.struct_list)
 
         self._btn_refresh = QPushButton("Refresh")
-        self._btn_refresh.setToolTip("Recompute DVHs from the current CT dose grid.")
+        self._btn_refresh.setToolTip("Recompute histograms from the current CT dose grid.")
         self._btn_refresh.clicked.connect(lambda: self._recompute_all(force=True))
         sec_struct.addWidget(self._btn_refresh)
 
@@ -127,7 +170,7 @@ class DVHPanel(BasePanel):
         self.dvh_type_combo = QComboBox()
         self.dvh_type_combo.addItems(["Cumulative", "Differential"])
         self.dvh_type_combo.currentIndexChanged.connect(self._refresh_plot)
-        disp_form.addRow("DVH type:", self.dvh_type_combo)
+        disp_form.addRow("Histogram:", self.dvh_type_combo)
         sec_disp.addLayout(disp_form)
 
         _, sec_drvh = self._collapsible_section("Dose Rate (DRVH)", sb, expanded=True)
@@ -145,7 +188,7 @@ class DVHPanel(BasePanel):
             "Pulse repetition frequency in T = (Pulses − 1) / PRF + τ "
             "(used when Pulses > 1)."
         )
-        drvh_form.addRow("Rep. Freq. (Hz):", self._prf_spin)
+        drvh_form.addRow("PRF (Hz):", self._prf_spin)
 
         self._pulse_us_spin = NoScrollDoubleSpinBox()
         self._pulse_us_spin.setRange(0.01, 10000.0)
@@ -153,6 +196,7 @@ class DVHPanel(BasePanel):
         self._pulse_us_spin.setSingleStep(0.1)
         self._pulse_us_spin.setValue(3.2)
         self._pulse_us_spin.setMaximumWidth(110)
+        self._pulse_us_spin.setToolTip("Single-pulse duration τ (µs).")
         drvh_form.addRow("Pulse (µs):", self._pulse_us_spin)
 
         self._n_pulses_spin = NoScrollSpinBox()
@@ -171,6 +215,7 @@ class DVHPanel(BasePanel):
         self._uhdr_spin.setSingleStep(1.0)
         self._uhdr_spin.setValue(40.0)
         self._uhdr_spin.setMaximumWidth(110)
+        self._uhdr_spin.setToolTip("FLASH ultra-high dose-rate threshold (Gy/s).")
         drvh_form.addRow("UHDR (Gy/s):", self._uhdr_spin)
         sec_drvh.addLayout(drvh_form)
 
@@ -189,12 +234,13 @@ class DVHPanel(BasePanel):
         _, sec_exp = self._collapsible_section("Export", sb, expanded=True)
         exp_row = QHBoxLayout()
         exp_row.setSpacing(4)
-        self._btn_export = QPushButton("DVH CSV…")
+        self._btn_export = QPushButton("Export CSV…")
+        self._btn_export.setToolTip("Export DVH curves as CSV.")
         self._btn_export.clicked.connect(self._on_export_csv)
         exp_row.addWidget(self._btn_export)
 
-        self._btn_export_pdf = QPushButton("PDF…")
-        self._btn_export_pdf.setToolTip("Export publication-quality DVH/DRVH PDF.")
+        self._btn_export_pdf = QPushButton("Export PDF…")
+        self._btn_export_pdf.setToolTip("Export publication-quality DVH and DRVH PDF.")
         self._btn_export_pdf.clicked.connect(self._on_export_pdf)
         exp_row.addWidget(self._btn_export_pdf)
         sec_exp.addLayout(exp_row)
@@ -210,11 +256,7 @@ class DVHPanel(BasePanel):
         self._right_tabs = QTabWidget()
 
         dvh_tab, self.figure, self.canvas, self.toolbar, self.metrics_table = (
-            self._build_plot_tab([
-                "Structure", "Volume (cm³)",
-                "Mean (Gy)", "Max (Gy)", "Min (Gy)",
-                "D95 (Gy)", "D50 (Gy)", "D5 (Gy)", "Dose cov.",
-            ])
+            self._build_plot_tab(_DVH_COLUMNS)
         )
         self._right_tabs.addTab(dvh_tab, "DVH")
 
@@ -224,12 +266,8 @@ class DVHPanel(BasePanel):
             self.drvh_canvas,
             self.drvh_toolbar,
             self.drvh_metrics_table,
-        ) = self._build_plot_tab([
-            "Structure", "Vol (cm³)",
-            "MDR_mean (Gy/s)", "MDR_max (Gy/s)",
-            "MDR95 (Gy/s)", "MDR50 (Gy/s)", "MDR5 (Gy/s)", "V_UHDR (%)",
-            "DPP_mean (Gy)", "IDR_mean (Gy/s)", "Dose cov.",
-        ])
+        ) = self._build_plot_tab(_DRVH_COLUMNS)
+        self.drvh_table = self.drvh_metrics_table
         self._right_tabs.addTab(drvh_tab, "DRVH")
 
         sb_scroll = QScrollArea()
@@ -251,19 +289,60 @@ class DVHPanel(BasePanel):
         self._mask_cache = {}
         self._dvh_cache_key = None
         self._block_refresh = False
+        self._highlighted_struct: str | None = None
         self._hover_state = {"dvh": None, "drvh": None}
+        self._home_limits = {"dvh": None, "drvh": None}
+        self._dvh_curve_lines: dict[str, object] = {}
+        self._drvh_curve_lines: dict[str, object] = {}
 
         self._annot = None
+        self._dvh_crosshair = None
         self.canvas.mpl_connect("motion_notify_event", self._on_hover)
+        self.canvas.mpl_connect(
+            "scroll_event",
+            lambda ev: self._on_plot_scroll(ev, self.figure, self.canvas, "dvh"),
+        )
+        self.canvas.mpl_connect(
+            "button_press_event",
+            lambda ev: self._on_plot_click(ev, self.figure, self.canvas, "dvh"),
+        )
+
         self._drvh_annot = None
+        self._drvh_crosshair = None
         self.drvh_canvas.mpl_connect("motion_notify_event", self._on_drvh_hover)
+        self.drvh_canvas.mpl_connect(
+            "scroll_event",
+            lambda ev: self._on_plot_scroll(ev, self.drvh_figure, self.drvh_canvas, "drvh"),
+        )
+        self.drvh_canvas.mpl_connect(
+            "button_press_event",
+            lambda ev: self._on_plot_click(ev, self.drvh_figure, self.drvh_canvas, "drvh"),
+        )
+
+        # Table <-> curve interactive highlighting
+        self.metrics_table.cellClicked.connect(
+            lambda r, c: self._on_table_row_clicked(self.metrics_table, r, c)
+        )
+        self.drvh_metrics_table.cellClicked.connect(
+            lambda r, c: self._on_table_row_clicked(self.drvh_metrics_table, r, c)
+        )
+
+        # Live reactive DRVH updates
+        for spin in (
+            self._prf_spin,
+            self._pulse_us_spin,
+            self._n_pulses_spin,
+            self._uhdr_spin,
+        ):
+            spin.valueChanged.connect(self._on_drvh_params_changed)
+        self._right_tabs.currentChanged.connect(self._on_tab_changed)
 
         self._style_toolbars()
         self._refresh_plot()
         self._refresh_drvh_plot()
 
     @staticmethod
-    def _build_plot_tab(headers: list[str]):
+    def _build_plot_tab(columns: list[tuple[str, str]]):
         tab = QWidget()
         layout = QVBoxLayout(tab)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -273,19 +352,37 @@ class DVHPanel(BasePanel):
         plot_layout = QVBoxLayout(plot_container)
         plot_layout.setContentsMargins(0, 0, 0, 0)
         plot_layout.setSpacing(0)
-        fig = Figure(figsize=(8, 5))
+        fig = Figure(figsize=(8.0, 5.0))
         canvas = FigureCanvasQTAgg(fig)
         toolbar = NavigationToolbar2QT(canvas, plot_container)
         plot_layout.addWidget(canvas, 1)
         plot_layout.addWidget(toolbar)
         splitter.addWidget(plot_container)
 
-        table = QTableWidget(0, len(headers))
-        table.setHorizontalHeaderLabels(headers)
+        table = QTableWidget(0, len(columns))
+        for col, (label, tip) in enumerate(columns):
+            hdr_item = QTableWidgetItem(label)
+            hdr_item.setToolTip(tip)
+            hdr_item.setTextAlignment(
+                (Qt.AlignLeft | Qt.AlignVCenter)
+                if col == 0
+                else (Qt.AlignRight | Qt.AlignVCenter)
+            )
+            table.setHorizontalHeaderItem(col, hdr_item)
         table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.setSelectionMode(QAbstractItemView.SingleSelection)
         table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        table.setWordWrap(False)
+        table.setAlternatingRowColors(True)
         table.verticalHeader().setVisible(False)
-        table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        table.verticalHeader().setDefaultSectionSize(26)
+
+        hdr = table.horizontalHeader()
+        hdr.setMinimumSectionSize(52)
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        for col in range(1, len(columns)):
+            hdr.setSectionResizeMode(col, QHeaderView.Stretch)
+
         splitter.addWidget(table)
         splitter.setSizes([580, 210])
 
@@ -298,8 +395,9 @@ class DVHPanel(BasePanel):
         style_mpl_toolbar(self.drvh_toolbar, self.drvh_canvas, c)
 
     def on_theme_changed(self):
-        """Live-update plots, toolbars, and tables when dark/light mode changes."""
+        """Live-update plots, toolbars, swatches, and tables when theme toggles."""
         self._style_toolbars()
+        self._populate_structure_list()
         self._refresh_plot()
         self._refresh_metrics_table()
         self._refresh_drvh_plot()
@@ -311,6 +409,8 @@ class DVHPanel(BasePanel):
         super().showEvent(event)
         self._populate_structure_list()
         self._recompute_all(force=False)
+        if self._right_tabs.currentIndex() == 1 and not self._drvhs:
+            self._maybe_auto_compute_drvh()
 
     def load_from_ct(self):
         """Pull current CT dose + structures and compute DVHs immediately."""
@@ -318,10 +418,26 @@ class DVHPanel(BasePanel):
         self._recompute_all(force=False)
         return bool(self._dvhs)
 
-    # ── Structure list ───────────────────────────────────────────────────
+    def _maybe_auto_compute_drvh(self):
+        ct = self.app.ct_panel
+        if getattr(ct, "_dose_raw", None) is not None and ct.structures:
+            self._recompute_drvh(switch_tab=False)
+
+    def _on_drvh_params_changed(self, *_args):
+        ct = self.app.ct_panel
+        if getattr(ct, "_dose_raw", None) is not None and ct.structures:
+            self._recompute_drvh(switch_tab=False)
+
+    def _on_tab_changed(self, idx: int):
+        if idx == 1 and not self._drvhs:
+            self._maybe_auto_compute_drvh()
+
+    # ── Structure list & table-curve highlighting ────────────────────────
 
     def _populate_structure_list(self):
         ct = self.app.ct_panel
+        c = theme.current_colors()
+        is_light = theme.current_mode() == "light"
         self._block_refresh = True
         prev_state = {
             self.struct_list.item(i).text(): (
@@ -335,16 +451,17 @@ class DVHPanel(BasePanel):
             it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
             checked = prev_state.get(name, True)
             it.setCheckState(Qt.Checked if checked else Qt.Unchecked)
-            r, g, b = (int(c * 255) for c in s.get("color", (1, 1, 1)))
-            pix = QPixmap(14, 14)
-            pix.fill(QColor(r, g, b))
-            it.setIcon(QIcon(pix))
+            rgb = legible_color(s.get("color", (1, 1, 1)), light_bg=is_light)
+            it.setIcon(_make_swatch_icon(rgb, c["border_hi"], size=13))
             self.struct_list.addItem(it)
         self._block_refresh = False
 
     def _on_selection_changed(self, _item):
         if self._block_refresh:
             return
+        selected = set(self._selected_structure_names())
+        if self._highlighted_struct and self._highlighted_struct not in selected:
+            self._highlighted_struct = None
         self._refresh_plot()
         self._refresh_metrics_table()
         if self._drvhs:
@@ -357,6 +474,62 @@ class DVHPanel(BasePanel):
             for i in range(self.struct_list.count())
             if self.struct_list.item(i).checkState() == Qt.Checked
         ]
+
+    def _on_table_row_clicked(self, table: QTableWidget, row: int, _col: int):
+        item = table.item(row, 0)
+        if item is None:
+            return
+        name = item.data(Qt.UserRole) or item.text()
+        if self._highlighted_struct == name:
+            self._highlighted_struct = None
+        else:
+            self._highlighted_struct = name
+        self._sync_table_highlight_selection()
+        self._apply_curve_highlight()
+
+    def _sync_table_highlight_selection(self):
+        target = self._highlighted_struct
+        for tbl in (self.metrics_table, self.drvh_metrics_table):
+            tbl.blockSignals(True)
+            tbl.clearSelection()
+            if target:
+                for r in range(tbl.rowCount()):
+                    it = tbl.item(r, 0)
+                    if it is not None and (it.data(Qt.UserRole) or it.text()) == target:
+                        tbl.selectRow(r)
+                        break
+            tbl.blockSignals(False)
+
+    def _apply_curve_highlight(self):
+        target = self._highlighted_struct
+        for line_map, fig, canvas in (
+            (self._dvh_curve_lines, self.figure, self.canvas),
+            (self._drvh_curve_lines, self.drvh_figure, self.drvh_canvas),
+        ):
+            if not line_map:
+                continue
+            active = target in line_map
+            for name, ln in line_map.items():
+                if not active:
+                    ln.set_linewidth(2.1)
+                    ln.set_alpha(1.0)
+                    ln.set_zorder(3)
+                elif name == target:
+                    ln.set_linewidth(3.0)
+                    ln.set_alpha(1.0)
+                    ln.set_zorder(4)
+                else:
+                    ln.set_linewidth(1.75)
+                    ln.set_alpha(0.40)
+                    ln.set_zorder(2)
+            if fig.axes:
+                leg = fig.axes[0].get_legend()
+                if leg is not None:
+                    for txt in leg.get_texts():
+                        lbl = txt.get_text()
+                        is_match = active and (lbl == target or lbl.startswith(f"{target}  ("))
+                        txt.set_alpha(1.0 if (not active or is_match or lbl.startswith("UHDR")) else 0.55)
+            canvas.draw_idle()
 
     # ── Cached mask resampling & DVH computation ─────────────────────────
 
@@ -417,8 +590,9 @@ class DVHPanel(BasePanel):
             self._drvhs = {}
             self._drvh_plot_data = []
             self._dvh_cache_key = None
+            self._highlighted_struct = None
             self._mask_cache.clear()
-            self._status_lbl.setText("Load an RTDose to view DVHs.")
+            self._status_lbl.setText("No RT Dose loaded.")
             self._refresh_plot()
             self._refresh_metrics_table()
             self._refresh_drvh_plot()
@@ -458,8 +632,10 @@ class DVHPanel(BasePanel):
 
         self._dvhs = new_dvhs
         self._dvh_cache_key = cache_key
+        if self._highlighted_struct and self._highlighted_struct not in new_dvhs:
+            self._highlighted_struct = None
         scale_txt = format_dose_stat(eff_scale) if eff_scale < 0.01 else f"{eff_scale:.3f}"
-        msg = f"{len(new_dvhs)} DVH(s) · scale ×{scale_txt}"
+        msg = f"{len(new_dvhs)} structure(s) · scale ×{scale_txt}"
         if skipped:
             msg += f" · skipped: {', '.join(skipped[:3])}"
             if len(skipped) > 3:
@@ -467,7 +643,7 @@ class DVHPanel(BasePanel):
         self._status_lbl.setText(msg)
         self._refresh_plot()
         self._refresh_metrics_table()
-        if self._drvhs:
+        if self._drvhs or self._right_tabs.currentIndex() == 1:
             self._recompute_drvh(switch_tab=False)
 
     def _compute_dvh(self, name, ct, eff_scale: float):
@@ -522,25 +698,59 @@ class DVHPanel(BasePanel):
     # ── DVH plot & metrics table ─────────────────────────────────────────
 
     @staticmethod
-    def _make_annot(ax, c: dict):
+    def _make_crosshair_and_annot(ax, c: dict):
+        vline = ax.axvline(
+            0.0,
+            color=c["muted"],
+            linewidth=0.75,
+            linestyle=":",
+            alpha=0.75,
+            visible=False,
+            zorder=5,
+            label="_nolegend_",
+        )
+        hline = ax.axhline(
+            0.0,
+            color=c["muted"],
+            linewidth=0.75,
+            linestyle=":",
+            alpha=0.75,
+            visible=False,
+            zorder=5,
+            label="_nolegend_",
+        )
+        (dot,) = ax.plot(
+            [0.0],
+            [0.0],
+            "o",
+            markersize=4.5,
+            color=c["accent"],
+            markeredgecolor=c["card"],
+            markeredgewidth=1.0,
+            visible=False,
+            zorder=6,
+            label="_nolegend_",
+        )
         annot = ax.annotate(
             "",
-            xy=(0, 0),
-            xytext=(10, 10),
+            xy=(0.0, 0.0),
+            xytext=(12, 10),
             textcoords="offset points",
             color=c["text"],
+            fontfamily=CLINICAL_FONT_STACK,
+            fontsize=10.0,
+            fontweight="normal",
             bbox=dict(
                 boxstyle="round,pad=0.4",
                 fc=c["card_hi"],
                 ec=c["border_hi"],
                 lw=0.8,
-                alpha=0.95,
+                alpha=0.96,
             ),
-            arrowprops=dict(arrowstyle="->", color=c["muted"], lw=0.8),
-            fontsize=8.5,
+            zorder=7,
         )
         annot.set_visible(False)
-        return annot
+        return (vline, hline, dot), annot
 
     def _refresh_plot(self):
         c = theme.current_colors()
@@ -548,7 +758,6 @@ class DVHPanel(BasePanel):
 
         self.figure.clear()
         ax = self.figure.add_subplot(111)
-        apply_mpl_theme(self.figure, ax, c)
 
         ct = self.app.ct_panel
         rx = float(getattr(ct, "prescription_dose", 0.0) or 0.0)
@@ -565,7 +774,10 @@ class DVHPanel(BasePanel):
 
         any_drawn = False
         max_meaningful_dose = 0.0
+        max_y_val = 0.0
         self._plot_data = []
+        self._dvh_curve_lines = {}
+        active_hl = self._highlighted_struct if self._highlighted_struct in selected else None
 
         for name in selected:
             d = self._dvhs[name]
@@ -583,96 +795,164 @@ class DVHPanel(BasePanel):
                 if not rel_vol:
                     y = y * d["volume_cc"] / 100.0
 
-            mask = x >= dose_floor
-            xp, yp = x[mask], y[mask]
-            if xp.size == 0:
-                continue
+            if differential:
+                mask = x >= dose_floor
+                xp, yp = x[mask], y[mask]
+                if xp.size == 0:
+                    continue
+                max_meaningful_dose = max(max_meaningful_dose, float(xp.max()))
+            else:
+                if d["max"] < dose_floor:
+                    continue
+                xp, yp = x, y
+                above = x[x >= dose_floor]
+                if above.size > 0:
+                    max_meaningful_dose = max(max_meaningful_dose, float(above.max()))
+
             x_disp = (100.0 * xp / rx) if use_rel_dose else xp
             color = legible_color(d["color"], light_bg=is_light)
-            ax.plot(x_disp, yp, color=color, linewidth=1.9, label=name)
+            lw = 3.0 if active_hl == name else (1.75 if active_hl else 2.1)
+            alpha = 1.0 if (not active_hl or active_hl == name) else 0.40
+            zord = 4 if active_hl == name else (2 if active_hl else 3)
+            (ln,) = ax.plot(
+                x_disp,
+                yp,
+                color=color,
+                linewidth=lw,
+                alpha=alpha,
+                zorder=zord,
+                solid_capstyle="round",
+                solid_joinstyle="round",
+                label=name,
+            )
+            self._dvh_curve_lines[name] = ln
             any_drawn = True
-            max_meaningful_dose = max(max_meaningful_dose, float(xp.max()))
+            max_y_val = max(max_y_val, float(yp.max()))
             self._plot_data.append({
                 "name": name,
                 "x": xp,
                 "y": yp,
                 "x_disp": x_disp,
                 "color": d["color"],
+                "plot_color": color,
             })
 
-        ax.set_xlabel("Dose (% of Rx)" if use_rel_dose else "Dose (Gy)", fontsize=10.5)
+        ax.set_xlabel("Dose (% of Rx)" if use_rel_dose else "Dose (Gy)", fontsize=11.5)
         ax.set_ylabel(
             ("Volume (%)" if rel_vol else "Volume (cm³)")
             + ("/Gy" if differential else ""),
-            fontsize=10.5,
+            fontsize=11.5,
         )
         ax.set_title(
             "Differential DVH" if differential else "Cumulative DVH",
-            fontsize=11.5,
+            fontsize=12.5,
             pad=8,
         )
 
         if any_drawn:
-            leg = ax.legend(loc="upper right", fontsize=8.5, frameon=False)
-            for txt in leg.get_texts():
-                txt.set_color(c["text"])
-
-            x_max = max_meaningful_dose * 1.02
+            show_rx = rx > 0 and not differential and (use_rel_dose or rx <= max_meaningful_dose * 1.45)
+            x_ref = max(max_meaningful_dose, rx if (show_rx and not use_rel_dose) else 0.0)
+            x_max = x_ref * 1.05
             if use_rel_dose:
-                x_max = 100.0 * x_max / rx
-            if x_max > 0:
-                ax.set_xlim(0.0, x_max)
+                x_max = max(100.0 * max_meaningful_dose / rx, 100.0 if show_rx else 0.0) * 1.05
+            x_lim = (0.0, x_max if x_max > 0 else 1.0)
+            ax.set_xlim(*x_lim)
+
             if rel_vol and not differential:
-                ax.set_ylim(-1.0, 102.0)
+                y_lim = (0.0, 103.5)
+                ax.set_ylim(*y_lim)
+                ax.set_yticks([0, 20, 40, 60, 80, 100])
             else:
-                ax.set_ylim(bottom=0.0)
-            if rx > 0 and (use_rel_dose or rx <= max_meaningful_dose * 1.5):
+                y_lim = (0.0, max(max_y_val * 1.06, 1e-6))
+                ax.set_ylim(*y_lim)
+            self._home_limits["dvh"] = (x_lim, y_lim)
+
+            if show_rx:
+                rx_x = 100.0 if use_rel_dose else rx
                 ax.axvline(
-                    100.0 if use_rel_dose else rx,
+                    rx_x,
                     color=c["warn"],
-                    linestyle="--",
-                    linewidth=1.0,
-                    alpha=0.7,
+                    linestyle=(0, (4, 3)),
+                    linewidth=1.1,
+                    alpha=0.78,
+                    zorder=1,
                     label="_nolegend_",
                 )
+                ax.text(
+                    rx_x,
+                    0.965,
+                    " Rx ",
+                    transform=ax.get_xaxis_transform(),
+                    color=c["warn"],
+                    fontsize=10.0,
+                    fontweight="normal",
+                    ha="right" if rx_x > 0.72 * x_lim[1] else "left",
+                    va="top",
+                    zorder=2,
+                )
+
+            leg = ax.legend(
+                loc="upper right",
+                fontsize=10.0,
+                frameon=False,
+                labelspacing=0.38,
+                handlelength=1.8,
+            )
+            for txt in leg.get_texts():
+                txt.set_color(c["text"])
+                txt.set_fontweight("normal")
+                if active_hl and txt.get_text() != active_hl:
+                    txt.set_alpha(0.55)
         else:
+            self._home_limits["dvh"] = None
             ax.text(
-                0.5, 0.5,
-                "No DVH data\nLoad CT, structures, and RTDose to view histograms.",
-                ha="center", va="center",
-                fontsize=11,
+                0.5,
+                0.5,
+                "No DVH data\nLoad CT, structures, and RT Dose to view histograms.",
+                ha="center",
+                va="center",
+                fontsize=11.0,
+                fontweight="normal",
                 color=c["muted"],
                 transform=ax.transAxes,
             )
             ax.set_xticks([])
             ax.set_yticks([])
 
-        self._annot = self._make_annot(ax, c)
+        apply_mpl_theme(self.figure, ax, c)
+        self._dvh_crosshair, self._annot = self._make_crosshair_and_annot(ax, c)
         self._hover_state["dvh"] = None
-        self.figure.tight_layout()
+        safe_tight_layout(self.figure, self.canvas, pad=0.85)
         self.canvas.draw_idle()
 
     def _populate_table(self, table: QTableWidget, names: list[str], source: dict, row_fn):
         c = theme.current_colors()
         is_light = theme.current_mode() == "light"
         warn_qcolor = QColor(c["warn"])
+        text_qcolor = QColor(c["text"])
 
+        table.blockSignals(True)
         table.setRowCount(len(names))
         for r, name in enumerate(names):
             d = source[name]
             vals = row_fn(name, d)
+            rgb = legible_color(d["color"], light_bg=is_light)
             for col, val in enumerate(vals):
                 item = QTableWidgetItem(str(val))
                 if col == 0:
-                    cr, cg, cb = (
-                        int(v * 255)
-                        for v in legible_color(d["color"], light_bg=is_light)
-                    )
-                    item.setForeground(QColor(cr, cg, cb))
-                elif col == len(vals) - 1 and d["coverage"] < utils.DOSE_COVERAGE_WARN_THRESHOLD:
-                    item.setForeground(warn_qcolor)
-                    item.setToolTip(_COVERAGE_TIP)
+                    item.setData(Qt.UserRole, name)
+                    item.setIcon(_make_swatch_icon(rgb, c["border_hi"], size=11))
+                    item.setForeground(text_qcolor)
+                    item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+                    item.setToolTip(f"{name} — click to highlight curve")
+                else:
+                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    if col == len(vals) - 1 and d["coverage"] < utils.DOSE_COVERAGE_WARN_THRESHOLD:
+                        item.setForeground(warn_qcolor)
+                        item.setToolTip(_COVERAGE_TIP)
                 table.setItem(r, col, item)
+        table.blockSignals(False)
+        self._sync_table_highlight_selection()
 
     def _refresh_metrics_table(self):
         names = [n for n in self._selected_structure_names() if n in self._dvhs]
@@ -689,7 +969,7 @@ class DVHPanel(BasePanel):
                 format_dose_stat(d["D95"], 3),
                 format_dose_stat(d["D50"], 3),
                 format_dose_stat(d["D5"], 3),
-                f"{100.0 * d['coverage']:.1f} %",
+                f"{100.0 * d['coverage']:.1f}%",
             ],
         )
 
@@ -700,7 +980,7 @@ class DVHPanel(BasePanel):
         if getattr(ct, "_dose_raw", None) is None:
             self._drvhs = {}
             self._drvh_plot_data = []
-            self._drvh_status_lbl.setText("Load an RTDose first.")
+            self._drvh_status_lbl.setText("No RT Dose loaded.")
             self._refresh_drvh_plot()
             self._refresh_drvh_metrics_table()
             return
@@ -741,9 +1021,8 @@ class DVHPanel(BasePanel):
         else:
             t_txt = f"{T_total:.3f} s"
         msg = (
-            f"{len(new_drvhs)} DRVH(s) · UHDR {uhdr:.0f} Gy/s · "
-            f"PRF {prf:.0f} Hz, τ {pulse_s * 1e6:.2f} µs, Np {n_pulses} "
-            f"(T {t_txt})"
+            f"UHDR ≥ {uhdr:g} Gy/s · PRF {prf:g} Hz · τ {pulse_s * 1e6:.2f} µs · "
+            f"{n_pulses} pulse{'s' if n_pulses != 1 else ''} (T = {t_txt})"
         )
         if skipped:
             msg += f" · skipped: {', '.join(skipped[:3])}"
@@ -810,57 +1089,130 @@ class DVHPanel(BasePanel):
 
         self.drvh_figure.clear()
         ax = self.drvh_figure.add_subplot(111)
-        apply_mpl_theme(self.drvh_figure, ax, c)
 
         uhdr = self._uhdr_spin.value()
         self._drvh_plot_data = []
+        self._drvh_curve_lines = {}
         names = [n for n in self._selected_structure_names() if n in self._drvhs]
+        active_hl = self._highlighted_struct if self._highlighted_struct in names else None
 
+        max_dr = 0.0
         for name in names:
             d = self._drvhs[name]
             xs, ys = d["dr"], d["volume_pct"]
             color = legible_color(d["color"], light_bg=is_light)
-            label = f"{name} (V_UHDR={d['v_uhdr_pct']:.0f}%)"
-            ax.plot(xs, ys, color=color, label=label, linewidth=1.8)
+            lw = 3.0 if active_hl == name else (1.75 if active_hl else 2.1)
+            alpha = 1.0 if (not active_hl or active_hl == name) else 0.40
+            zord = 4 if active_hl == name else (2 if active_hl else 3)
+            label = f"{name}  ({d['v_uhdr_pct']:.0f}% ≥ UHDR)"
+            (ln,) = ax.plot(
+                xs,
+                ys,
+                color=color,
+                label=label,
+                linewidth=lw,
+                alpha=alpha,
+                zorder=zord,
+                solid_capstyle="round",
+                solid_joinstyle="round",
+            )
+            self._drvh_curve_lines[name] = ln
+            max_dr = max(max_dr, float(d["max_mdr"]))
             self._drvh_plot_data.append({
-                "name": name, "x_disp": xs, "y": ys, "color": d["color"],
+                "name": name,
+                "x_disp": xs,
+                "y": ys,
+                "color": d["color"],
+                "plot_color": color,
             })
 
-        ax.set_xlabel("Dose Rate (Gy/s)", fontsize=10.5)
-        ax.set_ylabel("Volume (%)", fontsize=10.5)
-        ax.set_title("Dose-Rate Volume Histogram (MDR)", fontsize=11.5, pad=8)
+        ax.set_xlabel("Dose Rate (Gy/s)", fontsize=11.5)
+        ax.set_ylabel("Volume (%)", fontsize=11.5)
+        ax.set_title("Dose-Rate Volume Histogram (DRVH)", fontsize=12.5, pad=8)
 
         if names:
-            ax.axvline(
-                uhdr,
-                color=UHDR_GREEN,
-                linestyle="--",
-                linewidth=1.2,
-                label=f"UHDR ({uhdr:.0f} Gy/s)",
+            x_top = (
+                max(max_dr, uhdr * 1.08) * 1.05
+                if max_dr >= uhdr * 0.25
+                else (max_dr * 1.05 if max_dr > 0 else uhdr * 1.2)
             )
-            x_max = ax.get_xlim()[1]
-            if x_max > uhdr:
-                ax.axvspan(uhdr, x_max, alpha=0.12, color=UHDR_GREEN)
-            ax.set_xlim(left=0.0)
-            ax.set_ylim(-1.0, 102.0)
-            leg = ax.legend(loc="upper right", fontsize=8.5, frameon=False)
+            x_lim = (0.0, x_top)
+            y_lim = (0.0, 103.5)
+            ax.set_xlim(*x_lim)
+            ax.set_ylim(*y_lim)
+            ax.set_yticks([0, 20, 40, 60, 80, 100])
+            self._home_limits["drvh"] = (x_lim, y_lim)
+
+            if x_top >= uhdr:
+                ax.axvline(
+                    uhdr,
+                    color=UHDR_GREEN,
+                    linestyle=(0, (4, 3)),
+                    linewidth=1.25,
+                    zorder=1,
+                    label=f"UHDR ({uhdr:g} Gy/s)",
+                )
+                if x_top > uhdr:
+                    ax.axvspan(
+                        uhdr,
+                        x_top,
+                        alpha=0.08 if is_light else 0.11,
+                        color=UHDR_GREEN,
+                        lw=0,
+                        zorder=0,
+                    )
+                    curve_ys_at_uhdr = [
+                        float(np.interp(uhdr, c_item["x_disp"], c_item["y"]))
+                        for c_item in self._drvh_plot_data
+                        if len(c_item["x_disp"]) > 0 and uhdr <= float(c_item["x_disp"][-1])
+                    ]
+                    top_busy = any(yv > 88.0 for yv in curve_ys_at_uhdr)
+                    ax.text(
+                        uhdr,
+                        0.915 if top_busy else 0.965,
+                        f" FLASH ≥ {uhdr:g} Gy/s ",
+                        transform=ax.get_xaxis_transform(),
+                        color=UHDR_GREEN,
+                        fontsize=10.0,
+                        fontweight="normal",
+                        ha="left" if uhdr < 0.55 * x_top else "right",
+                        va="top",
+                        zorder=2,
+                    )
+
+            leg = ax.legend(
+                loc="upper right",
+                fontsize=10.0,
+                frameon=False,
+                labelspacing=0.38,
+                handlelength=1.8,
+            )
             for txt in leg.get_texts():
                 txt.set_color(c["text"])
+                txt.set_fontweight("normal")
+                lbl = txt.get_text()
+                if active_hl and not (lbl.startswith(f"{active_hl}  (") or lbl.startswith("UHDR")):
+                    txt.set_alpha(0.55)
         else:
+            self._home_limits["drvh"] = None
             ax.text(
-                0.5, 0.5,
-                "No DRVH data\nClick Compute DRVH in the sidebar to evaluate dose rates.",
-                ha="center", va="center",
-                fontsize=11,
+                0.5,
+                0.5,
+                "No DRVH data\nLoad CT, structures, and RT Dose to evaluate FLASH dose rates.",
+                ha="center",
+                va="center",
+                fontsize=11.0,
+                fontweight="normal",
                 color=c["muted"],
                 transform=ax.transAxes,
             )
             ax.set_xticks([])
             ax.set_yticks([])
 
-        self._drvh_annot = self._make_annot(ax, c)
+        apply_mpl_theme(self.drvh_figure, ax, c)
+        self._drvh_crosshair, self._drvh_annot = self._make_crosshair_and_annot(ax, c)
         self._hover_state["drvh"] = None
-        self.drvh_figure.tight_layout()
+        safe_tight_layout(self.drvh_figure, self.drvh_canvas, pad=0.85)
         self.drvh_canvas.draw_idle()
 
     def _refresh_drvh_metrics_table(self):
@@ -880,18 +1232,52 @@ class DVHPanel(BasePanel):
                 f"{d['v_uhdr_pct']:.1f}",
                 format_dose_stat(d["dpp_mean"], 4),
                 format_dose_stat(d["idr_mean"], 1),
-                f"{100.0 * d['coverage']:.1f} %",
+                f"{100.0 * d['coverage']:.1f}%",
             ],
         )
 
-    # ── Hover tooltips ───────────────────────────────────────────────────
+    # ── Interactive scroll zoom, reset & crosshair hover ─────────────────
 
-    def _update_hover(self, event, fig, canvas, annot, plot_data, key: str, fmt_fn):
-        if not plot_data or annot is None or not fig.axes:
+    def _on_plot_scroll(self, event, fig, canvas, key: str):
+        home = self._home_limits.get(key)
+        if not fig.axes or event.xdata is None or home is None:
             return
         ax = fig.axes[0]
+        if event.inaxes is not ax:
+            return
+        x0, x1 = ax.get_xlim()
+        span = x1 - x0
+        full_x0, full_x1 = home[0]
+        full_span = full_x1 - full_x0
+        if span <= 0 or full_span <= 0:
+            return
+        factor = 0.84 if event.button == "up" else (1.0 / 0.84)
+        new_span = min(max(span * factor, full_span * 0.03), full_span)
+        rel = (event.xdata - x0) / span
+        nx0 = max(0.0, event.xdata - rel * new_span)
+        nx1 = min(full_x1, nx0 + new_span)
+        nx0 = max(0.0, nx1 - new_span)
+        ax.set_xlim(nx0, nx1)
+        canvas.draw_idle()
+
+    def _on_plot_click(self, event, fig, canvas, key: str):
+        home = self._home_limits.get(key)
+        if event.dblclick and home is not None and fig.axes:
+            ax = fig.axes[0]
+            ax.set_xlim(*home[0])
+            ax.set_ylim(*home[1])
+            canvas.draw_idle()
+
+    def _update_hover(self, event, fig, canvas, crosshair, annot, plot_data, key: str, fmt_fn):
+        if not plot_data or annot is None or crosshair is None or not fig.axes:
+            return
+        ax = fig.axes[0]
+        vline, hline, dot = crosshair
         if event.inaxes is not ax or event.xdata is None or event.ydata is None:
             if annot.get_visible():
+                vline.set_visible(False)
+                hline.set_visible(False)
+                dot.set_visible(False)
                 annot.set_visible(False)
                 self._hover_state[key] = None
                 canvas.draw_idle()
@@ -899,38 +1285,53 @@ class DVHPanel(BasePanel):
 
         x0, x1 = ax.get_xlim()
         y0, y1 = ax.get_ylim()
-        x_rng = max(x1 - x0, 1e-12)
         y_rng = max(y1 - y0, 1e-12)
+        xq = max(0.0, float(event.xdata))
 
         best = None
-        for c in plot_data:
-            xs = np.asarray(c["x_disp"], dtype=np.float64)
-            ys = np.asarray(c["y"], dtype=np.float64)
-            if xs.size == 0:
+        for curve in plot_data:
+            xs = np.asarray(curve["x_disp"], dtype=np.float64)
+            ys = np.asarray(curve["y"], dtype=np.float64)
+            if xs.size == 0 or xq > float(xs[-1]) * 1.02:
                 continue
-            dx = (xs - event.xdata) / x_rng
-            dy = (ys - event.ydata) / y_rng
-            d2 = dx * dx + dy * dy
-            i = int(np.argmin(d2))
-            if best is None or d2[i] < best[0]:
-                best = (d2[i], c, i)
+            xc = min(xq, float(xs[-1]))
+            yc = float(np.interp(xc, xs, ys))
+            dy = abs(yc - float(event.ydata)) / y_rng
+            if self._highlighted_struct == curve["name"]:
+                dy *= 0.65
+            if best is None or dy < best[0]:
+                best = (dy, curve, xc, yc)
 
-        if best is None or best[0] > 0.0004:
+        if best is None:
             if annot.get_visible():
+                vline.set_visible(False)
+                hline.set_visible(False)
+                dot.set_visible(False)
                 annot.set_visible(False)
                 self._hover_state[key] = None
                 canvas.draw_idle()
             return
 
-        _, curve, idx = best
-        token = (curve["name"], idx)
+        _, curve, xc, yc = best
+        token = (curve["name"], round(xc, 6), round(yc, 4))
         if self._hover_state[key] == token and annot.get_visible():
             return
         self._hover_state[key] = token
-        x = float(curve["x_disp"][idx])
-        y = float(curve["y"][idx])
-        annot.xy = (x, y)
-        annot.set_text(fmt_fn(curve["name"], x, y))
+
+        dx_pt = -126 if (x1 > x0 and (xc - x0) / (x1 - x0) > 0.64) else 12
+        dy_pt = -48 if (y1 > y0 and (yc - y0) / (y1 - y0) > 0.74) else 10
+
+        vline.set_xdata([xc, xc])
+        hline.set_ydata([yc, yc])
+        dot.set_data([xc], [yc])
+        if "plot_color" in curve:
+            dot.set_color(curve["plot_color"])
+        annot.xy = (xc, yc)
+        annot.set_position((dx_pt, dy_pt))
+        annot.set_text(fmt_fn(curve["name"], xc, yc))
+        vline.set_visible(True)
+        hline.set_visible(True)
+        dot.set_visible(True)
         annot.set_visible(True)
         canvas.draw_idle()
 
@@ -938,25 +1339,35 @@ class DVHPanel(BasePanel):
         rx = float(getattr(self.app.ct_panel, "prescription_dose", 0.0) or 0.0)
         use_rel_dose = (self.dose_axis_combo.currentIndex() == 1) and rx > 0
         rel_vol = self.vol_axis_combo.currentIndex() == 0
-        x_unit = "% of Rx" if use_rel_dose else "Gy"
-        y_unit = "%" if rel_vol else "cm³"
+        differential = self.dvh_type_combo.currentIndex() == 1
+        x_unit = "% Rx" if use_rel_dose else "Gy"
+        y_unit = ("%" if rel_vol else "cm³") + ("/Gy" if differential else "")
 
         def _fmt(name, x, y):
-            x_txt = f"{x:.2f}" if use_rel_dose else format_dose_stat(x, 3)
-            return f"{name}\nDose: {x_txt} {x_unit}\nVolume: {y:.2f} {y_unit}"
+            x_txt = f"{x:.1f}" if use_rel_dose else format_dose_stat(x, 3)
+            y_txt = f"{y:.1f}" if rel_vol and not differential else format_volume_cc(y)
+            return f"{name}\nDose: {x_txt} {x_unit}\nVolume: {y_txt} {y_unit}"
 
         self._update_hover(
-            event, self.figure, self.canvas, self._annot, self._plot_data, "dvh", _fmt
+            event,
+            self.figure,
+            self.canvas,
+            self._dvh_crosshair,
+            self._annot,
+            self._plot_data,
+            "dvh",
+            _fmt,
         )
 
     def _on_drvh_hover(self, event):
         def _fmt(name, x, y):
-            return f"{name}\nDR: {format_dose_stat(x, 1)} Gy/s\nVolume: {y:.1f} %"
+            return f"{name}\nDose Rate: {format_dose_stat(x, 1)} Gy/s\nVolume: {y:.1f}%"
 
         self._update_hover(
             event,
             self.drvh_figure,
             self.drvh_canvas,
+            self._drvh_crosshair,
             self._drvh_annot,
             self._drvh_plot_data,
             "drvh",
@@ -967,7 +1378,7 @@ class DVHPanel(BasePanel):
 
     def _on_export_csv(self):
         if not self._dvhs:
-            QMessageBox.information(self, "No DVHs", "Nothing to export yet.")
+            QMessageBox.information(self, "No DVH Data", "Nothing to export yet.")
             return
         path, _ = QFileDialog.getSaveFileName(
             self, "Export DVH CSV", "dvh.csv", "CSV (*.csv)"
@@ -983,13 +1394,13 @@ class DVHPanel(BasePanel):
                         w.writerow([f"{x:.6g}", f"{y:.4f}"])
                     w.writerow([])
         except OSError as exc:
-            QMessageBox.critical(self, "Export failed", f"Could not write CSV:\n{exc}")
+            QMessageBox.critical(self, "Export Failed", f"Could not write CSV:\n{exc}")
             return
         self.app.statusBar().showMessage(f"DVH exported: {path}")
 
     def _on_export_pdf(self):
         if not self._dvhs:
-            QMessageBox.information(self, "No DVHs", "Nothing to export yet.")
+            QMessageBox.information(self, "No DVH Data", "Nothing to export yet.")
             return
         path, _ = QFileDialog.getSaveFileName(
             self, "Export DVH PDF", "dvh.pdf", "PDF (*.pdf)"
@@ -1036,13 +1447,13 @@ class DVHPanel(BasePanel):
                 ylabel=ylabel,
             )
         except Exception as exc:
-            QMessageBox.critical(self, "Export failed", f"Could not write PDF:\n{exc}")
+            QMessageBox.critical(self, "Export Failed", f"Could not write PDF:\n{exc}")
             return
         self.app.statusBar().showMessage(f"DVH PDF exported: {path}")
 
     def _on_export_drvh_csv(self):
         if not self._drvhs:
-            QMessageBox.information(self, "No DRVH", "Compute DRVH first.")
+            QMessageBox.information(self, "No DRVH Data", "Compute DRVH first.")
             return
         path, _ = QFileDialog.getSaveFileName(
             self, "Export DRVH CSV", "drvh.csv", "CSV (*.csv)"
@@ -1070,6 +1481,6 @@ class DVHPanel(BasePanel):
                         w.writerow([f"{x:.6g}", f"{y:.4f}"])
                     w.writerow([])
         except OSError as exc:
-            QMessageBox.critical(self, "Export failed", f"Could not write CSV:\n{exc}")
+            QMessageBox.critical(self, "Export Failed", f"Could not write CSV:\n{exc}")
             return
         self.app.statusBar().showMessage(f"DRVH exported: {path}")

@@ -194,33 +194,43 @@ class LoadingMixin:
     def _build_loading_section(self, ld):
         self.busy = getattr(self, "busy", False)
 
-        btn_load = QPushButton("Open CT  (DICOM / NIfTI)…")
+        btn_load = QPushButton("Load CT…")
         btn_load.setObjectName("primaryButton")
+        btn_load.setToolTip("Load a CT DICOM folder or NIfTI volume (.nii / .nii.gz).")
         btn_load.clicked.connect(self._on_load)
         ld.addWidget(btn_load)
 
-        btn_rtstruct = QPushButton("Load RTStruct (.dcm)")
+        btn_rtstruct = QPushButton("Load Structure Set…")
+        btn_rtstruct.setToolTip("Load a DICOM RT Structure Set (.dcm).")
         btn_rtstruct.clicked.connect(self._on_load_rtstruct)
         ld.addWidget(btn_rtstruct)
-        btn_nifti_seg = QPushButton("Load NIfTI Seg (.nii / .nii.gz)")
+
+        btn_nifti_seg = QPushButton("Load Segmentation…")
+        btn_nifti_seg.setToolTip("Load a NIfTI label segmentation (.nii / .nii.gz).")
         btn_nifti_seg.clicked.connect(self._on_load_nifti_seg)
         ld.addWidget(btn_nifti_seg)
-        btn_rtdose = QPushButton("Load RTDose (.dcm)")
+
+        btn_rtdose = QPushButton("Load RT Dose…")
+        btn_rtdose.setToolTip("Load a DICOM RT Dose grid (.dcm).")
         btn_rtdose.clicked.connect(self._on_load_rtdose)
         ld.addWidget(btn_rtdose)
         self._load_buttons = [btn_load, btn_rtstruct, btn_nifti_seg, btn_rtdose]
 
-        self.info_label = QLabel("No data loaded.")
+        self.info_label = QLabel("No CT loaded")
         self.info_label.setWordWrap(True)
         self.info_label.setObjectName("mutedLabel")
         ld.addWidget(self.info_label)
 
     def _build_export_section(self, sb):
         _, ex = self._collapsible_section("Export", sb)
-        btn_nifti = QPushButton("Save NIfTI (.nii.gz)")
+        btn_nifti = QPushButton("Export CT (NIfTI)…")
+        btn_nifti.setToolTip("Export the reoriented CT volume as NIfTI (.nii.gz).")
         btn_nifti.clicked.connect(self._on_save_nifti)
         ex.addWidget(btn_nifti)
-        btn_dicom = QPushButton("Save DICOM (for TOPAS/TPS)")
+        btn_dicom = QPushButton("Export CT (DICOM)…")
+        btn_dicom.setToolTip(
+            "Export canonical LPS DICOM CT slices for TOPAS or external TPS import."
+        )
         btn_dicom.clicked.connect(self._on_save_dicom)
         ex.addWidget(btn_dicom)
 
@@ -280,25 +290,25 @@ class LoadingMixin:
         self.app.activateWindow()
 
         msg = QMessageBox(self)
-        msg.setWindowTitle("Choose input type")
-        msg.setText("Load a DICOM folder or a NIfTI file?")
-        btn_dicom = msg.addButton("DICOM Folder", QMessageBox.YesRole)
-        btn_nifti = msg.addButton("NIfTI File", QMessageBox.NoRole)
+        msg.setWindowTitle("Load CT")
+        msg.setText("Select CT input format:")
+        btn_dicom = msg.addButton("DICOM Series…", QMessageBox.YesRole)
+        btn_nifti = msg.addButton("NIfTI Volume…", QMessageBox.NoRole)
         msg.addButton(QMessageBox.Cancel)
         msg.exec()
 
         path = None
         if msg.clickedButton() == btn_dicom:
-            path = QFileDialog.getExistingDirectory(self, "Select DICOM folder")
+            path = QFileDialog.getExistingDirectory(self, "Select CT DICOM Folder")
         elif msg.clickedButton() == btn_nifti:
             path, _ = QFileDialog.getOpenFileName(
-                self, "Select NIfTI file", "", "NIfTI files (*.nii *.nii.gz)"
+                self, "Select CT NIfTI Volume", "", "NIfTI (*.nii *.nii.gz)"
             )
         if path:
             try:
                 self._load_path(path)
             except Exception as exc:
-                QMessageBox.critical(self, "Error", f"Could not load CT:\n{exc}")
+                QMessageBox.critical(self, "CT Load Failed", f"Could not load CT:\n{exc}")
 
     @busy("Loading CT…")
     def _load_path(self, path):
@@ -352,9 +362,9 @@ class LoadingMixin:
             init_ww = hi - lo
 
             self.info_label.setText(
-                f"Dims: {dims[0]}x{dims[1]}x{dims[2]}\n"
-                f"Spacing: {spacing[0]:.4f} x {spacing[1]:.4f} x {spacing[2]:.4f}\n"
-                f"HU: [{lo:.0f}, {hi:.0f}]"
+                f"Matrix: {dims[0]} × {dims[1]} × {dims[2]}\n"
+                f"Spacing: {spacing[0]:.3f} × {spacing[1]:.3f} × {spacing[2]:.3f} mm\n"
+                f"Range: {lo:.0f} to {hi:.0f} HU"
             )
             self._update_orient_label()
 
@@ -371,7 +381,7 @@ class LoadingMixin:
             self._setup_3d(self.ren_3d, lo, hi)
             self._setup_3d_surface()
             self._setup_slice_planes(init_wl, init_ww)
-            self.ren_3d.AddViewProp(self._text("3D Slice Planes", 0.02, 0.94, size=13))
+            self.ren_3d.AddViewProp(self._text("3D View", 0.02, 0.94, size=12, bold=True))
 
             self._init_slice_sliders()
             self._init_crosshairs()
@@ -396,7 +406,7 @@ class LoadingMixin:
 
         QTimer.singleShot(0, self._refit_after_load)
         self.open_section("view")
-        self.app.statusBar().showMessage(f"Loaded: {path}")
+        self.app.statusBar().showMessage(f"CT loaded: {path}")
 
     def _refit_after_load(self):
         if not self.image:
@@ -414,11 +424,11 @@ class LoadingMixin:
         self.vtk_widget.clearFocus()
         self.app.activateWindow()
         path, _ = QFileDialog.getSaveFileName(
-            self, "Save NIfTI", "reoriented_scan.nii.gz", "NIfTI (*.nii.gz)"
+            self, "Export CT (NIfTI)", "reoriented_scan.nii.gz", "NIfTI (*.nii.gz)"
         )
         if path:
             utils.save_nifti(self.image, self.F, self.G, self.N, path)
-            self.app.statusBar().showMessage(f"Saved NIfTI: {path}")
+            self.app.statusBar().showMessage(f"Exported CT (NIfTI): {path}")
 
     def _on_save_dicom(self):
         if getattr(self, "busy", False) or not self.image:
@@ -426,19 +436,19 @@ class LoadingMixin:
         self.vtk_widget.clearFocus()
         self.app.activateWindow()
         path = QFileDialog.getExistingDirectory(
-            self, "Select output folder for DICOM series"
+            self, "Select Output Folder for DICOM CT Series"
         )
         if path:
             utils.save_dicom(
                 self.image, self.F, self.G, self.N, path, self.reader,
                 dicom_series_path=self.dicom_series_path,
             )
-            self.app.statusBar().showMessage(f"Saved DICOM: {path}")
+            self.app.statusBar().showMessage(f"Exported CT (DICOM): {path}")
             QMessageBox.information(
                 self,
                 "Export Complete",
-                f"DICOM series exported to:\n{path}\n\n"
-                f"TOPAS usage:\n"
+                f"DICOM CT series exported to:\n{path}\n\n"
+                f"TOPAS parameter:\n"
                 f'  s:Ge/Patient/DicomDirectory = "{os.path.abspath(path)}"',
             )
 
@@ -527,6 +537,8 @@ class LoadingMixin:
         self._clear_rcf_overlay()
         self._refresh_ref_structure_combo()
         self._refresh_ref_point_label()
+        if hasattr(self, "_refresh_isodose_label"):
+            self._refresh_isodose_label()
 
     def _on_load_rtstruct(self):
         if getattr(self, "busy", False):
@@ -534,10 +546,10 @@ class LoadingMixin:
         self.vtk_widget.clearFocus()
         self.app.activateWindow()
         if not self.image:
-            QMessageBox.warning(self, "No CT", "Load a CT scan first.")
+            QMessageBox.warning(self, "No CT Loaded", "Load a CT volume first.")
             return
         path, _ = QFileDialog.getOpenFileName(
-            self, "Open RTStruct DICOM", "", "DICOM (*.dcm *.DCM);;All files (*)"
+            self, "Load RT Structure Set", "", "DICOM (*.dcm *.DCM);;All files (*)"
         )
         if path:
             self.app.recents.add("rtstruct", path)
@@ -547,8 +559,8 @@ class LoadingMixin:
     def _on_load_rtstruct_path(self, path, rt_utils=None):
         if not self.dicom_series_path or not self.image:
             QMessageBox.warning(
-                self, "DICOM CT required",
-                "RTStruct loading requires the CT to be loaded from a DICOM directory.",
+                self, "DICOM CT Required",
+                "RT Structure Set loading requires a CT loaded from a DICOM series.",
             )
             return
         try:
@@ -556,7 +568,10 @@ class LoadingMixin:
                 _read_rtstruct, self.dicom_series_path, path
             )
         except Exception as exc:
-            QMessageBox.critical(self, "Error", f"Could not load RTStruct:\n{exc}")
+            QMessageBox.critical(
+                self, "Structure Set Load Failed",
+                f"Could not load RT Structure Set:\n{exc}",
+            )
             return
 
         dims = self.image.GetDimensions()
@@ -598,7 +613,9 @@ class LoadingMixin:
                 }
 
             if not new_structures:
-                QMessageBox.information(self, "RTStruct", "No non-empty structures found.")
+                QMessageBox.information(
+                    self, "RT Structure Set", "No non-empty structures found."
+                )
                 return
 
             self._rtstruct_ds = ds
@@ -609,7 +626,7 @@ class LoadingMixin:
         self.app.home_panel.refresh_status()
         note = f" (skipped {', '.join(skipped)})" if skipped else ""
         self.app.statusBar().showMessage(
-            f"Loaded {len(new_structures)} structures{note} from {path}"
+            f"Structure Set loaded: {len(new_structures)} structure(s){note} — {path}"
         )
 
     def _rtstruct_roi_colors(self, rtstruct_path):
@@ -629,10 +646,10 @@ class LoadingMixin:
         self.vtk_widget.clearFocus()
         self.app.activateWindow()
         if not self.image:
-            QMessageBox.warning(self, "No CT", "Load a CT scan first.")
+            QMessageBox.warning(self, "No CT Loaded", "Load a CT volume first.")
             return
         path, _ = QFileDialog.getOpenFileName(
-            self, "Open NIfTI Segmentation", "",
+            self, "Load Segmentation (NIfTI)", "",
             "NIfTI (*.nii *.nii.gz);;All files (*)",
         )
         if path:
@@ -642,18 +659,21 @@ class LoadingMixin:
     @busy("Loading segmentation…")
     def _on_load_nifti_seg_path(self, path):
         if not self.image:
-            QMessageBox.warning(self, "No CT", "Load a CT scan first.")
+            QMessageBox.warning(self, "No CT Loaded", "Load a CT volume first.")
             return
         try:
             dims, spacing, origin, label_masks, label_metadata, label_sidecar = (
                 run_off_ui(_read_nifti_seg, path)
             )
         except Exception as exc:
-            QMessageBox.critical(self, "Error", f"Could not read NIfTI:\n{exc}")
+            QMessageBox.critical(
+                self, "Segmentation Load Failed",
+                f"Could not read NIfTI segmentation:\n{exc}",
+            )
             return
 
         if not label_masks:
-            QMessageBox.information(self, "NIfTI Seg", "No non-zero labels found.")
+            QMessageBox.information(self, "Segmentation", "No non-zero labels found.")
             return
 
         base = os.path.basename(path).replace(".nii.gz", "").replace(".nii", "")
@@ -692,7 +712,7 @@ class LoadingMixin:
             f" using {os.path.basename(label_sidecar)}" if label_metadata else ""
         )
         self.app.statusBar().showMessage(
-            f"Loaded {len(new_structures)} label(s){metadata_note} from {path}"
+            f"Segmentation loaded: {len(new_structures)} structure(s){metadata_note} — {path}"
         )
 
     def _on_load_rtdose(self):
@@ -701,10 +721,10 @@ class LoadingMixin:
         self.vtk_widget.clearFocus()
         self.app.activateWindow()
         if not self.image:
-            QMessageBox.warning(self, "No CT", "Load a CT scan first.")
+            QMessageBox.warning(self, "No CT Loaded", "Load a CT volume first.")
             return
         path, _ = QFileDialog.getOpenFileName(
-            self, "Open RTDose DICOM", "", "DICOM (*.dcm *.DCM);;All files (*)"
+            self, "Load RT Dose", "", "DICOM (*.dcm *.DCM);;All files (*)"
         )
         if not path:
             return
@@ -718,7 +738,9 @@ class LoadingMixin:
         try:
             parsed = run_off_ui(_read_rtdose, path)
         except Exception as exc:
-            QMessageBox.critical(self, "Error", f"Failed to load RTDose:\n{exc}")
+            QMessageBox.critical(
+                self, "RT Dose Load Failed", f"Could not load RT Dose:\n{exc}"
+            )
             return
 
         self._dose_ds = parsed["ds"]
@@ -764,12 +786,12 @@ class LoadingMixin:
 
         n_dvhs = self._sync_dvh_panel(force=True)
         if n_dvhs:
-            dvh_msg = f"  •  {n_dvhs} DVH(s) ready"
+            dvh_msg = f"  ·  {n_dvhs} DVH(s) ready"
         elif not self.structures:
-            dvh_msg = "  •  load contours for DVHs"
+            dvh_msg = "  ·  load structures for DVH"
         else:
             dvh_msg = ""
 
         self.app.statusBar().showMessage(
-            f"RTDose loaded: max {format_dose_stat(self._max_dose, 3)} Gy{dvh_msg} — {path}"
+            f"RT Dose loaded: max {format_dose_stat(self._max_dose, 3)} Gy{dvh_msg} — {path}"
         )

@@ -30,20 +30,20 @@ from panels.ct.structures import _render_panel
 class ContouringMixin:
     def _build_contouring_section(self, cn):
         self._subheading(cn, "Contouring", (
-            "Draw a structure directly on the MPR views. Contours sync across "
-            "all views, 3D, PTV selection, Collimator, and DVH."
+            "Draw or edit structures on MPR views. Updates sync across "
+            "3D, Target (PTV), Collimator, and DVH."
         ))
 
         row = QHBoxLayout()
         self.contour_struct_combo = QComboBox()
-        self.contour_struct_combo.addItem("(none)")
-        self.contour_struct_combo.setToolTip("Structure that strokes are painted into.")
+        self.contour_struct_combo.addItem("(None)")
+        self.contour_struct_combo.setToolTip("Active structure for contour drawing.")
         self.contour_struct_combo.currentIndexChanged.connect(
             self._on_contour_struct_changed
         )
         row.addWidget(self.contour_struct_combo, 1)
         btn_new = QPushButton("New…")
-        btn_new.setToolTip("Create a new, empty structure to contour.")
+        btn_new.setToolTip("Create a new structure for contouring.")
         btn_new.clicked.connect(self._on_contour_new_structure)
         row.addWidget(btn_new)
         cn.addLayout(row)
@@ -52,33 +52,33 @@ class ContouringMixin:
         self.contour_draw_btn.setObjectName("primaryButton")
         self.contour_draw_btn.setCheckable(True)
         self.contour_draw_btn.setToolTip(
-            "Toggle on, then drag in any MPR view to trace the structure on "
-            "that slice. The loop closes automatically on release."
+            "Toggle drawing mode, then drag in any MPR view to trace a closed contour."
         )
         self.contour_draw_btn.toggled.connect(self._on_contour_draw_toggled)
         cn.addWidget(self.contour_draw_btn)
 
         mode_row = QHBoxLayout()
-        mode_row.addWidget(QLabel("Brush:"))
+        mode_row.addWidget(QLabel("Mode:"))
         self.contour_mode_combo = QComboBox()
         self.contour_mode_combo.addItems(["Add", "Erase"])
         mode_row.addWidget(self.contour_mode_combo, 1)
         cn.addLayout(mode_row)
 
         undo_row = QHBoxLayout()
-        self._btn_contour_undo = QPushButton("Undo Stroke")
+        self._btn_contour_undo = QPushButton("Undo")
         self._btn_contour_undo.setEnabled(False)
+        self._btn_contour_undo.setToolTip("Undo the most recent contour edit.")
         self._btn_contour_undo.clicked.connect(self._on_contour_undo)
         undo_row.addWidget(self._btn_contour_undo)
         btn_clear = QPushButton("Clear Slice")
-        btn_clear.setToolTip("Erase this structure from the slice last drawn on.")
+        btn_clear.setToolTip("Clear this structure on the slice last drawn.")
         btn_clear.clicked.connect(self._on_contour_clear_slice)
         undo_row.addWidget(btn_clear)
         cn.addLayout(undo_row)
 
         cn.addWidget(self._separator())
 
-        cn.addWidget(QLabel("Interpolate between drawn slices"))
+        cn.addWidget(QLabel("Slice Interpolation"))
         interp_row = QHBoxLayout()
         interp_row.addWidget(QLabel("Plane:"))
         self.contour_interp_axis_combo = QComboBox()
@@ -95,7 +95,7 @@ class ContouringMixin:
         self.contour_gap_spin.setValue(30)
         self.contour_gap_spin.setSuffix(" slices")
         self.contour_gap_spin.setToolTip(
-            "Wider gaps between two drawn slices are left untouched."
+            "Gaps wider than this slice count are left uninterpolated."
         )
         gap_row.addWidget(self.contour_gap_spin)
         gap_row.addStretch()
@@ -110,22 +110,23 @@ class ContouringMixin:
 
         cn.addWidget(self._separator())
 
-        exp_row = QHBoxLayout()
-        self._btn_contour_export_nifti = QPushButton("Export NIfTI…")
+        self._btn_contour_export_nifti = QPushButton("Export Mask (NIfTI)…")
+        self._btn_contour_export_nifti.setToolTip(
+            "Export the active drawn structure as a binary NIfTI mask (.nii.gz)."
+        )
         self._btn_contour_export_nifti.clicked.connect(
             self._on_contour_export_nifti
         )
-        exp_row.addWidget(self._btn_contour_export_nifti)
-        self._btn_contour_export_rt = QPushButton("Export RTSTRUCT…")
+        cn.addWidget(self._btn_contour_export_nifti)
+
+        self._btn_contour_export_rt = QPushButton("Export Structure Set…")
         self._btn_contour_export_rt.setToolTip(
-            "Write drawn structures to a new RTSTRUCT DICOM "
-            "(requires a DICOM CT folder)."
+            "Export drawn structures as a DICOM RT Structure Set (.dcm)."
         )
         self._btn_contour_export_rt.clicked.connect(self._on_contour_export_rtstruct)
-        exp_row.addWidget(self._btn_contour_export_rt)
-        cn.addLayout(exp_row)
+        cn.addWidget(self._btn_contour_export_rt)
 
-        self.contour_status_lbl = QLabel("No structure being contoured.")
+        self.contour_status_lbl = QLabel("No active structure")
         self.contour_status_lbl.setWordWrap(True)
         self.contour_status_lbl.setObjectName("mutedLabel")
         cn.addWidget(self.contour_status_lbl)
@@ -195,7 +196,7 @@ class ContouringMixin:
         name = self._contour_active
         if not name or name not in self.contour_volumes:
             self.app.statusBar().showMessage(
-                "Create a structure first (Contouring -> New…)"
+                "Create or select a structure first (Contouring → New…)"
             )
             return False
         view_name = next(
@@ -388,7 +389,7 @@ class ContouringMixin:
 
     def _on_contour_new_structure(self):
         if not self.image:
-            QMessageBox.warning(self, "No CT", "Load a CT scan first.")
+            QMessageBox.warning(self, "No CT Loaded", "Load a CT volume first.")
             return
         self.vtk_widget.clearFocus()
         self.app.activateWindow()
@@ -401,12 +402,12 @@ class ContouringMixin:
         if name in self.structures:
             QMessageBox.warning(
                 self, "Name In Use",
-                f"'{name}' already exists — pick a different name."
+                f"'{name}' already exists — choose a different name."
             )
             return
 
         color = QColorDialog.getColor(
-            QColor(255, 170, 0), self, "Structure colour"
+            QColor(255, 170, 0), self, "Structure Color"
         )
         rgb = (
             (float(color.redF()), float(color.greenF()), float(color.blueF()))
@@ -464,7 +465,7 @@ class ContouringMixin:
         current = self._contour_active
         self.contour_struct_combo.blockSignals(True)
         self.contour_struct_combo.clear()
-        self.contour_struct_combo.addItem("(none)")
+        self.contour_struct_combo.addItem("(None)")
         for name in self.contour_volumes:
             self.contour_struct_combo.addItem(name)
         idx = self.contour_struct_combo.findText(current) if current else -1
@@ -488,13 +489,13 @@ class ContouringMixin:
             self.contour_draw_btn.setChecked(False)
             QMessageBox.information(
                 self, "No Structure",
-                "Create or pick a structure to contour first (New…)."
+                "Create or select a structure to contour first (New…)."
             )
             return
         if not checked:
             self._contour_cancel_stroke()
         self.contour_draw_btn.setText(
-            "Drawing — click to stop" if checked else "Draw Contour"
+            "Stop Drawing" if checked else "Draw Contour"
         )
         if checked and getattr(self, "ref_point_btn", None) is not None:
             self.ref_point_btn.setChecked(False)
@@ -505,7 +506,7 @@ class ContouringMixin:
             return
         name = self._contour_active
         if not name or name not in self.contour_volumes:
-            self.contour_status_lbl.setText("No structure being contoured.")
+            self.contour_status_lbl.setText("No active structure")
             return
         vol = self.contour_volumes[name]
         axis = int(self.contour_axis_hint.get(name, 2))
@@ -663,7 +664,7 @@ class ContouringMixin:
         self.vtk_widget.clearFocus()
         self.app.activateWindow()
         path, _ = QFileDialog.getSaveFileName(
-            self, f"Export '{name}' as NIfTI mask", f"{name}.nii.gz",
+            self, f"Export '{name}' Mask (NIfTI)", f"{name}.nii.gz",
             "NIfTI (*.nii.gz *.nii);;All files (*)",
         )
         if not path:
@@ -674,11 +675,11 @@ class ContouringMixin:
         except Exception as exc:
             QMessageBox.critical(self, "Export Failed", f"Could not write:\n{exc}")
             return
-        self.app.statusBar().showMessage(f"Exported '{name}' -> {path}")
+        self.app.statusBar().showMessage(f"Exported mask '{name}' → {path}")
         QMessageBox.information(
             self, "Export Complete",
-            f"'{name}' written as a binary mask:\n{path}\n\n"
-            "It can be re-loaded with 'Load NIfTI Seg'."
+            f"'{name}' saved as a binary mask:\n{path}\n\n"
+            "Reload via Load Segmentation.",
         )
 
     def _on_contour_export_rtstruct(self):
@@ -691,8 +692,8 @@ class ContouringMixin:
         if not self.dicom_series_path or not os.path.isdir(self.dicom_series_path):
             QMessageBox.warning(
                 self, "DICOM CT Required",
-                "RTSTRUCT export needs the CT to have been loaded from a "
-                "DICOM folder.\n\nUse 'Export NIfTI…' for a NIfTI CT."
+                "RT Structure Set export requires a CT loaded from a "
+                "DICOM folder.\n\nUse 'Export Mask (NIfTI)…' for NIfTI volumes.",
             )
             return
         try:
@@ -700,14 +701,14 @@ class ContouringMixin:
         except ImportError:
             QMessageBox.critical(
                 self, "rt-utils Missing",
-                "RTSTRUCT export needs the 'rt-utils' package."
+                "RT Structure Set export requires the 'rt-utils' package.",
             )
             return
 
         self.vtk_widget.clearFocus()
         self.app.activateWindow()
         path, _ = QFileDialog.getSaveFileName(
-            self, "Export drawn structures as RTSTRUCT", "contours.dcm",
+            self, "Export Drawn Structures as RT Structure Set", "RT_Structure_Set.dcm",
             "DICOM (*.dcm);;All files (*)",
         )
         if not path:
@@ -726,14 +727,14 @@ class ContouringMixin:
             rt.save(path)
         except Exception as exc:
             QMessageBox.critical(
-                self, "Export Failed", f"Could not write RTSTRUCT:\n{exc}"
+                self, "Export Failed", f"Could not write RT Structure Set:\n{exc}"
             )
             return
         finally:
             QApplication.restoreOverrideCursor()
 
         self.app.statusBar().showMessage(
-            f"Exported {len(targets)} structure(s) -> {path}"
+            f"Exported {len(targets)} structure(s) → {path}"
         )
         QMessageBox.information(
             self, "Export Complete",

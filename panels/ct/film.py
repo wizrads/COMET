@@ -27,17 +27,17 @@ class FilmMixin:
     def _build_film_section(self, sb):
         body, rcf = self._collapsible_section("RCF Film Overlay", sb)
         body._section_btn.setToolTip(
-            "Import a coronal film image and manually register its anatomical\n"
-            "landmarks to the CT/dose plane. This is a visual relative-dose\n"
-            "comparison; image colors are not converted to Gy."
+            "Register a scanned radiochromic film to the Coronal CT/dose plane "
+            "for relative spatial comparison (film colors are not converted to Gy)."
         )
 
-        self.rcf_load_btn = QPushButton("Load RCF Image...")
+        self.rcf_load_btn = QPushButton("Load Film Image…")
+        self.rcf_load_btn.setToolTip("Load a scanned film image (.png, .tif, .jpg, .bmp).")
         self.rcf_load_btn.clicked.connect(self._on_load_rcf_image)
         rcf.addWidget(self.rcf_load_btn)
         self._load_buttons.append(self.rcf_load_btn)
 
-        self.rcf_file_lbl = QLabel("No RCF image loaded")
+        self.rcf_file_lbl = QLabel("No film loaded")
         self.rcf_file_lbl.setWordWrap(True)
         self.rcf_file_lbl.setObjectName("mutedLabel")
         rcf.addWidget(self.rcf_file_lbl)
@@ -60,7 +60,7 @@ class FilmMixin:
         self.rcf_pixel_size_spin.setValue(0.1)
         self.rcf_pixel_size_spin.setToolTip(
             "Scanner pixel pitch (25.4 / DPI): 300 DPI = 0.0847, "
-            "600 DPI = 0.0423, 1200 DPI = 0.0212 mm/px"
+            "600 DPI = 0.0423, 1200 DPI = 0.0212 mm/px."
         )
         self.rcf_pixel_size_spin.valueChanged.connect(self._on_rcf_transform_changed)
         rcf.addLayout(self._spin_row("Pixel size:", self.rcf_pixel_size_spin))
@@ -71,7 +71,7 @@ class FilmMixin:
         self.rcf_offset_x_spin.setSingleStep(0.1)
         self.rcf_offset_x_spin.setSuffix(" mm")
         self.rcf_offset_x_spin.valueChanged.connect(self._on_rcf_transform_changed)
-        rcf.addLayout(self._spin_row("Horizontal:", self.rcf_offset_x_spin))
+        rcf.addLayout(self._spin_row("Offset X:", self.rcf_offset_x_spin))
 
         self.rcf_offset_y_spin = NoScrollDoubleSpinBox()
         self.rcf_offset_y_spin.setRange(-1000.0, 1000.0)
@@ -79,7 +79,7 @@ class FilmMixin:
         self.rcf_offset_y_spin.setSingleStep(0.1)
         self.rcf_offset_y_spin.setSuffix(" mm")
         self.rcf_offset_y_spin.valueChanged.connect(self._on_rcf_transform_changed)
-        rcf.addLayout(self._spin_row("Vertical:", self.rcf_offset_y_spin))
+        rcf.addLayout(self._spin_row("Offset Y:", self.rcf_offset_y_spin))
 
         self.rcf_rotation_spin = NoScrollDoubleSpinBox()
         self.rcf_rotation_spin.setRange(-180.0, 180.0)
@@ -98,24 +98,32 @@ class FilmMixin:
         flip_row.addWidget(self.rcf_flip_v_cb)
         rcf.addLayout(flip_row)
 
-        self.rcf_set_depth_btn = QPushButton("Set Film Depth = Current Coronal Slice")
+        self.rcf_set_depth_btn = QPushButton("Pin to Current Slice")
+        self.rcf_set_depth_btn.setToolTip(
+            "Pin the film overlay to the active Coronal slice and CT orientation."
+        )
         self.rcf_set_depth_btn.clicked.connect(self._set_rcf_film_depth)
         rcf.addWidget(self.rcf_set_depth_btn)
 
-        self.rcf_go_depth_btn = QPushButton("Go to Film Depth")
+        self.rcf_go_depth_btn = QPushButton("Go to Film Slice")
+        self.rcf_go_depth_btn.setToolTip(
+            "Jump the Coronal view to the pinned film slice."
+        )
         self.rcf_go_depth_btn.clicked.connect(self._go_to_rcf_film_depth)
         rcf.addWidget(self.rcf_go_depth_btn)
 
-        self.rcf_depth_lbl = QLabel("Film depth: not set")
+        self.rcf_depth_lbl = QLabel("Film slice: not set")
         self.rcf_depth_lbl.setObjectName("mutedLabel")
         self.rcf_depth_lbl.setWordWrap(True)
         rcf.addWidget(self.rcf_depth_lbl)
 
         reset_row = QHBoxLayout()
-        self.rcf_reset_btn = QPushButton("Reset Registration")
+        self.rcf_reset_btn = QPushButton("Reset")
+        self.rcf_reset_btn.setToolTip("Reset in-plane film registration parameters.")
         self.rcf_reset_btn.clicked.connect(self._reset_rcf_registration)
         reset_row.addWidget(self.rcf_reset_btn)
         self.rcf_clear_btn = QPushButton("Clear")
+        self.rcf_clear_btn.setToolTip("Remove the loaded film overlay.")
         self.rcf_clear_btn.clicked.connect(self._clear_rcf_overlay)
         reset_row.addWidget(self.rcf_clear_btn)
         rcf.addLayout(reset_row)
@@ -139,11 +147,11 @@ class FilmMixin:
         self.vtk_widget.clearFocus()
         self.app.activateWindow()
         if not self.image or "Coronal" not in self.views:
-            QMessageBox.warning(self, "No CT", "Load a CT scan first.")
+            QMessageBox.warning(self, "No CT Loaded", "Load a CT volume first.")
             return
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "Open RCF Film Image",
+            "Load Film Image",
             "",
             "Images (*.png *.jpg *.jpeg *.tif *.tiff *.bmp);;All files (*)",
         )
@@ -157,7 +165,7 @@ class FilmMixin:
             return
         image = QImage(path)
         if image.isNull():
-            QMessageBox.critical(self, "RCF Image", f"Could not read image:\n{path}")
+            QMessageBox.critical(self, "Film Load Failed", f"Could not read image:\n{path}")
             return
         image = image.convertToFormat(QImage.Format_RGBA8888)
         width, height = int(image.width()), int(image.height())
@@ -215,8 +223,8 @@ class FilmMixin:
             self.rcf_film_coronal_index = None
             self.rcf_direction_cosines = None
             if hasattr(self, "rcf_file_lbl"):
-                self.rcf_file_lbl.setText("No RCF image loaded")
-                self.rcf_depth_lbl.setText("Film depth: not set")
+                self.rcf_file_lbl.setText("No film loaded")
+                self.rcf_depth_lbl.setText("Film slice: not set")
             if "Coronal" in getattr(self, "views", {}):
                 self._reset_mpr_clipping(self.ren_coronal)
             self._render()
@@ -331,12 +339,11 @@ class FilmMixin:
 
     def _refresh_rcf_depth_label(self):
         if self.rcf_film_coronal_index is None or "Coronal" not in self.views:
-            self.rcf_depth_lbl.setText("Film depth: not set")
+            self.rcf_depth_lbl.setText("Film slice: not set")
             return
         if not self._rcf_orientation_matches():
             self.rcf_depth_lbl.setText(
-                "Film hidden: CT orientation changed. Restore the orientation "
-                "or reset registration and align the film again."
+                "Film hidden: CT orientation changed. Restore orientation or reset registration."
             )
             return
         d = self.views["Coronal"]
@@ -346,7 +353,7 @@ class FilmMixin:
         coord = float(image_origin[axis] + self.rcf_film_coronal_index * image_spacing[axis])
         axis_name = "XYZ"[axis]
         self.rcf_depth_lbl.setText(
-            f"Film depth: Coronal slice {self.rcf_film_coronal_index + 1} "
+            f"Pinned: Coronal slice {self.rcf_film_coronal_index + 1} "
             f"({axis_name} = {coord:.2f} mm)"
         )
 

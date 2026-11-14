@@ -38,7 +38,7 @@ def _line_alpha(opacity):
 
 class StructuresMixin:
     def _build_structures_section(self, ct):
-        ct.addWidget(QLabel("Structures (click to toggle)"))
+        ct.addWidget(QLabel("Structures"))
         self.struct_list = QListWidget()
         self.struct_list.setMaximumHeight(120)
         self.struct_list.itemClicked.connect(self._on_struct_item_clicked)
@@ -47,20 +47,23 @@ class StructuresMixin:
         ct.addWidget(self.struct_list)
 
         self.struct_opacity_slider = self._make_slider(0, 100, 50)
+        self.struct_opacity_slider.setToolTip(
+            "2D contour/fill and 3D structure surface opacity (%)."
+        )
         self.struct_opacity_slider.valueChanged.connect(self._on_struct_opacity_changed)
         ct.addLayout(self._labeled_slider("Opacity %:", self.struct_opacity_slider))
 
-        self.struct_fill_cb = QCheckBox("Show fill")
+        self.struct_fill_cb = QCheckBox("Fill contours")
         self.struct_fill_cb.setChecked(True)
         self.struct_fill_cb.toggled.connect(self._on_struct_fill_toggled)
         ct.addWidget(self.struct_fill_cb)
 
         ct.addWidget(self._separator())
-        ct.addWidget(QLabel("PTV (planning target)"))
+        ct.addWidget(QLabel("Target (PTV)"))
         self.ptv_combo = QComboBox()
-        self.ptv_combo.addItem("(select PTV…)")
+        self.ptv_combo.addItem("(Select PTV)")
         self.ptv_combo.setToolTip(
-            "Select the planning target volume used by the Collimator tab."
+            "Select the planning target volume (PTV) used by the Collimator tab."
         )
         self.ptv_combo.currentIndexChanged.connect(self._on_ptv_changed)
         ct.addWidget(self.ptv_combo)
@@ -69,36 +72,36 @@ class StructuresMixin:
         _, tr = self._collapsible_section("Trim Contours", sb)
 
         _trim_note = QLabel(
-            "Only use if CT ImagePositionPatient was not corrected (0 = reset)."
+            "Shift structure masks when CT ImagePositionPatient was not updated (0 = reset)."
         )
         _trim_note.setWordWrap(True)
         _trim_note.setObjectName("mutedLabel")
         tr.addWidget(_trim_note)
 
-        tr.addWidget(QLabel("Row offset (absolute)"))
+        tr.addWidget(QLabel("Row Offset"))
         self._trim_offset_spin = QSpinBox()
         self._trim_offset_spin.setRange(-2000, 2000)
         self._trim_offset_spin.setValue(0)
         self._trim_offset_spin.setToolTip(
-            "Absolute shift in CT rows applied to all contour masks (0 resets)."
+            "Absolute shift in CT rows applied to all structure masks (0 resets)."
         )
         self._trim_offset_spin.setSuffix(" rows")
         tr.addWidget(self._trim_offset_spin)
 
-        self._trim_applied_lbl = QLabel("No trim applied.")
+        self._trim_applied_lbl = QLabel("No offset applied")
         self._trim_applied_lbl.setObjectName("mutedLabel")
         tr.addWidget(self._trim_applied_lbl)
 
-        btn_trim = QPushButton("Apply Trim Offset")
+        btn_trim = QPushButton("Apply Offset")
         btn_trim.setToolTip(
             "Shift all loaded structure masks by this row count from original origin."
         )
         btn_trim.clicked.connect(self._on_trim_contours)
         tr.addWidget(btn_trim)
 
-        btn_export_rs = QPushButton("Export Trimmed RTStruct (.dcm)…")
+        btn_export_rs = QPushButton("Export Structure Set…")
         btn_export_rs.setToolTip(
-            "Save a new RTStruct DICOM with contour coordinates shifted to match the trimmed CT."
+            "Export a DICOM RT Structure Set (.dcm) with coordinates shifted by the row offset."
         )
         btn_export_rs.clicked.connect(self._on_export_rtstruct)
         tr.addWidget(btn_export_rs)
@@ -470,10 +473,10 @@ class StructuresMixin:
     def _on_trim_contours(self):
         """Apply an absolute row-offset to all structure masks in place."""
         if not self.structures:
-            QMessageBox.warning(self, "No structures", "Load contours first.")
+            QMessageBox.warning(self, "No Structures", "Load structures first.")
             return
         if not self.image:
-            QMessageBox.warning(self, "No CT", "Load a CT scan first.")
+            QMessageBox.warning(self, "No CT Loaded", "Load a CT volume first.")
             return
 
         n_slices = int(self._trim_offset_spin.value())
@@ -503,31 +506,31 @@ class StructuresMixin:
 
         _render_panel(self)
         msg = (
-            "Trim reset (0 offset)"
+            "Offset reset (0 rows)"
             if n_slices == 0
-            else f"Trim applied: {n_slices} rows ({shift_y:.2f} mm along Y)"
+            else f"Offset applied: {n_slices} rows ({shift_y:.2f} mm along Y)"
         )
         if hasattr(self, "_trim_applied_lbl"):
             self._trim_applied_lbl.setText(msg)
         self.app.statusBar().showMessage(msg)
 
     def _on_export_rtstruct(self):
-        """Write a new RTStruct DICOM with contour Y-coords shifted by trim offset."""
+        """Write a new RT Structure Set DICOM with contour Y-coords shifted by trim offset."""
         if not self._rtstruct_ds:
             QMessageBox.warning(
-                self, "No RTStruct",
-                "Load a DICOM RTStruct (.dcm) file first.\n"
-                "NIfTI segmentations cannot be exported as RTStruct."
+                self, "No Structure Set",
+                "Load a DICOM RT Structure Set (.dcm) first.\n"
+                "NIfTI segmentations cannot be exported here.",
             )
             return
         if not self.image:
-            QMessageBox.warning(self, "No CT", "Load a CT scan first.")
+            QMessageBox.warning(self, "No CT Loaded", "Load a CT volume first.")
             return
 
         self.vtk_widget.clearFocus()
         self.app.activateWindow()
         out_path, _ = QFileDialog.getSaveFileName(
-            self, "Save Trimmed RTStruct", "RTStruct_trimmed.dcm",
+            self, "Export Shifted RT Structure Set", "RT_Structure_Set_shifted.dcm",
             "DICOM (*.dcm)"
         )
         if not out_path:
@@ -550,18 +553,18 @@ class StructuresMixin:
         try:
             ds.save_as(out_path)
         except Exception as e:
-            QMessageBox.critical(self, "Export failed", str(e))
+            QMessageBox.critical(self, "Export Failed", str(e))
             return
 
         self.app.statusBar().showMessage(
-            f"RTStruct exported: {n_pts_moved} points shifted by "
-            f"{shift_y:.2f} mm -> {out_path}"
+            f"Exported Structure Set ({n_pts_moved} points shifted by "
+            f"{shift_y:.2f} mm) → {out_path}"
         )
         QMessageBox.information(
-            self, "Export complete",
+            self, "Export Complete",
             f"Saved to:\n{out_path}\n\n"
             f"{n_pts_moved} contour points shifted by {shift_y:.2f} mm (Y axis).\n"
-            f"Offset applied: {n_slices} rows x {spacing[1]:.4f} mm/row."
+            f"Offset applied: {n_slices} rows × {spacing[1]:.4f} mm/row.",
         )
 
     # ------------------------------------------------------------------
@@ -574,7 +577,7 @@ class StructuresMixin:
         current = self.ptv_name
         self.ptv_combo.blockSignals(True)
         self.ptv_combo.clear()
-        self.ptv_combo.addItem("(select PTV…)")
+        self.ptv_combo.addItem("(Select PTV)")
         for name in self.structures:
             self.ptv_combo.addItem(name)
         idx = self.ptv_combo.findText(current) if current else -1
@@ -597,5 +600,5 @@ class StructuresMixin:
 
         if self.ptv_name:
             self.app.statusBar().showMessage(
-                f"PTV set to '{self.ptv_name}' — open Collimator to design aperture."
+                f"Target (PTV): {self.ptv_name} — open Collimator to generate BEV aperture"
             )
