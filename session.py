@@ -281,6 +281,23 @@ def save_study(title: str, app) -> Path:
     if contours:
         data["contours"] = contours
 
+    extensions_data: dict = {}
+    for ext_key, entry in getattr(app, "_extensions", {}).items():
+        if not entry.get("mounted"):
+            continue
+        ext_panel = entry.get("panel")
+        if ext_panel is None or not hasattr(ext_panel, "save_state"):
+            continue
+        try:
+            ext_state = ext_panel.save_state()
+            payload = dict(ext_state) if isinstance(ext_state, dict) else {}
+            payload.setdefault("mounted", True)
+            extensions_data[ext_key] = payload
+        except Exception as exc:
+            log.warning("Study: extension '%s' state save error: %s", ext_key, exc)
+    if extensions_data:
+        data["extensions"] = extensions_data
+
     out_path.write_text(
         yaml.safe_dump(_to_python(data), allow_unicode=True, sort_keys=False)
     )
@@ -475,6 +492,11 @@ def _restore_study(path, app) -> None:
         lambda: _apply_dvh_state(
             getattr(app, "dvh_panel", None), data.get("dvh", {})
         ),
+        problems,
+    )
+    _step(
+        "extensions",
+        lambda: _apply_extensions_state(app, data.get("extensions", {})),
         problems,
     )
 
@@ -853,6 +875,26 @@ def _apply_dvh_state(dvh, d: dict) -> None:
                 item.setCheckState(Qt.Checked if vis[name] else Qt.Unchecked)
     except Exception as exc:
         log.warning("Study: DVH state restore error: %s", exc)
+
+
+def _apply_extensions_state(app, d: dict) -> None:
+    if app is None or not isinstance(d, dict) or not d:
+        return
+    ext_map = getattr(app, "_extensions", {})
+    for ext_key, ext_state in d.items():
+        if ext_key not in ext_map or not isinstance(ext_state, dict):
+            continue
+        try:
+            want_mounted = bool(ext_state.get("mounted", True))
+            if hasattr(app, "set_extension_mounted"):
+                app.set_extension_mounted(ext_key, want_mounted)
+            panel = ext_map[ext_key]["panel"]
+            if hasattr(panel, "load_state"):
+                panel.load_state(ext_state)
+            if ext_map[ext_key].get("mounted") and hasattr(panel, "on_study_changed"):
+                panel.on_study_changed()
+        except Exception as exc:
+            log.warning("Study: extension '%s' restore error: %s", ext_key, exc)
 
 
 def _set(widget, method: str, value) -> None:

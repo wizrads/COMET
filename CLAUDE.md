@@ -39,6 +39,7 @@ Python 3.10–3.12 supported. On macOS, PySide6 ships its own Qt — no Homebrew
 ```bash
 python main.py MousePhantomCT          # DICOM folder
 python main.py scan.nii.gz             # NIfTI file
+python main.py --examples              # mount bundled example extension tabs
 python main.py MousePhantomCT --vtk    # pure VTK fallback (no Qt)
 ```
 
@@ -57,8 +58,9 @@ utils.py                 Pure-Python / SimpleITK array readers (read_dicom_array
                          read_nifti_arrays), canonical LPS orientation helpers, save_nifti,
                          save_dicom, dose_grid_coverage, resample_mask_to_dose, VTK helpers
 panels/
-  base.py                BasePanel — _build(), _collapsible_section, _make_sidebar_splitter,
-                         _separator, _make_slider, _labeled_slider, NoScrollSpinBox
+  base.py                BasePanel — _build(), self.workspace, lifecycle hooks,
+                         _collapsible_section, _make_sidebar_splitter, NoScrollSpinBox
+  workspace.py           WorkspaceAPI — plain NumPy / Python study access for panels
   home.py                HomePanel — workflow stepper, workspace status, recents, actions
   ct_viewer.py           Shim re-exporting panels/ct/panel.py
   contouring.py          Pure-NumPy brush, polygon rasterization, slice interpolation, export
@@ -79,14 +81,18 @@ panels/
   monte_carlo.py         MonteCarloPanel — read-only template TOPAS runner + Qt preview + console
   dvh.py                 DVHPanel — cached DVH & DRVH plots, metrics tables, CSV / PDF export
   ai.py                  AIPanel — placeholder (not mounted in _TAB_ORDER)
+extensions/              Auto-discovered contributor extension tabs (see extensions/README.md)
+  example_flash_biology.py  Bundled LQ BED / EQD2 + FMF radiobiology example (View > Extensions)
 to_refactor/             Legacy wxPython source reference
 archive/                 Old gui.py and pure-VTK fallback implementations
 ```
 
-Panels register themselves at startup in `MainWindow._build_ui()`. To add a
-panel, subclass `BasePanel`, give it a `title`, implement `_build()`, then
-import it in `panels/__init__.py` and add it to `MainWindow._TAB_ORDER` /
-`_NAV_LABELS`.
+Core panels register in `MainWindow._build_ui()`. Contributor panels can simply
+be dropped into `extensions/` as a `.py` file subclassing `BasePanel` (using
+`self.workspace` from `panels/workspace.py`); `auto_mount = True` mounts as a
+tab automatically, while `auto_mount = False` adds a toggle under `View` >
+`Extensions` (or `--examples`). See `extensions/README.md` for a 30-line starter
+template.
 
 ## Tab order
 

@@ -222,8 +222,6 @@ def build_companion_uncertainty_dcm(
         quantized = quantized[0]
 
     unc_ds = copy.deepcopy(ds)
-    for _elem in unc_ds:
-        pass
     sop_uid = pydicom.uid.generate_uid()
     series_uid = pydicom.uid.generate_uid()
     unc_ds.SOPInstanceUID = sop_uid
@@ -388,7 +386,7 @@ def _extract_physics_metadata(content: str) -> dict:
         unit_mm = {"mm": 1.0, "cm": 10.0, "m": 1000.0}[m_cut.group(2)]
         range_cut_mm = round(float(m_cut.group(1)) * unit_mm, 6)
     else:
-        # Geant4 / OpenTOPAS default production range cut (0.05 mm inTOPAS / 0.7-1.0 mm Geant4)
+        # OpenTOPAS default production range cut (0.05 mm)
         range_cut_mm = 0.05
 
     if re.search(r"HUtoMaterialSchneider", content, re.IGNORECASE):

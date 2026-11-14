@@ -132,6 +132,13 @@ def load_companion_uncertainty(
     if unc_path is not None:
         try:
             arr = read_rtdose_arrays(unc_path)
+            if (
+                arr.ndim == 2
+                and len(want_shape) == 3
+                and want_shape[0] == 1
+                and arr.shape == want_shape[1:]
+            ):
+                arr = arr[np.newaxis, :, :]
             if arr.shape == want_shape and np.all(np.isfinite(arr)):
                 unc_raw = np.ascontiguousarray(arr, dtype=np.float32)
                 valid_unc_path = unc_path
@@ -156,6 +163,13 @@ def apply_explicit_uncertainty_path(ct, unc_path: str) -> bool:
         arr = read_rtdose_arrays(unc_path)
     except Exception:
         return False
+    if (
+        arr.ndim == 2
+        and dose_raw.ndim == 3
+        and dose_raw.shape[0] == 1
+        and arr.shape == dose_raw.shape[1:]
+    ):
+        arr = arr[np.newaxis, :, :]
     if arr.shape != dose_raw.shape or not np.all(np.isfinite(arr)):
         return False
     ct._dose_unc_raw = np.ascontiguousarray(arr, dtype=np.float32)

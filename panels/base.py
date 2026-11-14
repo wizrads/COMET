@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 import icons
+from panels.workspace import WorkspaceAPI
 
 SIDEBAR_MIN_WIDTH = 200
 SIDEBAR_MAX_WIDTH = 900
@@ -94,8 +95,8 @@ def register_sidebar_splitter(splitter, sidebar_index):
 class NoScrollDoubleSpinBox(QDoubleSpinBox):
     """QDoubleSpinBox that only responds to wheel events when focused."""
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
+    def __init__(self, parent=None, **kwargs):
+        super().__init__(parent, **kwargs)
         self.setFocusPolicy(Qt.StrongFocus)
 
     def wheelEvent(self, event):
@@ -108,8 +109,8 @@ class NoScrollDoubleSpinBox(QDoubleSpinBox):
 class NoScrollSpinBox(QSpinBox):
     """QSpinBox that only responds to wheel events when focused."""
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
+    def __init__(self, parent=None, **kwargs):
+        super().__init__(parent, **kwargs)
         self.setFocusPolicy(Qt.StrongFocus)
 
     def wheelEvent(self, event):
@@ -120,17 +121,42 @@ class NoScrollSpinBox(QSpinBox):
 
 
 class BasePanel(QWidget):
-    """Base class for panels. Override ``_build()`` to construct UI."""
+    """Base class for core and extension panels.
 
-    title = "Panel"
+    Subclasses set ``key``, ``title``, ``icon_name``, and ``auto_mount``, build
+    their widgets in ``_build()``, and read study data via ``self.workspace``.
+    """
+
+    key: str = ""
+    title: str = "Panel"
+    icon_name: str = "sliders"
+    auto_mount: bool = True
 
     def __init__(self, app):
-        super().__init__()
+        super().__init__(app if isinstance(app, QWidget) else None)
         self.app = app
+        self.workspace = WorkspaceAPI(app)
         self._build()
 
     def _build(self):
         raise NotImplementedError
+
+    def on_study_changed(self) -> None:
+        """Called when the loaded CT, structures, target PTV, or dose updates."""
+
+    def on_theme_changed(self) -> None:
+        """Called when the application switches between Dark and Light modes."""
+
+    def is_ready(self) -> tuple[bool, str] | None:
+        """Return ``(ok, tooltip)`` for the tab readiness checkmark, or ``None``."""
+        return None
+
+    def save_state(self) -> dict:
+        """Return a YAML-safe dictionary of panel settings for Save Study."""
+        return {}
+
+    def load_state(self, state: dict) -> None:
+        """Restore panel settings previously returned by ``save_state()``."""
 
     def _make_sidebar_splitter(self, content, sidebar, sidebar_side="right"):
         """Return a draggable horizontal splitter with synchronized sidebar width."""

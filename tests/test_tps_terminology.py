@@ -156,20 +156,25 @@ def test_owned_widgets_have_consistent_terminology_and_ellipsis(main_win):
     w, _ = main_win
     texts: list[tuple[str, str]] = []
 
-    for menu in (w._file_menu, w._view_menu, w._nav_menu):
+    menus = [w._file_menu, w._view_menu, w._nav_menu]
+    if getattr(w, "_extensions_menu", None) is not None:
+        menus.append(w._extensions_menu)
+    for menu in menus:
         for act in menu.actions():
             if not act.isSeparator():
                 texts.append((f"Menu:{_strip_accel(act.text())}", _strip_accel(act.text())))
                 if act.toolTip():
                     texts.append((f"MenuTip:{_strip_accel(act.text())}", act.toolTip()))
 
-    for panel_name, panel in (
+    panels_to_check = [
         ("home", w.home_panel),
         ("ct", w.ct_panel),
         ("cc", w.cc_panel),
         ("mc", w.mc_panel),
         ("dvh", w.dvh_panel),
-    ):
+        *list(getattr(w, "extension_panels", {}).items()),
+    ]
+    for panel_name, panel in panels_to_check:
         for cls in (QPushButton, QLabel, QCheckBox, QRadioButton, QGroupBox):
             for widget in panel.findChildren(cls):
                 raw = widget.title() if isinstance(widget, QGroupBox) else widget.text()
@@ -231,6 +236,9 @@ def test_owned_widgets_have_consistent_terminology_and_ellipsis(main_win):
     assert "Export Aperture (.ap)…" in cc_btns
     assert "Refresh" in dvh_btns and "Compute DRVH" in dvh_btns
     assert "Export CSV…" in dvh_btns and "Export PDF…" in dvh_btns and "Export DRVH CSV…" in dvh_btns
+    if "bio" in getattr(w, "extension_panels", {}):
+        bio_btns = {b.text(): b for b in w.extension_panels["bio"].findChildren(QPushButton)}
+        assert "Recompute" in bio_btns and "Export CSV\u2026" in bio_btns
 
 
 def test_sidebar_buttons_and_labels_fit_at_300px(main_win):

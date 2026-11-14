@@ -1,26 +1,22 @@
-"""Panels for the FLASH TPS app.
+"""Panels and workspace interface for FLASH TPS.
 
-Each panel is a QWidget subclass of :class:`BasePanel` and is added as a tab
-in the main window. To add a new panel:
-
-    from panels.base import BasePanel
-    class MyPanel(BasePanel):
-        title = "My Panel"
-        def _build(self):
-            ...
-
-Then register it in :mod:`main_window` alongside the existing panels.
+Drop a ``.py`` file subclassing :class:`BasePanel` into ``extensions/`` to add
+a new tab automatically at startup, or register a panel directly with
+``window.register_panel(MyPanel)``. Every panel accesses the loaded CT, dose,
+structures, and UHDR settings through ``self.workspace`` (:class:`WorkspaceAPI`).
 """
 
 from panels.base import BasePanel
-from panels.home import HomePanel
-from panels.ct_viewer import CTViewerPanel
 from panels.collimator import CollimatorPanel
-from panels.monte_carlo import MonteCarloPanel
+from panels.ct_viewer import CTViewerPanel
 from panels.dvh import DVHPanel
+from panels.home import HomePanel
+from panels.monte_carlo import MonteCarloPanel
+from panels.workspace import WorkspaceAPI
 
 __all__ = [
     "BasePanel",
+    "WorkspaceAPI",
     "HomePanel",
     "CTViewerPanel",
     "CollimatorPanel",

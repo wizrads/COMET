@@ -2,7 +2,8 @@
 
 Usage:
     python main.py [path]
-    python main.py [path] --vtk    # pure-VTK fallback (legacy script)
+    python main.py [path] --examples   # mount bundled example extension panels
+    python main.py [path] --vtk        # pure-VTK fallback (legacy script)
 """
 
 import os
@@ -27,9 +28,21 @@ from main_window import (  # noqa: E402
 from theme import apply_theme  # noqa: E402
 
 
+def parse_cli_args(argv: list[str] | None = None) -> tuple[list[str], bool, bool]:
+    """Extract ``--vtk`` and ``--examples`` flags and return ``(qt_argv, use_vtk, enable_examples)``."""
+    args = list(sys.argv if argv is None else argv)
+    use_vtk = "--vtk" in args
+    if use_vtk:
+        args = [a for a in args if a != "--vtk"]
+    enable_examples = "--examples" in args
+    if enable_examples:
+        args = [a for a in args if a != "--examples"]
+    return args, use_vtk, enable_examples
+
+
 def main():
-    if "--vtk" in sys.argv:
-        sys.argv.remove("--vtk")
+    sys.argv, use_vtk, enable_examples = parse_cli_args(sys.argv)
+    if use_vtk:
         if len(sys.argv) < 2:
             print("Usage: python main.py <path> --vtk")
             sys.exit(1)
@@ -48,7 +61,7 @@ def main():
     if sys.platform == "darwin":
         activate_macos_app()
 
-    window = MainWindow()
+    window = MainWindow(enable_examples=enable_examples)
     window.show()
     window.raise_()
     window.activateWindow()

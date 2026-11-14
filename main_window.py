@@ -1,4 +1,4 @@
-"""FLASH TPS — main window shell."""
+"""FLASH TPS — main application window."""
 
 from pathlib import Path
 import sys
@@ -20,6 +20,8 @@ from PySide6.QtWidgets import (
 )
 import yaml
 
+from extensions import load_extensions
+import icons
 from panels import (
     CollimatorPanel,
     CTViewerPanel,
@@ -28,7 +30,6 @@ from panels import (
     MonteCarloPanel,
 )
 from panels.ct_viewer import PRESET_KEYS, WINDOWING_PRESETS
-import icons
 import session as _session
 import theme
 from utils import RecentFilesManager
@@ -51,9 +52,29 @@ def qt_message_filter(mode, context, message):
 
 
 def install_qt_message_filter(handler):
-    """Stash the previous handler so qt_message_filter can chain to it."""
+    """Save the previous Qt message handler so ``qt_message_filter`` chains to it."""
     global _PREVIOUS_QT_MESSAGE_HANDLER
     _PREVIOUS_QT_MESSAGE_HANDLER = handler
+
+
+def _macos_objc_bridge():
+    """Load Objective-C runtime functions needed for macOS Dock and window focus."""
+    import ctypes
+    import ctypes.util
+
+    objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
+    get_class = objc.objc_getClass
+    get_class.argtypes = [ctypes.c_char_p]
+    get_class.restype = ctypes.c_void_p
+
+    sel_reg = objc.sel_registerName
+    sel_reg.argtypes = [ctypes.c_char_p]
+    sel_reg.restype = ctypes.c_void_p
+
+    msg0 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(
+        ("objc_msgSend", objc)
+    )
+    return objc, get_class, sel_reg, msg0
 
 
 def set_macos_dock_icon() -> bool:
@@ -62,7 +83,6 @@ def set_macos_dock_icon() -> bool:
         return False
     try:
         import ctypes
-        import ctypes.util
 
         pix = icons.get_app_logo_pixmap(256)
         ba = QByteArray()
@@ -73,18 +93,7 @@ def set_macos_dock_icon() -> bool:
         if not raw:
             return False
 
-        objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
-        get_class = objc.objc_getClass
-        get_class.argtypes = [ctypes.c_char_p]
-        get_class.restype = ctypes.c_void_p
-
-        sel_reg = objc.sel_registerName
-        sel_reg.argtypes = [ctypes.c_char_p]
-        sel_reg.restype = ctypes.c_void_p
-
-        msg0 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(
-            ("objc_msgSend", objc)
-        )
+        objc, get_class, sel_reg, msg0 = _macos_objc_bridge()
         msg1_ptr = ctypes.CFUNCTYPE(
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p
         )(("objc_msgSend", objc))
@@ -113,20 +122,12 @@ def set_macos_dock_icon() -> bool:
 def activate_macos_app():
     """Set the macOS Dock icon and bring the Qt application to the foreground."""
     set_macos_dock_icon()
+    if sys.platform != "darwin":
+        return
     try:
         import ctypes
-        import ctypes.util
 
-        objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
-        get_class = objc.objc_getClass
-        get_class.argtypes = [ctypes.c_char_p]
-        get_class.restype = ctypes.c_void_p
-        sel_reg = objc.sel_registerName
-        sel_reg.argtypes = [ctypes.c_char_p]
-        sel_reg.restype = ctypes.c_void_p
-        msg0 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(
-            ("objc_msgSend", objc)
-        )
+        objc, get_class, sel_reg, msg0 = _macos_objc_bridge()
         msg_bool = ctypes.CFUNCTYPE(
             None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool
         )(("objc_msgSend", objc))
@@ -160,16 +161,20 @@ class MainWindow(QMainWindow):
         "dvh":  "DVH",
     }
 
-    def __init__(self):
+    def __init__(self, *, enable_examples: bool = False):
         super().__init__()
         self.setWindowTitle("FLASH TPS")
         self.resize(1400, 900)
 
         self.recents = RecentFilesManager(max_items=10)
         self._current_study_path = None
+        self._extensions: dict[str, dict] = {}
+        self._extension_icons: dict[str, str] = {}
+        self._updating_workflow = False
 
         self._build_ui()
         self._build_menubar()
+        load_extensions(self, enable_examples=enable_examples)
         self.update_workflow_status()
         icons.apply_window_icons(self)
 
@@ -215,7 +220,7 @@ class MainWindow(QMainWindow):
         self.mc_panel = MonteCarloPanel(self)
         self.dvh_panel = DVHPanel(self)
 
-        panels = {
+        self._core_panels = {
             "home": self.home_panel,
             "ct":   self.ct_panel,
             "cc":   self.cc_panel,
@@ -226,7 +231,7 @@ class MainWindow(QMainWindow):
         self._tab_index = {}
         self._tab_ready = {}
         for key in self._TAB_ORDER:
-            panel = panels[key]
+            panel = self._core_panels[key]
             label = self._NAV_LABELS.get(key) or getattr(panel, "title", None) or key.upper()
             self._tab_index[key] = self.tabs.addTab(panel, label)
         self.tabs.currentChanged.connect(lambda _idx: self._sync_tab_text_colors())
@@ -282,6 +287,9 @@ class MainWindow(QMainWindow):
         view_menu.addSeparator()
         self._add_action(view_menu, "Reset Window/Level", ct._on_reset_windowing, "R")
         self._add_action(view_menu, "Toggle Rulers", ct._on_toggle_rulers, "T")
+        view_menu.addSeparator()
+        self._extensions_menu = view_menu.addMenu("Extensions")
+        self._extensions_menu.menuAction().setVisible(False)
 
         self._nav_menu = nav_menu = mb.addMenu("Navigate")
         for idx, key in enumerate(self._TAB_ORDER):
@@ -291,6 +299,144 @@ class MainWindow(QMainWindow):
                 lambda _checked=False, k=key: self.navigate_to(k),
                 f"Ctrl+{idx + 1}",
             )
+
+    # ── Extension Panel Registration & Live Mounting ─────────────────────
+
+    @property
+    def extension_panels(self) -> dict:
+        """Dictionary of registered extension panels keyed by ``panel.key``."""
+        return {k: entry["panel"] for k, entry in self._extensions.items()}
+
+    def get_panel(self, key: str):
+        """Return a core or registered extension panel by ``key``, or ``None``."""
+        if key in self._core_panels:
+            return self._core_panels[key]
+        entry = self._extensions.get(key)
+        return entry["panel"] if entry is not None else None
+
+    def _rebuild_tab_index(self) -> None:
+        widget_to_key = {p: k for k, p in self._core_panels.items()}
+        for k, entry in self._extensions.items():
+            widget_to_key[entry["panel"]] = k
+        self._tab_index = {}
+        for idx in range(self.tabs.count()):
+            key = widget_to_key.get(self.tabs.widget(idx))
+            if key is not None:
+                self._tab_index[key] = idx
+
+    def register_panel(
+        self,
+        panel_cls_or_instance,
+        *,
+        key: str | None = None,
+        label: str | None = None,
+        icon_name: str | None = None,
+        mount: bool = True,
+    ):
+        """Register an extension ``BasePanel`` subclass or instance."""
+        panel = (
+            panel_cls_or_instance(self)
+            if isinstance(panel_cls_or_instance, type)
+            else panel_cls_or_instance
+        )
+        ext_key = (
+            key
+            or getattr(panel, "key", "")
+            or panel.__class__.__name__.lower().removesuffix("panel")
+        ).strip()
+        if not ext_key:
+            raise ValueError("Extension panel key must be non-empty.")
+        if ext_key in self._TAB_ORDER:
+            raise ValueError(f"Key {ext_key!r} is reserved for a core tab.")
+
+        tab_label = (label or getattr(panel, "title", "") or ext_key.upper()).strip()
+        ico = (icon_name or getattr(panel, "icon_name", "sliders") or "sliders").strip()
+        if ico not in icons.ICON_NAMES:
+            ico = "sliders"
+
+        is_example = not bool(getattr(panel, "auto_mount", True))
+        toggle_label = f"{tab_label} (Example)" if is_example else tab_label
+
+        existing = self._extensions.get(ext_key)
+        if existing is not None:
+            self.set_extension_mounted(ext_key, False)
+            if existing.get("toggle_action") is not None and hasattr(self, "_extensions_menu"):
+                self._extensions_menu.removeAction(existing["toggle_action"])
+
+        toggle_act = None
+        if hasattr(self, "_extensions_menu"):
+            toggle_act = QAction(toggle_label, self)
+            toggle_act.setCheckable(True)
+            toggle_act.setChecked(False)
+            toggle_act.toggled.connect(
+                lambda checked, k=ext_key: self.set_extension_mounted(k, checked)
+            )
+            self._extensions_menu.addAction(toggle_act)
+            self._extensions_menu.menuAction().setVisible(True)
+
+        nav_act = QAction(tab_label, self)
+        nav_act.setProperty("_ext_icon_name", ico)
+        nav_act.triggered.connect(lambda _checked=False, k=ext_key: self.navigate_to(k))
+
+        self._extensions[ext_key] = {
+            "key": ext_key,
+            "panel": panel,
+            "label": tab_label,
+            "icon_name": ico,
+            "mounted": False,
+            "toggle_action": toggle_act,
+            "nav_action": nav_act,
+        }
+        self._extension_icons[ext_key] = ico
+        icons.apply_dialog_icons(panel)
+        self.set_extension_mounted(ext_key, bool(mount))
+        return panel
+
+    def set_extension_mounted(self, key: str, mounted: bool) -> bool:
+        """Mount or unmount a registered extension tab live."""
+        if key not in self._extensions:
+            raise KeyError(f"Unknown extension panel: {key!r}")
+        entry = self._extensions[key]
+        panel = entry["panel"]
+        want = bool(mounted)
+
+        if want and key not in self._tab_index:
+            self.tabs.addTab(panel, entry["label"])
+            self._rebuild_tab_index()
+            if hasattr(self, "_nav_menu") and entry["nav_action"] not in self._nav_menu.actions():
+                tab_num = self._tab_index[key] + 1
+                entry["nav_action"].setShortcut(
+                    QKeySequence(f"Ctrl+{tab_num}") if tab_num <= 9 else QKeySequence()
+                )
+                self._nav_menu.addAction(entry["nav_action"])
+        elif not want and key in self._tab_index:
+            self.tabs.removeTab(self._tab_index[key])
+            self._rebuild_tab_index()
+            if hasattr(self, "_nav_menu") and entry["nav_action"] in self._nav_menu.actions():
+                self._nav_menu.removeAction(entry["nav_action"])
+
+        entry["mounted"] = key in self._tab_index
+        if not entry["mounted"]:
+            panel.setParent(self)
+            panel.hide()
+
+        toggle_act = entry.get("toggle_action")
+        if toggle_act is not None and toggle_act.isChecked() != entry["mounted"]:
+            toggle_act.blockSignals(True)
+            toggle_act.setChecked(entry["mounted"])
+            toggle_act.blockSignals(False)
+
+        if entry["mounted"]:
+            if hasattr(panel, "on_theme_changed"):
+                panel.on_theme_changed()
+            if hasattr(panel, "on_study_changed"):
+                panel.on_study_changed()
+
+        self.update_workflow_status()
+        icons.apply_window_icons(self)
+        return entry["mounted"]
+
+    # ── Theme & Workflow Status ──────────────────────────────────────────
 
     def _refresh_theme_button(self):
         """Label the corner toggle with the mode it will switch to."""
@@ -311,16 +457,23 @@ class MainWindow(QMainWindow):
             panel = getattr(self, attr, None)
             if panel is not None and hasattr(panel, "on_theme_changed"):
                 panel.on_theme_changed()
+        for entry in self._extensions.values():
+            if not entry["mounted"]:
+                continue
+            ext_panel = entry["panel"]
+            if hasattr(ext_panel, "on_theme_changed"):
+                ext_panel.on_theme_changed()
+            icons.apply_dialog_icons(ext_panel)
         icons.apply_window_icons(self)
         for tl in QApplication.topLevelWidgets():
-            if tl is not self:
+            if tl is not self and tl.isVisible():
                 if hasattr(tl, "on_theme_changed"):
                     tl.on_theme_changed()
                 icons.apply_dialog_icons(tl)
         self.statusBar().showMessage(f"{'Light' if mode == 'light' else 'Dark'} mode")
 
     def update_workflow_status(self):
-        """Update tab readiness indicators and sync the Home workflow stepper."""
+        """Update tab readiness indicators, notify extensions, and sync Home."""
         if not hasattr(self, "_tab_index"):
             return
 
@@ -406,13 +559,42 @@ class MainWindow(QMainWindow):
             ),
         }
 
+        if not self._updating_workflow:
+            self._updating_workflow = True
+            try:
+                for entry in self._extensions.values():
+                    if entry["mounted"] and hasattr(entry["panel"], "on_study_changed"):
+                        entry["panel"].on_study_changed()
+            finally:
+                self._updating_workflow = False
+
+        for ext_key, entry in self._extensions.items():
+            if not entry["mounted"]:
+                continue
+            ext_panel = entry["panel"]
+            ready_info = (
+                ext_panel.is_ready() if hasattr(ext_panel, "is_ready") else None
+            )
+            if isinstance(ready_info, tuple) and len(ready_info) == 2:
+                ok = bool(ready_info[0])
+                tip = str(ready_info[1] or ("Ready" if ok else ""))
+                readiness[ext_key] = (ok, tip or "Ready", tip)
+            else:
+                idx = self._tab_index.get(ext_key)
+                if idx is not None:
+                    self.tabs.setTabText(idx, entry["label"])
+
         self._tab_ready = {}
         for key, (ok, ready_tip, hint) in readiness.items():
             idx = self._tab_index.get(key)
             if idx is None:
                 continue
             self._tab_ready[idx] = bool(ok)
-            label = self._NAV_LABELS.get(key, key.upper())
+            label = (
+                self._NAV_LABELS.get(key)
+                or self._extensions.get(key, {}).get("label")
+                or key.upper()
+            )
             if ok:
                 self.tabs.setTabText(idx, f"✓ {label}")
                 self.tabs.setTabToolTip(idx, ready_tip)
@@ -452,6 +634,8 @@ class MainWindow(QMainWindow):
         if key in self._tab_index:
             self.tabs.setCurrentIndex(self._tab_index[key])
             QApplication.processEvents()
+
+    # ── Study Save / Open Actions ────────────────────────────────────────
 
     def _on_save_study(self):
         if getattr(self.ct_panel, "image", None) is None:

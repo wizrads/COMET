@@ -983,9 +983,11 @@ SECTION_ICON_MAP: dict[str, str] = {
     "Patient Alignment": "crosshair",
     "Geometry Preview": "preview",
     "Simulation": "play",
-    # DVH panel
+    # DVH & Extension panels
     "Display": "eye",
     "Dose Rate (DRVH)": "pulse",
+    "Radiobiology": "dose",
+    "FLASH Model": "dose",
 }
 
 BUTTON_ICON_MAP: dict[str, str] = {
@@ -1070,6 +1072,7 @@ MENU_ICON_MAP: dict[str, str] = {
     "Set Studies Folder…": "folder_open",
     "Reset Window/Level": "reset",
     "Toggle Rulers": "ruler",
+    "Extensions": "sliders",
 }
 
 _SKIP_OBJECT_NAMES = frozenset({"compactButton", "recentItem"})
@@ -1198,13 +1201,21 @@ def apply_tab_icons(window: QMainWindow | None, colors: dict | None = None) -> N
     idx_to_key = {
         idx: key for key, idx in getattr(window, "_tab_index", {}).items()
     }
+    ext_icons = getattr(window, "_extension_icons", {})
     ready_map = getattr(window, "_tab_ready", {})
     cur = tabs.currentIndex()
 
     for idx in range(tabs.count()):
         key = idx_to_key.get(idx)
         label = (tabs.tabText(idx) or "").removeprefix("✓ ").strip()
-        icon_name = TAB_ICON_MAP.get(key or "") or TAB_ICON_MAP.get(label)
+        panel = tabs.widget(idx)
+        panel_icon = getattr(panel, "icon_name", None) if panel is not None else None
+        icon_name = (
+            ext_icons.get(key or "")
+            or TAB_ICON_MAP.get(key or "")
+            or TAB_ICON_MAP.get(label)
+            or (panel_icon if panel_icon in _GLYPHS else None)
+        )
         if icon_name is None:
             continue
         if ready_map.get(idx):
@@ -1264,7 +1275,12 @@ def apply_window_icons(window: QMainWindow | None) -> None:
             if label == "Switch Theme":
                 icon_name = "sun" if going_light else "moon"
             else:
-                icon_name = MENU_ICON_MAP.get(label) or TAB_ICON_MAP.get(label)
+                ext_ico = act.property("_ext_icon_name")
+                icon_name = (
+                    (ext_ico if ext_ico in _GLYPHS else None)
+                    or MENU_ICON_MAP.get(label)
+                    or TAB_ICON_MAP.get(label)
+                )
             if icon_name is None:
                 continue
             act.setIcon(get_icon(icon_name, text_hex, MENU_ICON_SIZE))
