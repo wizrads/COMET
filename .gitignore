@@ -1,5 +1,6 @@
 data/
 dicom_export/
+mc_runs/
 to_refactor/
 archive/
 __pycache__/

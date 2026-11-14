@@ -1,22 +1,27 @@
-"""Comprehensive unit and integration tests for ``panels/monte_carlo.py``.
+"""Comprehensive unit, UI, and real OpenTOPAS integration tests for Monte Carlo & Collimator.
 
 Covers:
-  - ``_set_topas`` changeable parameter prefixes (``dc:``, ``sc:``, ``ic:``,
-    ``bc:``, ``uc:``, ``svc:``) updated in-place without duplicate lines.
-  - ``_compose_topas_text`` in both ``phsp`` (``phsp_template_default.txt``) and
-    ``param`` (``beam_model_aperture.txt``) modes: multi-layer ``TsAperture``
-    injection, ``.header`` inspection & ``PhaseSpaceMultipleUse`` recycling,
-    ``Ge/Patient/RotX,Y,Z`` preservation, one-click histories & CPU threads
-    overrides, and Qt Geometry Preview settings (valid ``So/<Source>/NumberOfHistoriesInRun = 20``
-    and ``dc:Gr/QtPreview/Theta = 90 deg``).
-  - ``_topas_env`` ``TOPAS_PARAMETER_PATH``, ``DYLD_LIBRARY_PATH``, and
-    executable auto-detection.
-  - ``Inspect Run File…`` read-only dialog without TOPAS installed and without
-    mutating source templates, plus live Pre-Flight Summary updates on ``showEvent``.
-  - High-speed batched stdout streaming, OpenTOPAS ``G4WT* > ... Run: 0, History: N``
-    progress parsing, and exit-code handling.
-  - ``_offer_dose_feedback`` excluding ``*_Uncertainty.dcm`` / ``*_StdDev.dcm``
-    files and ``Load Dose Output…`` handoff to CT and DVH.
+  - ``panels/mc_helpers.py`` pure helpers: ``_set_topas`` changeable prefixes,
+    ``inspect_ap_file`` & ``inspect_aperture_rmax_mm``, ``clamp_show_specific_slices``,
+    ``resolve_template_relative_paths``, ``format_throughput_eta``, and
+    ``inspect_dicom_dose``.
+  - ``_compose_topas_text`` in ``phsp`` and ``param`` modes: multi-layer
+    ``TsAperture`` injection, ``.header`` inspection & ``PhaseSpaceMultipleUse``
+    recycling, ``RMax`` amber warnings, ``ShowSpecificSlices*`` CT clamping,
+    ``Ge/Patient/RotX,Y,Z`` preservation, and Qt Geometry Preview settings.
+  - Visual UX & layout invariants: always-visible pinned ``_exec_footer`` when
+    all 6 sidebar sections are expanded, and middle-elided ``_ElidedValueLabel``
+    readouts in ``Pre-Flight Summary`` with full tooltips and zero clipping.
+  - Clean ``mc_runs/`` output composition (keeping ``data/topas_templates/``
+    100% untouched) and ``Use Default Template`` reset button.
+  - ``compute_ptv_cax_shift_mm`` and ``Sync from Target (PTV)`` exact mathematical
+    agreement with ``CollimatorPanel.last_dicom_shift_mm`` (including reoriented CTs).
+  - Lifecycle & session helpers (``is_ready_to_run``, ``is_running``,
+    ``stop_all_processes``, ``set_output_dir``), smoothed live throughput/ETA,
+    ``Last Simulation Output`` banner, ``Load into CT & DVH``, and ``Auto-load RT Dose``.
+  - Real OpenTOPAS end-to-end simulation with ``ASCIIOutput_100hist.phsp`` +
+    ``MousePhantomCT`` + extracted BEV ``.ap`` into ``tmp_path`` producing
+    ``> 10,000`` non-zero scored dose voxels and loading into CT & DVH.
 """
 
 from __future__ import annotations
@@ -35,16 +40,39 @@ from vtk.util import numpy_support
 
 from test_ui_smooth import REPO, _app, _settle  # sets QT_API / QVTKRWIBase first
 
-from PySide6.QtWidgets import QFileDialog, QMessageBox
+from PySide6.QtCore import QPoint
+from PySide6.QtWidgets import QFileDialog, QMessageBox, QScrollArea, QToolButton
 
 from main_window import MainWindow
-from panels.monte_carlo import MonteCarloPanel, _set_topas
+from panels.collimator import compute_ptv_cax_shift_mm
+from panels.mc_helpers import (
+    clamp_show_specific_slices,
+    format_throughput_eta,
+    inspect_ap_file,
+    inspect_aperture_rmax_mm,
+    inspect_dicom_dose,
+    resolve_template_relative_paths,
+)
+from panels.monte_carlo import (
+    MonteCarloPanel,
+    _find_aperture_components,
+    _inspect_phsp_header,
+    _parse_phsp_header,
+    _set_topas,
+)
 
 
 DATA_DIR = Path(REPO) / "data"
 PHSP_TEMPLATE = DATA_DIR / "topas_templates" / "phsp_template_default.txt"
 BEAM_MODEL_PARAM = DATA_DIR / "beam_model_aperture.txt"
 DOSE_SAMPLE = DATA_DIR / "dose_20260504_155516.dcm"
+MOUSE_CT_DIR = DATA_DIR / "MousePhantomCT"
+MOUSE_SEG_PATH = DATA_DIR / "testContours.nii.gz"
+REAL_TOPAS_BIN = Path("/Users/joeys/shellScripts/topas")
+REAL_PHSP_100 = Path(
+    "/Users/joeys/.gemini/antigravity-cli/brain/"
+    "0934ba1d-1832-4b5b-b0fd-28875ab06f0d/scratch/opt3_test/opt3/ASCIIOutput_100hist.phsp"
+)
 
 
 def _make_dummy_ct(dims=(16, 16, 10), spacing=(0.5, 0.5, 1.0), origin=(0.0, 0.0, 0.0)):
@@ -59,11 +87,37 @@ def _make_dummy_ct(dims=(16, 16, 10), spacing=(0.5, 0.5, 1.0), origin=(0.0, 0.0,
     return img
 
 
-def _write_sample_ap(path: Path) -> Path:
-    path.write_text(
-        "4\n-5.000,-5.000\n5.000,-5.000\n5.000,5.000\n-5.000,5.000\n",
-        encoding="utf-8",
+def _make_box_mask(
+    dims=(32, 32, 20),
+    spacing=(0.5, 0.5, 1.0),
+    origin=(0.0, 0.0, 0.0),
+    x_slice=slice(18, 26),
+    y_slice=slice(10, 22),
+    z_slice=slice(4, 11),
+):
+    arr = np.zeros((dims[2], dims[1], dims[0]), dtype=np.uint8)
+    arr[z_slice, y_slice, x_slice] = 1
+    mask = vtk.vtkImageData()
+    mask.SetDimensions(*dims)
+    mask.SetSpacing(*spacing)
+    mask.SetOrigin(*origin)
+    mask.GetPointData().SetScalars(
+        numpy_support.numpy_to_vtk(arr.ravel(), deep=True, array_type=vtk.VTK_UNSIGNED_CHAR)
     )
+    return mask
+
+
+def _write_sample_ap(path: Path, half_w: float = 5.0, half_h: float = 5.0, closed: bool = False) -> Path:
+    pts = [
+        (-half_w, -half_h),
+        (half_w, -half_h),
+        (half_w, half_h),
+        (-half_w, half_h),
+    ]
+    if closed:
+        pts.append(pts[0])
+    body = "\n".join(f"{x:.3f},{y:.3f}" for x, y in pts)
+    path.write_text(f"{len(pts)}\n{body}\n", encoding="utf-8")
     return path
 
 
@@ -75,7 +129,8 @@ def _write_sample_phsp(tmp_path: Path, stem: str = "sample_beam", orig_hist: int
         "TOPAS ASCII Phase Space\n\n"
         f"Number of Original Histories: {orig_hist}\n"
         f"Number of Original Histories that Reached Phase Space: {orig_hist}\n"
-        f"Number of Scored Particles: {orig_hist + 11}\n",
+        f"Number of Scored Particles: {orig_hist + 11}\n"
+        "Maximum Kinetic Energy of e-: 9.152 MeV\n",
         encoding="utf-8",
     )
     return phsp
@@ -91,6 +146,7 @@ def win(monkeypatch, tmp_path):
     w.show()
     _settle(app)
     yield w, app
+    w.mc_panel.stop_all_processes()
     w.ct_panel.cleanup()
     w.close()
 
@@ -128,7 +184,6 @@ def test_set_topas_changeable_prefixes_no_duplicates():
     assert 'svc:Ph/Default/Modules = 1 "g4em-standard_opt3"' in out
     assert "d:Ge/Patient/TransY = -0.1250 cm" in out
 
-    # Zero duplicate active parameter declarations
     for param in (
         "Ge/Patient/DicomDirectory",
         "Ge/Patient/TransX",
@@ -143,6 +198,86 @@ def test_set_topas_changeable_prefixes_no_duplicates():
         assert len(matches) == 1, f"Duplicate parameter {param} in:\n{out}"
 
 
+def test_mc_helpers_ap_rmax_slice_clamp_paths_throughput_and_dose(tmp_path):
+    # 1. re-exported private names remain importable from panels.monte_carlo
+    assert _find_aperture_components('s:Ge/ApA/Type = "TsAperture"\n') == ["ApA"]
+    hdr_sample = _parse_phsp_header("Number of Original Histories: 250\n")
+    assert hdr_sample == {"original_histories": 250}
+    phsp_file = _write_sample_phsp(tmp_path, stem="hdr_check", orig_hist=120)
+    hdr_disk = _inspect_phsp_header(str(phsp_file))
+    assert hdr_disk is not None
+    assert hdr_disk["original_histories"] == 120
+    assert hdr_disk["max_kinetic_energy_mev"] == pytest.approx(9.152)
+
+    # 2. inspect_ap_file (closed vs open polygons & malformed errors)
+    ap_closed = _write_sample_ap(tmp_path / "closed.ap", half_w=7.0, half_h=9.0, closed=True)
+    info = inspect_ap_file(ap_closed)
+    assert info["point_count"] == 5
+    assert info["unique_points"] == 4
+    assert info["width_mm"] == pytest.approx(14.0)
+    assert info["height_mm"] == pytest.approx(18.0)
+    assert info["max_radius_mm"] == pytest.approx(np.hypot(7.0, 9.0))
+    assert info["radius_cm"] == pytest.approx(np.hypot(7.0, 9.0) / 10.0)
+
+    bad_ap = tmp_path / "bad.ap"
+    bad_ap.write_text("3\n1.0,2.0\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="ended before all points"):
+        inspect_ap_file(bad_ap)
+
+    # 3. inspect_aperture_rmax_mm across units
+    tpl_txt = (
+        's:Ge/Aperture1/Type = "TsAperture"\n'
+        "d:Ge/Aperture1/RMax = 6. cm\n"
+        's:Ge/Aperture2/Type = "TsAperture"\n'
+        "dc:Ge/Aperture2/RMax = 45.0 mm\n"
+        "d:Ge/OtherCyl/RMax = 10.0 mm\n"
+    )
+    rmax = inspect_aperture_rmax_mm(tpl_txt)
+    assert rmax == {"Aperture1": 60.0, "Aperture2": 45.0}
+
+    # 4. clamp_show_specific_slices preserves -1/-2 and valid slices, clamps >= n_axis
+    slice_txt = (
+        "iv:Ge/Patient/ShowSpecificSlicesX = 1 -1 # center slice\n"
+        "iv:Ge/Patient/ShowSpecificSlicesY = 2 0 15\n"
+        "iv:Ge/Patient/ShowSpecificSlicesZ = 2 138 190 # hardcoded large CT\n"
+    )
+    clamped, notes = clamp_show_specific_slices(slice_txt, (32, 32, 20))
+    assert "iv:Ge/Patient/ShowSpecificSlicesX = 1 -1 # center slice" in clamped
+    assert "iv:Ge/Patient/ShowSpecificSlicesY = 2 0 15" in clamped
+    assert "iv:Ge/Patient/ShowSpecificSlicesZ = 1 10 # hardcoded large CT" in clamped
+    assert len(notes) == 1 and "ShowSpecificSlicesZ" in notes[0] and "→" in notes[0]
+
+    # 5. resolve_template_relative_paths resolves ../ includes & relative InputFile
+    sub_tpl_dir = tmp_path / "data" / "topas_templates"
+    sub_tpl_dir.mkdir(parents=True)
+    schneider = tmp_path / "data" / "HUtoMaterialSchneider.txt"
+    schneider.write_text("# materials\n", encoding="utf-8")
+    rel_ap = tmp_path / "data" / "default_hole.ap"
+    _write_sample_ap(rel_ap)
+
+    rel_content = (
+        "includeFile = ../HUtoMaterialSchneider.txt\n"
+        's:Ge/Aperture1/InputFile = "../default_hole.ap"\n'
+    )
+    resolved = resolve_template_relative_paths(rel_content, sub_tpl_dir)
+    assert schneider.resolve().as_posix() in resolved
+    assert rel_ap.resolve().as_posix() in resolved
+
+    # 6. format_throughput_eta
+    assert format_throughput_eta(0, 1000, 2.0) == ""
+    assert format_throughput_eta(50, 1000, 0.2) == ""
+    eta_str = format_throughput_eta(450, 1000, 9.0, rate_hps=55.0)
+    assert "55/s" in eta_str and "ETA 00:10" in eta_str
+
+    # 7. inspect_dicom_dose
+    if DOSE_SAMPLE.exists():
+        d_info = inspect_dicom_dose(DOSE_SAMPLE)
+        assert d_info is not None
+        assert d_info["nonzero_voxels"] > 0
+        assert d_info["max_gy"] > 0.0
+        assert len(d_info["grid_dims"]) == 3
+
+
 def test_compose_phsp_mode_header_recycle_and_apertures(win, tmp_path):
     w, _app_inst = win
     mc = w.mc_panel
@@ -150,17 +285,20 @@ def test_compose_phsp_mode_header_recycle_and_apertures(win, tmp_path):
     assert PHSP_TEMPLATE.exists(), "Expected phsp_template_default.txt to exist"
     tpl_bytes_before = PHSP_TEMPLATE.read_bytes()
 
-    ap_file = _write_sample_ap(tmp_path / "custom_target.ap")
+    ap_file = _write_sample_ap(tmp_path / "custom_target.ap", half_w=7.1, half_h=9.3)
     phsp_file = _write_sample_phsp(tmp_path, stem="ASCIIOutput_100hist", orig_hist=100)
 
     mc._rb_phsp_mode.setChecked(True)
-    mc.template_file = str(PHSP_TEMPLATE)
-    mc.set_phsp_file(str(phsp_file))
-    mc.set_aperture_file(str(ap_file), silent=True)
-    mc.set_num_histories(100)
+    mc.set_template_file(str(PHSP_TEMPLATE), save=False)
+    mc.set_phsp_file(str(phsp_file), save=False)
+    mc.set_aperture_file(str(ap_file), silent=True, save=False)
+    mc.set_num_histories(100, save=False)
 
     assert "100 histories" in mc._lbl_phsp.text()
     assert "111 particles" in mc._lbl_phsp.text()
+    assert "(4 pts · 14.2 × 18.6 mm)" in mc._lbl_aperture.text()
+    assert "(4 pts · 14.2 × 18.6 mm)" in mc._pf_aperture.full_text()
+    assert "⚠" not in mc._pf_aperture.full_text()
 
     composed_100 = mc._compose_topas_text(preview=False, dry_run=True)
     assert composed_100 is not None
@@ -175,9 +313,17 @@ def test_compose_phsp_mode_header_recycle_and_apertures(win, tmp_path):
     for comp in ("Aperture1", "Aperture2", "Aperture3"):
         assert f's:Ge/{comp}/InputFile = "{ap_posix}"' in composed_100
 
+    # Oversized aperture (>= RMax 60 mm in phsp_template_default.txt) triggers amber warning
+    oversized_ap = _write_sample_ap(tmp_path / "oversized_human.ap", half_w=50.0, half_h=45.0)
+    mc.set_aperture_file(str(oversized_ap), silent=True, save=False)
+    assert "⚠" in mc._lbl_aperture.text()
+    assert "RMax 60 mm" in mc._lbl_aperture.text()
+    assert "⚠" in mc._pf_aperture.full_text()
+    assert "RMax 60 mm" in mc._pf_aperture.full_text()
+
     # Requesting 1e5 histories on a 100-history .phsp injects PhaseSpaceMultipleUse = 1000
-    mc.set_num_histories(100_000)
-    assert "1,000× recycle" in mc._pf_runtime.text()
+    mc.set_num_histories(100_000, save=False)
+    assert "1,000× recycle" in mc._pf_runtime.full_text()
     composed_1e5 = mc._compose_topas_text(preview=False, dry_run=True)
     assert composed_1e5 is not None
     assert "i:So/PhaseSpaceSource/PhaseSpaceMultipleUse = 1000" in composed_1e5
@@ -192,34 +338,53 @@ def test_compose_phsp_mode_header_recycle_and_apertures(win, tmp_path):
     assert "dc:Gr/QtPreview/Phi = 0 deg" in preview_txt
     assert "GrQtPreviewA" not in preview_txt
 
-    # Source template was never modified
     assert PHSP_TEMPLATE.read_bytes() == tpl_bytes_before
 
 
-def test_compose_param_mode_histories_threads_and_preview(win, tmp_path):
-    if not BEAM_MODEL_PARAM.exists():
-        pytest.skip("beam_model_aperture.txt not available")
-
+def test_compose_param_mode_slice_clamping_histories_threads_and_preview(win, tmp_path):
     w, _app_inst = win
     mc = w.mc_panel
-    orig_bytes = BEAM_MODEL_PARAM.read_bytes()
+
+    # Synthetic self-contained parameter file with hardcoded ShowSpecificSlicesZ = 1 138
+    synth_param = tmp_path / "synth_beam_aperture.txt"
+    synth_param.write_text(
+        'i:So/FLASHBeam/NumberOfHistoriesInRun = 10000000\n'
+        'i:Ts/NumberOfThreads = 4\n'
+        's:Ge/Aperture1/Type = "TsAperture"\n'
+        'sc:Ge/Aperture1/DrawingStyle = "WireFrame"\n'
+        'd:Ge/Aperture1/RMax = 6.0 cm\n'
+        's:Ge/Patient/Type = "TsDicomPatient"\n'
+        's:Ge/Patient/DicomDirectory = "MousePhantomCT"\n'
+        'dc:Ge/Patient/TransZ = Ge/PhantomSSD + Ge/PatientHL cm\n'
+        'd:Ge/Patient/RotX = 90. deg\n'
+        'd:Ge/Patient/RotY = 0. deg\n'
+        'd:Ge/Patient/RotZ = 180. deg\n'
+        'iv:Ge/Patient/ShowSpecificSlicesX = 1 -1\n'
+        'iv:Ge/Patient/ShowSpecificSlicesZ = 1 138\n'
+        's:Sc/DoseOnCTGrid/OutputFile = "dose_param"\n',
+        encoding="utf-8",
+    )
+    orig_bytes = synth_param.read_bytes()
+
+    # Load a smaller CT (dims = 24 x 24 x 20) where slice 138 would crash TsDicomPatient
+    src_ct_dir = tmp_path / "small_dicom"
+    src_ct_dir.mkdir()
+    w.ct_panel.image = _make_dummy_ct(dims=(24, 24, 20))
+    w.ct_panel.dicom_series_path = str(src_ct_dir)
+    w.ct_panel.F, w.ct_panel.G, w.ct_panel.N = [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]
 
     ap_file = _write_sample_ap(tmp_path / "ptv_portal.ap")
     mc._rb_param_mode.setChecked(True)
-    mc.parameter_file = str(BEAM_MODEL_PARAM)
-    mc._update_labels()
-    mc._refresh_run_state()
-    mc.set_aperture_file(str(ap_file), silent=True)
+    mc.set_parameter_file(str(synth_param), save=False)
+    mc.set_aperture_file(str(ap_file), silent=True, save=False)
 
-    # Override patient position + threads + one-click histories preset
     mc._apply_pos_cb.setChecked(True)
     mc._trans_x_spin.setValue(0.325)
     mc._trans_y_spin.setValue(-0.150)
-    mc.set_num_threads(8)
+    mc.set_num_threads(8, save=False)
 
-    # Selecting "Quick (100)" (index 1) in _cb_sim_histories auto-checks _override_hist_cb
     assert not mc._override_hist_cb.isChecked()
-    mc._cb_sim_histories.setCurrentIndex(1)
+    mc._cb_sim_histories.setCurrentIndex(1)  # Quick (100)
     assert mc._override_hist_cb.isChecked()
     assert mc.num_histories == 100
 
@@ -229,35 +394,188 @@ def test_compose_param_mode_histories_threads_and_preview(win, tmp_path):
     assert "i:Ts/NumberOfThreads = 8" in run_txt
     assert "d:Ge/Patient/TransX = 0.3250 cm" in run_txt
     assert "d:Ge/Patient/TransY = -0.1500 cm" in run_txt
-    assert "dc:Ge/Patient/TransZ   = Ge/PhantomSSD + Ge/PatientHL cm" in run_txt
-    assert "d:Ge/Patient/RotX     = 90. deg" in run_txt
-    assert "d:Ge/Patient/RotY     = 0. deg" in run_txt
-    assert "d:Ge/Patient/RotZ     = 180. deg" in run_txt
+    assert "iv:Ge/Patient/ShowSpecificSlicesX = 1 -1" in run_txt
+    assert "iv:Ge/Patient/ShowSpecificSlicesZ = 1 10" in run_txt
 
-    ap_posix = os.path.abspath(str(ap_file)).replace("\\", "/")
-    for comp in ("Aperture1", "Aperture2", "Aperture3"):
-        assert f's:Ge/{comp}/InputFile = "{ap_posix}"' in run_txt
-        assert f'sc:Ge/{comp}/DrawingStyle   = "WireFrame"' in run_txt
-
-    # Unchecking _override_hist_cb preserves template 10,000,000 histories
     mc._override_hist_cb.setChecked(False)
     run_default_hist = mc._compose_topas_text(preview=False, dry_run=True)
     assert "i:So/FLASHBeam/NumberOfHistoriesInRun = 10000000" in run_default_hist
 
-    # Preview mode keeps So/FLASHBeam/NumberOfHistoriesInRun = 20 (never Ts/NumberOfHistoriesInRun)
     prev_txt = mc._compose_topas_text(preview=True, dry_run=True)
     assert prev_txt is not None
     assert "i:So/FLASHBeam/NumberOfHistoriesInRun = 20" in prev_txt
     assert "Ts/NumberOfHistoriesInRun" not in prev_txt
     assert "i:Ts/NumberOfThreads = 1" in prev_txt
+    assert "iv:Ge/Patient/ShowSpecificSlicesZ = 1 10" in prev_txt
 
-    # Fallback check when no So/.../NumberOfHistoriesInRun line exists at all
     minimal = 's:Ge/World/Material = "Air"\n'
     prev_fallback = MonteCarloPanel._apply_preview_settings(minimal)
     assert "So/PhaseSpaceSource/NumberOfHistoriesInRun = 20" in prev_fallback
     assert "dc:Gr/QtPreview/Theta = 90 deg" in prev_fallback
 
-    assert BEAM_MODEL_PARAM.read_bytes() == orig_bytes
+    assert synth_param.read_bytes() == orig_bytes
+
+
+def test_clean_output_dir_and_use_default_template_reset(win, tmp_path):
+    w, _app_inst = win
+    mc = w.mc_panel
+
+    # Default output_dir points to <repo>/mc_runs, never data/topas_templates
+    assert Path(mc.output_dir) == (Path(REPO) / "mc_runs").resolve()
+
+    templates_dir = PHSP_TEMPLATE.parent
+    before_templates = set(os.listdir(templates_dir))
+
+    custom_out = tmp_path / "isolated_mc_runs"
+    mc.set_output_dir(str(custom_out), save=True)
+    assert Path(mc.output_dir) == custom_out.resolve()
+    assert f"Output: {custom_out.name}/" in mc._lbl_output_dir.text()
+
+    phsp_file = _write_sample_phsp(tmp_path, stem="clean_run", orig_hist=100)
+    mc._rb_phsp_mode.setChecked(True)
+    mc.set_template_file(str(PHSP_TEMPLATE), save=False)
+    mc.set_phsp_file(str(phsp_file), save=False)
+
+    # When default template is active, "Use Default Template" is hidden
+    assert not mc._btn_default_template.isVisibleTo(mc._phsp_template_widget)
+
+    # Selecting a custom template reveals "Use Default Template"
+    custom_tpl = tmp_path / "custom_phsp_tpl.txt"
+    custom_tpl.write_text(PHSP_TEMPLATE.read_text(encoding="utf-8") + "\n# custom\n", encoding="utf-8")
+    mc.set_template_file(str(custom_tpl), save=False)
+    assert mc._btn_default_template.isVisibleTo(mc._phsp_template_widget)
+
+    # Clicking "Use Default Template" restores phsp_template_default.txt and hides reset button
+    mc._btn_default_template.click()
+    assert Path(mc.template_file).resolve() == PHSP_TEMPLATE.resolve()
+    assert not mc._btn_default_template.isVisibleTo(mc._phsp_template_widget)
+
+    # Writing generated run and preview files puts them strictly in custom_out, leaving templates untouched
+    run_txt = mc._compose_topas_text(preview=False, dry_run=True)
+    prev_txt = mc._compose_topas_text(preview=True, dry_run=True)
+    assert run_txt is not None and prev_txt is not None
+    out_run = mc._write_generated(run_txt, "_run_20261114_120000.txt")
+    out_prev = mc._write_generated(prev_txt, "_preview.txt")
+    assert out_run is not None and out_run.parent == custom_out.resolve()
+    assert out_prev is not None and out_prev.parent == custom_out.resolve()
+    assert set(os.listdir(templates_dir)) == before_templates
+
+
+def test_sync_from_target_ptv_matches_collimator_cax_shift(win):
+    w, app = win
+    ct = w.ct_panel
+    cc = w.cc_panel
+    mc = w.mc_panel
+
+    dims = (40, 36, 24)
+    spacing = (0.4, 0.4, 0.8)
+    origin = (-8.0, -7.2, -9.6)
+    ct.image = _make_dummy_ct(dims=dims, spacing=spacing, origin=origin)
+    ct.F, ct.G, ct.N = [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]
+    mask = _make_box_mask(
+        dims=dims,
+        spacing=spacing,
+        origin=origin,
+        x_slice=slice(24, 33),
+        y_slice=slice(12, 24),
+        z_slice=slice(4, 11),
+    )
+    ct.structures = {"Lung_PTV": {"vtk_mask": mask, "color": (1.0, 0.2, 0.2)}}
+    ct.ptv_name = "Lung_PTV"
+
+    for flip_x in (1.0, -1.0):
+        ct.F = [flip_x, 0.0, 0.0]
+        w.navigate_to("cc")
+        _settle(app)
+        cc.sync_from_ct()
+        cc._on_extract_bev(silent=True)
+        expected_dx_mm, expected_dy_mm = cc.last_dicom_shift_mm
+
+        helper_shift = compute_ptv_cax_shift_mm(ct)
+        assert helper_shift is not None
+        assert helper_shift[0] == pytest.approx(expected_dx_mm, abs=1e-9)
+        assert helper_shift[1] == pytest.approx(expected_dy_mm, abs=1e-9)
+
+        # Reset MC alignment, then click "Sync from Target (PTV)" directly in Monte Carlo
+        w.navigate_to("mc")
+        _settle(app)
+        mc._apply_pos_cb.setChecked(False)
+        mc._trans_x_spin.setValue(0.0)
+        mc._trans_y_spin.setValue(0.0)
+
+        assert mc.sync_cax_from_ptv(silent=True)
+        assert mc._apply_pos_cb.isChecked()
+        assert mc._pos_section_body.isVisible()
+        assert mc._trans_x_spin.value() == pytest.approx(round(expected_dx_mm / 10.0, 3), abs=1e-6)
+        assert mc._trans_y_spin.value() == pytest.approx(round(expected_dy_mm / 10.0, 3), abs=1e-6)
+        assert "✓ Override" in mc._pf_cax.full_text()
+
+
+def test_pinned_execution_footer_and_preflight_elision_no_clipping(win, tmp_path):
+    w, app = win
+    mc = w.mc_panel
+
+    long_phsp = _write_sample_phsp(
+        tmp_path,
+        stem="VeryLongPreclinicalElectronBeamPhaseSpace_Run2026_100M_Histories",
+        orig_hist=100,
+    )
+    ap_file = _write_sample_ap(
+        tmp_path / "very_long_custom_collimator_aperture_mouse_lung_target.ap",
+        half_w=6.5,
+        half_h=8.2,
+    )
+    w.ct_panel.image = _make_dummy_ct(dims=(512, 512, 222))
+    mc._rb_phsp_mode.setChecked(True)
+    mc.set_template_file(str(PHSP_TEMPLATE), save=False)
+    mc.set_phsp_file(str(long_phsp), save=False)
+    mc.set_aperture_file(str(ap_file), silent=True, save=False)
+    mc.set_num_histories(100_000, save=False)
+
+    w.navigate_to("mc")
+    _settle(app)
+
+    # Expand ALL 6 collapsible sidebar sections simultaneously
+    headers = mc.findChildren(QToolButton, "sectionHeader")
+    assert len(headers) == 6
+    for btn in headers:
+        btn.setChecked(True)
+
+    # Test both 1400x900 and compact 1060x800 geometries
+    for width, height in ((1400, 900), (1060, 800)):
+        w.resize(width, height)
+        _settle(app, 6)
+
+        # Execution footer widgets must NOT live inside the sidebar QScrollArea
+        scroll = mc.findChild(QScrollArea)
+        assert scroll is not None
+        assert not scroll.isAncestorOf(mc._btn_run)
+        assert not scroll.isAncestorOf(mc._btn_stop)
+
+        # Run Simulation, Stop, and run-state label remain 100% visible inside mc.rect()
+        for widget in (mc._btn_run, mc._btn_stop, mc._lbl_run_state):
+            assert widget.isVisible()
+            top_left = widget.mapTo(mc, QPoint(0, 0))
+            bottom_right = widget.mapTo(mc, QPoint(widget.width(), widget.height()))
+            assert top_left.y() >= 0
+            assert bottom_right.y() <= mc.height(), (
+                f"{widget} clipped off bottom at {width}x{height}: "
+                f"bottom={bottom_right.y()} > panel_h={mc.height()}"
+            )
+
+        # All 6 Pre-Flight labels must fit within their allocated width with full tooltips
+        for lbl in mc._pf_labels:
+            assert lbl.isVisible()
+            rendered_w = lbl.fontMetrics().horizontalAdvance(lbl.text())
+            assert rendered_w <= lbl.width() + 2, (
+                f"Pre-Flight label {lbl.text()!r} overflows width {lbl.width()} px ({rendered_w} px)"
+            )
+            assert "..." not in lbl.text()
+            assert lbl.full_text()
+            assert lbl.toolTip()
+
+    assert long_phsp.name in mc._pf_source.full_text()
+    assert long_phsp.name in mc._pf_source.toolTip()
 
 
 def test_topas_env_search_paths_dyld_and_autodetect(win, tmp_path, monkeypatch):
@@ -284,7 +602,6 @@ def test_topas_env_search_paths_dyld_and_autodetect(win, tmp_path, monkeypatch):
     assert env["QT_LOGGING_RULES"] == "qt.qpa.window=false"
     assert str(fake_lib) in env["DYLD_LIBRARY_PATH"].split(os.pathsep)
 
-    # Auto-detect TOPAS executable via shutil.which
     fake_exe = tmp_path / "topas"
     fake_exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     fake_exe.chmod(0o755)
@@ -307,7 +624,6 @@ def test_inspect_run_file_dialog_and_preflight_reactivity(win, tmp_path, monkeyp
     )
     mtime_before = tpl_copy.stat().st_mtime_ns
 
-    # Selecting parameter file must NOT open a modal QMessageBox.information popup
     info_calls = []
     monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: info_calls.append(a))
     monkeypatch.setattr(
@@ -316,13 +632,13 @@ def test_inspect_run_file_dialog_and_preflight_reactivity(win, tmp_path, monkeyp
     mc._rb_param_mode.setChecked(True)
     mc._on_select_param()
     assert not info_calls
-    assert "read_only_param.txt" in mc._pf_source.text()
+    assert "read_only_param.txt" in mc._pf_source.full_text()
 
-    # Inspect Run File works even without TOPAS installed (topas_path == "")
     mc.topas_path = ""
     mc._update_labels()
     mc._refresh_run_state()
     assert mc._btn_inspect_run.isEnabled()
+    assert not mc.is_ready_to_run()
 
     dlg = mc._build_inspect_dialog(preview=False)
     assert dlg is not None
@@ -340,20 +656,20 @@ def test_inspect_run_file_dialog_and_preflight_reactivity(win, tmp_path, monkeyp
 
     assert tpl_copy.stat().st_mtime_ns == mtime_before
 
-    # Navigating to Monte Carlo triggers showEvent and refreshes CT Volume readiness
     w.navigate_to("home")
     _settle(app)
     w.ct_panel.image = _make_dummy_ct(dims=(32, 32, 16))
     w.ct_panel.F, w.ct_panel.G, w.ct_panel.N = [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]
     w.navigate_to("mc")
     _settle(app)
-    assert "32×32×16" in mc._pf_ct.text()
-    assert "reoriented" in mc._pf_ct.text()
+    assert "32×32×16" in mc._pf_ct.full_text()
+    assert "reoriented" in mc._pf_ct.full_text()
 
 
-def test_batched_streaming_progress_parsing_and_exit_states(win, tmp_path, monkeypatch):
+def test_batched_streaming_throughput_eta_lifecycle_and_exit_states(win, tmp_path, monkeypatch):
     w, app = win
     mc = w.mc_panel
+    w.ct_panel.image = _make_dummy_ct()
 
     fake_exe = tmp_path / "fake_topas"
     fake_exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -366,12 +682,12 @@ def test_batched_streaming_progress_parsing_and_exit_states(win, tmp_path, monke
         encoding="utf-8",
     )
 
+    mc.set_output_dir(str(tmp_path / "stream_out"), save=False)
     mc.topas_path = str(fake_exe)
     mc._rb_param_mode.setChecked(True)
-    mc.parameter_file = str(param_path)
+    mc.set_parameter_file(str(param_path), save=False)
     mc._override_hist_cb.setChecked(False)
-    mc._update_labels()
-    mc._refresh_run_state()
+    assert mc.is_ready_to_run()
 
     r_fd, w_fd = os.pipe()
     r_stream = os.fdopen(r_fd, "r", encoding="utf-8", buffering=1)
@@ -384,14 +700,19 @@ def test_batched_streaming_progress_parsing_and_exit_states(win, tmp_path, monke
             self.stdout = r_stream
             self.returncode = None
             self._done = False
+            self.terminated = False
 
         def poll(self):
             return 0 if self._done else None
 
-        def wait(self):
+        def wait(self, timeout=None):
             self.returncode = 0
             self._done = True
             return 0
+
+        def terminate(self):
+            self.terminated = True
+            self._done = True
 
         def kill(self):
             self.returncode = -9
@@ -402,9 +723,12 @@ def test_batched_streaming_progress_parsing_and_exit_states(win, tmp_path, monke
 
     mc._on_run_mc()
     _settle(app)
+    assert mc.is_running()
     assert mc._lbl_state_badge.text() == "Running"
 
-    # Stream 600 burst lines + OpenTOPAS multi-threaded history progress mid-run
+    # Backdate _sim_start_mono by 2.0 s so live throughput & ETA activate deterministically
+    mc._sim_start_mono = time.monotonic() - 2.0
+
     burst = [f"Info line {i}\n" for i in range(600)]
     burst.append("G4WT0 > Begin processing for Run: 0, History: 0\n")
     burst.append("G4WT1 > Begin processing for Run: 0, History: 50\n")
@@ -422,8 +746,8 @@ def test_batched_streaming_progress_parsing_and_exit_states(win, tmp_path, monke
     assert mc._progress_bar.maximum() == 1000
     assert mc._progress_bar.value() == 500
     assert "50 / 100 histories" in mc._lbl_progress_meta.text()
+    assert "/s · ETA" in mc._lbl_progress_meta.text()
 
-    # Finish remaining lines and close pipe -> process completes with rc = 0
     w_stream.write("G4WT2 > Begin processing for Run: 0, History: 100\n")
     w_stream.close()
 
@@ -432,18 +756,24 @@ def test_batched_streaming_progress_parsing_and_exit_states(win, tmp_path, monke
         app.processEvents()
         time.sleep(0.01)
 
+    assert not mc.is_running()
     assert mc._lbl_state_badge.text() == "Completed"
     assert mc._progress_bar.value() == 100
     log_text = mc.console_output.toPlainText()
     assert "Info line 599" in log_text
     assert "Simulation Completed Successfully" in log_text
 
-    # Direct _console_sig emission still works for unit tests and status notices
+    # stop_all_processes cleanly terminates active preview_process / topas_process
+    dummy_prev = _PipeProc()
+    mc.preview_process = dummy_prev
+    mc.stop_all_processes()
+    assert dummy_prev.terminated
+    assert mc.preview_process is None
+
     mc._console_sig.emit("Direct status check")
     _settle(app)
     assert "Direct status check" in mc.console_output.toPlainText()
 
-    # Non-zero exit transitions state badge to Failed
     class _FailProc:
         pid = 51515
         stdout = io.StringIO("Fatal TOPAS parameter error\n")
@@ -465,7 +795,7 @@ def test_batched_streaming_progress_parsing_and_exit_states(win, tmp_path, monke
     assert "Simulation Failed (exit 1)" in mc.console_output.toPlainText()
 
 
-def test_offer_dose_feedback_excludes_uncertainty_and_manual_load(win, tmp_path, monkeypatch):
+def test_offer_dose_feedback_result_bar_and_auto_load_handoff(win, tmp_path, monkeypatch):
     w, _app_inst = win
     mc = w.mc_panel
     ct = w.ct_panel
@@ -479,22 +809,45 @@ def test_offer_dose_feedback_excludes_uncertainty_and_manual_load(win, tmp_path,
     payload = DOSE_SAMPLE.read_bytes() if DOSE_SAMPLE.exists() else b"DICM"
     dose_dcm.write_bytes(payload)
     time.sleep(0.02)
-    # Write Uncertainty and StdDev AFTER dose_dcm so they have newer mtimes
     unc_dcm.write_bytes(payload)
     std_dcm.write_bytes(payload)
 
     loaded_paths: list[str] = []
     monkeypatch.setattr(ct, "_on_load_rtdose_path", lambda p: loaded_paths.append(p))
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.Yes)
 
+    # 1. Default auto_load_dose=False prompts QMessageBox.question and shows _result_bar
+    assert not mc.auto_load_dose
+    question_calls: list[tuple] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *a, **k: (question_calls.append(a), QMessageBox.No)[1],
+    )
     mc._run_dir = str(tmp_path)
     mc._last_output_ts = ts
     mc._offer_dose_feedback()
 
+    assert len(question_calls) == 1
+    assert loaded_paths == []
+    assert mc._result_bar.isVisibleTo(mc)
+    assert dose_dcm.name in mc._lbl_result_summary.full_text()
+
+    # Clicking "Load into CT & DVH" loads mc.last_dose_output directly without file dialog
+    assert mc._btn_load_last_dose.text() == "Load into CT & DVH"
+    mc._btn_load_last_dose.click()
     assert loaded_paths == [str(dose_dcm)]
     assert ct.dose_display_combo.currentText() == "Color Wash"
+    assert "displaying raw Gy" in mc.console_output.toPlainText()
 
-    # Manual "Load Dose Output…" button loads chosen .dcm into CT & DVH
+    # 2. Enabling auto_load_dose loads automatically on completion without modal prompt
+    mc.set_auto_load_dose(True, save=True)
+    assert mc._auto_load_dose_cb.isChecked()
+    assert mc._result_auto_load_cb.isChecked()
+    mc._offer_dose_feedback()
+    assert len(question_calls) == 1  # No new modal prompt!
+    assert len(loaded_paths) == 2 and loaded_paths[-1] == str(dose_dcm)
+
+    # 3. Manual "Load Dose Output…" button still loads chosen .dcm
     manual_dcm = tmp_path / "manual_topas_dose.dcm"
     manual_dcm.write_bytes(payload)
     monkeypatch.setattr(
@@ -502,3 +855,91 @@ def test_offer_dose_feedback_excludes_uncertainty_and_manual_load(win, tmp_path,
     )
     mc._on_load_dose_output()
     assert loaded_paths[-1] == str(manual_dcm)
+
+
+def test_real_opentopas_phsp_bev_end_to_end(win, tmp_path):
+    if not REAL_TOPAS_BIN.is_file():
+        pytest.skip(f"OpenTOPAS binary not installed at {REAL_TOPAS_BIN}")
+    if not REAL_PHSP_100.is_file():
+        pytest.skip(f"Phase space fixture not present at {REAL_PHSP_100}")
+    if not MOUSE_CT_DIR.is_dir() or not MOUSE_SEG_PATH.is_file():
+        pytest.skip("MousePhantomCT / testContours.nii.gz fixtures not available")
+
+    w, app = win
+    ct = w.ct_panel
+    cc = w.cc_panel
+    mc = w.mc_panel
+    dvh = w.dvh_panel
+
+    templates_dir = PHSP_TEMPLATE.parent
+    templates_before = set(os.listdir(templates_dir))
+
+    # 1. Load real MousePhantomCT and NIfTI structures, select target structure as PTV
+    ct._load_path(str(MOUSE_CT_DIR))
+    _settle(app, 6)
+    ct._on_load_nifti_seg_path(str(MOUSE_SEG_PATH))
+    _settle(app, 6)
+
+    target_idx = -1
+    for idx in range(ct.ptv_combo.count()):
+        txt = ct.ptv_combo.itemText(idx)
+        if not txt.startswith("("):
+            target_idx = idx
+    assert target_idx >= 0, "Expected at least one structure in testContours.nii.gz"
+    ct.ptv_combo.setCurrentIndex(target_idx)
+    _settle(app, 4)
+
+    # 2. Extract BEV aperture in Collimator and send aperture + CAX shift to Monte Carlo
+    w.navigate_to("cc")
+    _settle(app, 6)
+    cc._on_extract_bev(silent=True)
+    assert len(cc.bev_points) >= 3
+    cax_shift_collimator = cc.last_dicom_shift_mm
+    assert compute_ptv_cax_shift_mm(ct) == pytest.approx(cax_shift_collimator, abs=1e-9)
+
+    cc._on_send_to_mc()
+    _settle(app, 6)
+    assert mc.aperture_sent
+    assert os.path.isfile(mc.aperture_file)
+
+    # 3. Configure real OpenTOPAS run into isolated tmp_path output directory
+    run_out_dir = tmp_path / "real_opentopas_out"
+    mc.topas_path = str(REAL_TOPAS_BIN)
+    mc._rb_phsp_mode.setChecked(True)
+    mc.set_template_file(str(PHSP_TEMPLATE), save=False)
+    mc.set_phsp_file(str(REAL_PHSP_100), save=False)
+    mc.set_num_histories(100, save=False)
+    mc.set_num_threads(4, save=False)
+    mc.set_output_dir(str(run_out_dir), save=False)
+    mc.set_auto_load_dose(True, save=False)
+
+    assert mc.is_ready_to_run()
+
+    # 4. Run real OpenTOPAS simulation to completion
+    mc._on_run_mc()
+    deadline = time.monotonic() + 90.0
+    while mc._lbl_state_badge.text() == "Running" and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.03)
+    _settle(app, 10)
+
+    assert mc._lbl_state_badge.text() == "Completed", (
+        f"OpenTOPAS did not complete cleanly ({mc._lbl_state_badge.text()}):\n"
+        f"{mc.console_output.toPlainText()[-1500:]}"
+    )
+
+    # 5. Verify data/topas_templates/ has ZERO new files and output lives in run_out_dir
+    assert set(os.listdir(templates_dir)) == templates_before
+    assert mc.last_dose_output is not None
+    assert Path(mc.last_dose_output).resolve().parent == run_out_dir.resolve()
+    assert mc.last_dose_summary is not None
+    assert mc.last_dose_summary["nonzero_voxels"] > 10_000
+    assert mc.last_dose_summary["max_gy"] > 0.0
+    assert mc._result_bar.isVisibleTo(mc)
+
+    # 6. Verify auto-load populated CT dose_image and DVH curves
+    assert ct.dose_image is not None
+    assert ct._max_dose is not None and ct._max_dose > 0.0
+    w.navigate_to("dvh")
+    _settle(app, 8)
+    assert dvh.metrics_table.rowCount() >= 1

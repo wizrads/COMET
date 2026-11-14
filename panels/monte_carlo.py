@@ -1,12 +1,13 @@
 """Monte Carlo panel — TOPAS simulation configuration, execution, and console output.
 
-Composes run-ready and Qt-preview TOPAS parameter files next to the user's
-loaded template without modifying the template itself, inspects phase-space
-``.header`` metadata to configure ``PhaseSpaceMultipleUse`` automatically,
-provides a live pre-flight readiness summary and run-file inspector, streams
-TOPAS stdout in high-speed batched chunks to a monospace console with live
-progress parsing, and feeds simulated DICOM RT Dose back into the CT and DVH
-tabs.
+Composes run-ready and Qt-preview TOPAS parameter files inside a dedicated
+output folder (default ``mc_runs/``) without modifying user templates, inspects
+phase-space ``.header`` metadata to configure ``PhaseSpaceMultipleUse``
+automatically, validates ``.ap`` polygons against ``TsAperture`` ``RMax`` bounds,
+clamps ``ShowSpecificSlices*`` to the active CT grid, provides an elision-safe
+pre-flight readiness summary and always-visible execution footer, streams TOPAS
+stdout in batched chunks with live throughput/ETA, and hands simulated DICOM RT
+Dose back into the CT, DVH, and Film Gamma views.
 """
 
 from __future__ import annotations
@@ -49,85 +50,67 @@ from PySide6.QtWidgets import (
     QRadioButton,
     QScrollArea,
     QSizePolicy,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from panels.base import BasePanel, NoScrollDoubleSpinBox
+from panels.collimator import compute_ptv_cax_shift_mm
+from panels.figures import format_dose_stat
+from panels.mc_helpers import (
+    _STDOUT_HISTORY_RE,
+    _STDOUT_RUN_RE,
+    _find_aperture_components,
+    _format_elapsed,
+    _inspect_phsp_header,
+    _is_uncertainty_dcm,
+    _parse_phsp_header,
+    _set_topas,
+    clamp_show_specific_slices,
+    extract_total_histories,
+    find_aperture_components,
+    format_elapsed,
+    format_throughput_eta,
+    inspect_ap_file,
+    inspect_aperture_rmax_mm,
+    inspect_dicom_dose,
+    inspect_phsp_header,
+    inspect_source_text,
+    is_uncertainty_dcm,
+    parse_phsp_header_text,
+    replace_source_histories,
+    resolve_template_relative_paths,
+    set_topas,
+    validate_aperture,
+)
 import theme
 
-
-_TOPAS_KEY_RE = re.compile(r"^([sbidu]v?)c?:[ \t]*(.+)$")
-_HIST_LINE_RE = re.compile(
-    r"^([ \t]*(?:ic?:[ \t]*)?So/[^\s=/]+/NumberOfHistoriesInRun)[ \t]*=[ \t]*([^\n]*)$",
-    re.MULTILINE,
-)
-_HIST_INT_RE = re.compile(
-    r"^[ \t]*(?:ic?:[ \t]*)?So/[^\s=/]+/NumberOfHistoriesInRun[ \t]*=[ \t]*(\d+)",
-    re.MULTILINE,
-)
-_THREADS_INT_RE = re.compile(
-    r"^[ \t]*ic?:[ \t]*Ts/NumberOfThreads[ \t]*=[ \t]*(\d+)",
-    re.MULTILINE,
-)
-_APERTURE_TYPE_RE = re.compile(
-    r'^[ \t]*sc?:[ \t]*Ge/([^\s=/]+)/Type[ \t]*=[ \t]*"TsAperture"',
-    re.MULTILINE,
-)
-_SOURCE_TYPE_RE = re.compile(
-    r"^[ \t]*sc?:[ \t]*So/([^\s=/]+)/Type[ \t]*=",
-    re.MULTILINE,
-)
-_STDOUT_HISTORY_RE = re.compile(
-    r"(?:\bHistory(?:\s+count)?\s*[:=]?\s*([\d,]+)(?:\s*(?:of|/)\s*([\d,]+))?"
-    r"|-->\s*Event\s+([\d,]+)\s+starts)",
-    re.IGNORECASE,
-)
-_STDOUT_RUN_RE = re.compile(
-    r"(?:###\s*Run\s+(\d+)\s+starts|\bRun\s*[:=]\s*(\d+)|\bRun\s+(\d+)\s+(?:starts|of\s+\d+|,\s*History))",
-    re.IGNORECASE,
-)
-_PHSP_ORIG_HIST_RE = re.compile(
-    r"Number\s+of\s+Original\s+Histories\s*:\s*(\d+)", re.IGNORECASE
-)
-_PHSP_REACHED_HIST_RE = re.compile(
-    r"Number\s+of\s+Original\s+Histories\s+that\s+Reached\s+Phase\s+Space\s*:\s*(\d+)",
-    re.IGNORECASE,
-)
-_PHSP_PARTICLES_RE = re.compile(
-    r"Number\s+of\s+Scored\s+Particles\s*:\s*(\d+)", re.IGNORECASE
-)
-
-
-def _set_topas(content: str, key: str, rhs: str) -> str:
-    """Replace ``key = ...`` in TOPAS parameter text, or append if absent.
-
-    When ``key`` begins with a TOPAS type prefix (such as ``d:``, ``s:``, ``i:``,
-    ``b:``, ``u:``, ``sv:``, or their changeable ``c`` variants ``dc:``, ``sc:``,
-    ``ic:``, ``bc:``, ``uc:``, ``svc:``), existing lines using either ``<type>:``
-    or ``<type>c:`` are updated in-place while preserving their prefix rather
-    than appending a duplicate parameter that would crash TOPAS.
-    """
-    m_key = _TOPAS_KEY_RE.match(key.strip())
-    if m_key:
-        base_type, param_name = m_key.group(1), m_key.group(2).strip()
-        lhs_pat = re.escape(base_type) + r"c?:[ \t]*" + re.escape(param_name)
-    else:
-        lhs_pat = r"(?:[sbidu]v?c?:[ \t]*)?" + re.escape(key.strip())
-
-    pattern = re.compile(
-        r"^([ \t]*" + lhs_pat + r")[ \t]*=[ \t]*[^\n]*$",
-        re.MULTILINE,
-    )
-    if pattern.search(content):
-        return pattern.sub(lambda m: f"{m.group(1)} = {rhs}", content, count=1)
-    prefix = content.rstrip() + "\n" if content.strip() else ""
-    return f"{prefix}{key.strip()} = {rhs}\n"
-
-
-def _is_uncertainty_dcm(path: str) -> bool:
-    low = Path(path).name.lower()
-    return "uncertainty" in low or "stddev" in low
+__all__ = [
+    "MonteCarloPanel",
+    "_find_aperture_components",
+    "_format_elapsed",
+    "_inspect_phsp_header",
+    "_is_uncertainty_dcm",
+    "_parse_phsp_header",
+    "_set_topas",
+    "clamp_show_specific_slices",
+    "extract_total_histories",
+    "find_aperture_components",
+    "format_elapsed",
+    "format_throughput_eta",
+    "inspect_ap_file",
+    "inspect_aperture_rmax_mm",
+    "inspect_dicom_dose",
+    "inspect_phsp_header",
+    "inspect_source_text",
+    "is_uncertainty_dcm",
+    "parse_phsp_header_text",
+    "replace_source_histories",
+    "resolve_template_relative_paths",
+    "set_topas",
+    "validate_aperture",
+]
 
 
 def _set_state_object_name(widget: QWidget, name: str) -> None:
@@ -137,13 +120,16 @@ def _set_state_object_name(widget: QWidget, name: str) -> None:
         widget.style().polish(widget)
 
 
-def _format_elapsed(seconds: float) -> str:
-    total = max(0, int(round(seconds)))
-    hh, rem = divmod(total, 3600)
-    mm, ss = divmod(rem, 60)
-    if hh > 0:
-        return f"{hh:d}:{mm:02d}:{ss:02d}"
-    return f"{mm:02d}:{ss:02d}"
+def _set_label_state(widget: QLabel, state_name: str, warn: bool = False) -> None:
+    """Apply ``statusReady`` / ``statusEmpty`` or theme amber warning color."""
+    if warn:
+        c = theme.current_colors()
+        _set_state_object_name(widget, "statusEmpty")
+        widget.setStyleSheet(f"color: {c['warn']}; font-weight: 600;")
+    else:
+        if widget.styleSheet():
+            widget.setStyleSheet("")
+        _set_state_object_name(widget, state_name)
 
 
 def _muted(text: str = "") -> QLabel:
@@ -151,6 +137,70 @@ def _muted(text: str = "") -> QLabel:
     lbl.setWordWrap(True)
     lbl.setObjectName("mutedLabel")
     return lbl
+
+
+class _ElidedValueLabel(QLabel):
+    """Single-line status label that elides middle text cleanly on resize."""
+
+    def __init__(self, text: str = "—", min_width: int = 80, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._full_text = ""
+        self._custom_tooltip = ""
+        self.setMinimumWidth(min_width)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.set_full_text(text)
+
+    def full_text(self) -> str:
+        return self._full_text
+
+    def set_full_text(self, text: str, tooltip: str | None = None) -> None:
+        clean = (text or "").replace("...", "…")
+        tip = (tooltip if tooltip is not None else clean).replace("...", "…")
+        self._full_text = clean
+        self._custom_tooltip = tip
+        self.setToolTip(tip)
+        self._refresh_elision()
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        self.set_full_text(text)
+
+    def _refresh_elision(self) -> None:
+        if not self.isVisible() or self.width() <= 4:
+            super().setText(self._full_text)
+            return
+        avail = max(32, self.contentsRect().width() - 4)
+        elided = (
+            self.fontMetrics()
+            .elidedText(self._full_text, Qt.ElideMiddle, avail)
+            .replace("...", "…")
+        )
+        super().setText(elided)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._refresh_elision()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._refresh_elision()
+
+
+class _LiteralAmpersandButton(QPushButton):
+    """QPushButton that renders ``&`` literally without altering ``text()``."""
+
+    def initStyleOption(self, option) -> None:  # noqa: N802
+        super().initStyleOption(option)
+        if "&" in option.text:
+            option.text = option.text.replace("&", "&&")
+
+    def sizeHint(self):  # noqa: N802
+        sh = super().sizeHint()
+        n_amp = self.text().count("&")
+        if n_amp > 0:
+            sh.setWidth(
+                sh.width() + n_amp * (self.fontMetrics().horizontalAdvance("&") + 2)
+            )
+        return sh
 
 
 class MonteCarloPanel(BasePanel):
@@ -167,6 +217,7 @@ class MonteCarloPanel(BasePanel):
     _DEFAULT_TEMPLATE = (
         _PROJECT_ROOT / "data" / "topas_templates" / "phsp_template_default.txt"
     )
+    _DEFAULT_OUTPUT_DIR = _PROJECT_ROOT / "mc_runs"
     _FLUSH_INTERVAL_MS = 30
     _MACOS_DYLD_CANDIDATES = (
         "/Applications/TOPAS/OpenTOPAS-install/lib",
@@ -190,6 +241,7 @@ class MonteCarloPanel(BasePanel):
     )
 
     def __init__(self, app):
+        self._updating_workflow = False
         self._cfg = {
             "topas_path": "",
             "parameter_file": "",
@@ -197,6 +249,8 @@ class MonteCarloPanel(BasePanel):
             "phsp_file": "",
             "template_file": "",
             "aperture_dir": "",
+            "output_dir": str(self._DEFAULT_OUTPUT_DIR),
+            "auto_load_dose": False,
             "apply_position": False,
             "num_histories": 1_000_000,
             "override_histories": False,
@@ -218,7 +272,7 @@ class MonteCarloPanel(BasePanel):
         self.parameter_file = self._cfg.get("parameter_file", "") or ""
         self.aperture_file = self._cfg.get("aperture_file", "") or ""
         self.aperture_sent = False
-        self.aperture_radius_cm = None
+        self.aperture_radius_cm: float | None = None
         self.topas_process = None
         self.preview_process = None
 
@@ -228,6 +282,12 @@ class MonteCarloPanel(BasePanel):
         if not self.template_file and self._DEFAULT_TEMPLATE.exists():
             self.template_file = str(self._DEFAULT_TEMPLATE)
             self._cfg["template_file"] = self.template_file
+
+        raw_out_dir = self._cfg.get("output_dir") or str(self._DEFAULT_OUTPUT_DIR)
+        self.output_dir = os.path.abspath(os.path.expanduser(str(raw_out_dir)))
+        self._cfg["output_dir"] = self.output_dir
+
+        self._auto_load_dose = bool(self._cfg.get("auto_load_dose", False))
 
         self.num_histories = int(
             self._cfg.get("num_histories", 1_000_000) or 1_000_000
@@ -244,11 +304,14 @@ class MonteCarloPanel(BasePanel):
         self._qt_preview_file = None
         self._run_dir: str | None = None
         self._last_output_ts: str | None = None
+        self.last_dose_output: str | None = None
+        self.last_dose_summary: dict | None = None
         self._ap_library: list[str] = []
         self._source_meta_cache: tuple[str, float, dict] | None = None
         self._phsp_header_cache: tuple[str, float, dict | None] | None = None
+        self._ap_info_cache: tuple[str, float, dict | None] | None = None
 
-        # High-speed batched stdout streaming & live progress state
+        # High-speed batched stdout streaming & live progress / throughput state
         self._stream_lock = threading.Lock()
         self._stream_buf: deque[str] = deque()
         self._immediate_wake_sent = False
@@ -259,6 +322,8 @@ class MonteCarloPanel(BasePanel):
         self._current_history = 0
         self._saw_history_line = False
         self._current_run: int | None = None
+        self._smoothed_rate_hps: float | None = None
+        self._last_rate_sample: tuple[float, int] | None = None
 
         super().__init__(app)
 
@@ -271,6 +336,14 @@ class MonteCarloPanel(BasePanel):
         self._sim_done_sig.connect(self._on_sim_finished)
         self._update_labels()
         self._refresh_run_state()
+
+    @property
+    def auto_load_dose(self) -> bool:
+        return bool(self._auto_load_dose)
+
+    @auto_load_dose.setter
+    def auto_load_dose(self, enabled: bool) -> None:
+        self.set_auto_load_dose(bool(enabled), save=False)
 
     @classmethod
     def _detect_topas_executable(cls) -> str:
@@ -291,6 +364,72 @@ class MonteCarloPanel(BasePanel):
             if candidate and os.path.isfile(candidate):
                 return candidate
         return ""
+
+    # ── Lifecycle & Workflow Readiness API ───────────────────────────────
+
+    def is_running(self) -> bool:
+        """Return True while a TOPAS simulation subprocess is actively running."""
+        return self.topas_process is not None and self.topas_process.poll() is None
+
+    def is_ready_to_run(self) -> bool:
+        """Return True when executable, CT volume, and active beam source exist."""
+        if not (self.topas_path and os.path.exists(self.topas_path)):
+            return False
+        ct = getattr(self.app, "ct_panel", None)
+        if ct is None or getattr(ct, "image", None) is None:
+            return False
+        if self.beam_source_mode == "phsp":
+            return bool(
+                self.template_file
+                and os.path.exists(self.template_file)
+                and self.phsp_file
+                and os.path.exists(self.phsp_file)
+            )
+        return bool(self.parameter_file and os.path.exists(self.parameter_file))
+
+    def stop_all_processes(self) -> None:
+        """Cleanly terminate any active simulation or Qt geometry preview process."""
+        if hasattr(self, "_flush_timer"):
+            self._flush_timer.stop()
+        for attr in ("topas_process", "preview_process"):
+            proc = getattr(self, attr, None)
+            if proc is None:
+                continue
+            try:
+                if proc.poll() is None:
+                    if hasattr(proc, "terminate"):
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=1.5)
+                        except Exception:
+                            proc.kill()
+                    else:
+                        proc.kill()
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            if attr == "preview_process":
+                self.preview_process = None
+        self._refresh_run_state()
+
+    def _notify_workflow_status(self) -> None:
+        if self._updating_workflow:
+            return
+        app = getattr(self, "app", None)
+        if app is None:
+            return
+        self._updating_workflow = True
+        try:
+            if hasattr(app, "update_workflow_status"):
+                app.update_workflow_status()
+            if hasattr(app, "home_panel") and hasattr(app.home_panel, "refresh_status"):
+                app.home_panel.refresh_status()
+        except Exception:
+            pass
+        finally:
+            self._updating_workflow = False
 
     # ── Config ───────────────────────────────────────────────────────────
 
@@ -318,7 +457,7 @@ class MonteCarloPanel(BasePanel):
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
 
-        # ── Left pane: Pre-Flight Summary + Live Progress Bar + Console ──
+        # ── Left pane: Pre-Flight + Progress + Result Bar + Console ──────
         left_pane = QWidget()
         left_col = QVBoxLayout(left_pane)
         left_col.setContentsMargins(10, 6, 6, 8)
@@ -328,7 +467,7 @@ class MonteCarloPanel(BasePanel):
         self._preflight_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
         pf_grid = QGridLayout(self._preflight_box)
         pf_grid.setContentsMargins(8, 6, 8, 6)
-        pf_grid.setHorizontalSpacing(12)
+        pf_grid.setHorizontalSpacing(10)
         pf_grid.setVerticalSpacing(4)
 
         pf_specs = (
@@ -339,17 +478,21 @@ class MonteCarloPanel(BasePanel):
             (2, 0, "CAX Alignment", "_pf_cax"),
             (2, 2, "Histories / Threads", "_pf_runtime"),
         )
+        self._pf_labels: list[_ElidedValueLabel] = []
         for row, col, caption, attr in pf_specs:
             cap_lbl = QLabel(caption)
             cap_lbl.setObjectName("fieldLabel")
             cap_lbl.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
-            val_lbl = QLabel("—")
+            if col == 2:
+                cap_lbl.setContentsMargins(8, 0, 0, 0)
+            val_lbl = _ElidedValueLabel("—", min_width=80)
             val_lbl.setObjectName("statusEmpty")
-            val_lbl.setMinimumWidth(40)
-            val_lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
             setattr(self, attr, val_lbl)
+            self._pf_labels.append(val_lbl)
             pf_grid.addWidget(cap_lbl, row, col)
             pf_grid.addWidget(val_lbl, row, col + 1)
+        pf_grid.setColumnMinimumWidth(1, 80)
+        pf_grid.setColumnMinimumWidth(3, 80)
         pf_grid.setColumnStretch(1, 1)
         pf_grid.setColumnStretch(3, 1)
         left_col.addWidget(self._preflight_box)
@@ -402,6 +545,44 @@ class MonteCarloPanel(BasePanel):
 
         left_col.addLayout(action_row)
 
+        # Collapsible / auto-shown Last Simulation Output banner
+        self._result_bar = QGroupBox("Last Simulation Output")
+        self._result_bar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        res_row = QHBoxLayout(self._result_bar)
+        res_row.setContentsMargins(8, 4, 8, 4)
+        res_row.setSpacing(8)
+
+        self._lbl_result_summary = _ElidedValueLabel("—", min_width=80)
+        self._lbl_result_summary.setObjectName("statusReady")
+        res_row.addWidget(self._lbl_result_summary, 1)
+
+        self._result_auto_load_cb = QCheckBox("Auto-load RT Dose")
+        self._result_auto_load_cb.setChecked(self._auto_load_dose)
+        self._result_auto_load_cb.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        self._result_auto_load_cb.setToolTip(
+            "Automatically load newly scored DICOM RT Dose into CT and DVH when a simulation completes."
+        )
+        res_row.addWidget(self._result_auto_load_cb)
+
+        self._btn_load_last_dose = _LiteralAmpersandButton("Load into CT & DVH")
+        self._btn_load_last_dose.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        self._btn_load_last_dose.setToolTip(
+            "Load the latest simulated DICOM RT Dose directly into CT, DVH, and Film Gamma."
+        )
+        self._btn_load_last_dose.clicked.connect(self._on_load_last_dose)
+        res_row.addWidget(self._btn_load_last_dose)
+
+        self._btn_hide_result = QToolButton()
+        self._btn_hide_result.setText("✕")
+        self._btn_hide_result.setAutoRaise(True)
+        self._btn_hide_result.setCursor(Qt.PointingHandCursor)
+        self._btn_hide_result.setToolTip("Hide output summary")
+        self._btn_hide_result.clicked.connect(lambda: self._result_bar.setVisible(False))
+        res_row.addWidget(self._btn_hide_result)
+
+        self._result_bar.setVisible(False)
+        left_col.addWidget(self._result_bar)
+
         self.console_output = QPlainTextEdit()
         self.console_output.setReadOnly(True)
         self.console_output.setMaximumBlockCount(5000)
@@ -411,7 +592,7 @@ class MonteCarloPanel(BasePanel):
         self.console_output.setFont(mono)
         left_col.addWidget(self.console_output, 1)
 
-        # ── Right sidebar ────────────────────────────────────────────────
+        # ── Right sidebar: Scrollable sections + Pinned execution footer ─
         sidebar_inner = QWidget()
         sb = QVBoxLayout(sidebar_inner)
         sb.setContentsMargins(8, 8, 8, 8)
@@ -431,7 +612,7 @@ class MonteCarloPanel(BasePanel):
         # 1. Beam Source
         _, s1 = self._collapsible_section("Beam Source", sb, expanded=True)
         s1.addWidget(
-            _muted("Templates are read-only; each run writes a new file next to the source.")
+            _muted("Templates are read-only; each run writes a new file in the output folder.")
         )
 
         self._rb_phsp_mode = QRadioButton("Template + Phase Space")
@@ -451,6 +632,14 @@ class MonteCarloPanel(BasePanel):
         self._btn_template = QPushButton("Load Template…")
         self._btn_template.clicked.connect(self._on_select_template)
         tpl.addWidget(self._btn_template)
+
+        self._btn_default_template = QPushButton("Use Default Template")
+        self._btn_default_template.setToolTip(
+            "Reset to the built-in preclinical phase-space template (phsp_template_default.txt)."
+        )
+        self._btn_default_template.clicked.connect(self._on_use_default_template)
+        tpl.addWidget(self._btn_default_template)
+
         self._lbl_template = _muted("None selected")
         tpl.addWidget(self._lbl_template)
         s1.addWidget(self._phsp_template_widget)
@@ -500,8 +689,10 @@ class MonteCarloPanel(BasePanel):
         self._lbl_histories = _muted("")
         s2.addWidget(self._lbl_histories)
 
-        # 3. Aperture
-        _, s3 = self._collapsible_section("Aperture", sb, expanded=True)
+        # 3. Aperture (starts collapsed until an aperture is loaded or sent)
+        self._aperture_section_body, s3 = self._collapsible_section(
+            "Aperture", sb, expanded=False
+        )
         lib_row = QHBoxLayout()
         lib_row.addWidget(QLabel("Library:"))
         lib_row.addStretch()
@@ -528,7 +719,16 @@ class MonteCarloPanel(BasePanel):
         s3.addWidget(self._lbl_ap_dir)
 
         # 4. Patient Alignment
-        _, s4 = self._collapsible_section("Patient Alignment", sb)
+        self._pos_section_body, s4 = self._collapsible_section(
+            "Patient Alignment", sb, expanded=False
+        )
+        self._btn_sync_ptv = QPushButton("Sync from Target (PTV)")
+        self._btn_sync_ptv.setToolTip(
+            "Align Patient/TransX and Patient/TransY so the CT tab's selected Target (PTV) centers on CAX."
+        )
+        self._btn_sync_ptv.clicked.connect(lambda: self.sync_cax_from_ptv(silent=False))
+        s4.addWidget(self._btn_sync_ptv)
+
         self._apply_pos_cb = QCheckBox("Override patient position")
         self._apply_pos_cb.setChecked(bool(self._cfg.get("apply_position", False)))
         self._apply_pos_cb.setToolTip(
@@ -612,20 +812,65 @@ class MonteCarloPanel(BasePanel):
         ph_lay.addLayout(ph_form)
         s6.addWidget(self._param_hist_widget)
 
+        self._btn_output_dir = QPushButton("Output Folder…")
+        self._btn_output_dir.setToolTip(
+            "Choose folder where generated TOPAS run files and scored DICOM dose outputs are saved."
+        )
+        self._btn_output_dir.clicked.connect(self._on_select_output_dir)
+        s6.addWidget(self._btn_output_dir)
+
+        self._btn_open_output_dir = QPushButton("Open Output Folder")
+        self._btn_open_output_dir.setToolTip(
+            "Open the simulation output folder in your system file manager."
+        )
+        self._btn_open_output_dir.clicked.connect(self._on_open_output_dir)
+        s6.addWidget(self._btn_open_output_dir)
+
+        self._lbl_output_dir = _muted("")
+        s6.addWidget(self._lbl_output_dir)
+
+        self._auto_load_dose_cb = QCheckBox("Auto-load RT Dose")
+        self._auto_load_dose_cb.setChecked(self._auto_load_dose)
+        self._auto_load_dose_cb.setToolTip(
+            "Automatically load newly scored DICOM RT Dose into CT and DVH when a simulation completes."
+        )
+        s6.addWidget(self._auto_load_dose_cb)
+
+        sb.addStretch()
+
+        scroll = QScrollArea()
+        scroll.setWidget(sidebar_inner)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+        # Pinned execution footer — always visible below QScrollArea
+        sidebar_pane = QWidget()
+        sidebar_col = QVBoxLayout(sidebar_pane)
+        sidebar_col.setContentsMargins(0, 0, 0, 0)
+        sidebar_col.setSpacing(0)
+        sidebar_col.addWidget(scroll, 1)
+        sidebar_col.addWidget(self._separator())
+
+        self._exec_footer = QWidget()
+        self._exec_footer.setObjectName("mcExecFooter")
+        footer_lay = QVBoxLayout(self._exec_footer)
+        footer_lay.setContentsMargins(8, 6, 8, 8)
+        footer_lay.setSpacing(4)
+
         self._btn_run = QPushButton("Run Simulation")
         self._btn_run.setObjectName("primaryButton")
         self._btn_run.clicked.connect(self._on_run_mc)
-        s6.addWidget(self._btn_run)
+        footer_lay.addWidget(self._btn_run)
 
         self._btn_stop = QPushButton("Stop")
         self._btn_stop.setEnabled(False)
         self._btn_stop.clicked.connect(self._on_stop_mc)
-        s6.addWidget(self._btn_stop)
+        footer_lay.addWidget(self._btn_stop)
 
         self._lbl_run_state = _muted("")
-        s6.addWidget(self._lbl_run_state)
+        footer_lay.addWidget(self._lbl_run_state)
 
-        sb.addStretch()
+        sidebar_col.addWidget(self._exec_footer)
 
         self._sync_threads_ui()
         self._sync_histories_ui()
@@ -633,6 +878,8 @@ class MonteCarloPanel(BasePanel):
         self._cb_sim_histories.currentIndexChanged.connect(self._on_sim_histories_changed)
         self._override_hist_cb.toggled.connect(self._on_override_histories_toggled)
         self._cb_threads.currentIndexChanged.connect(self._on_threads_changed)
+        self._auto_load_dose_cb.toggled.connect(self._on_auto_load_dose_toggled)
+        self._result_auto_load_cb.toggled.connect(self._on_auto_load_dose_toggled)
 
         if self.beam_source_mode == "phsp":
             self._rb_phsp_mode.setChecked(True)
@@ -642,27 +889,55 @@ class MonteCarloPanel(BasePanel):
         self._refresh_aperture_library()
         self._on_apply_position_toggled(self._apply_pos_cb.isChecked())
 
-        scroll = QScrollArea()
-        scroll.setWidget(sidebar_inner)
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-
-        main_layout.addWidget(self._make_sidebar_splitter(left_pane, scroll))
+        main_layout.addWidget(self._make_sidebar_splitter(left_pane, sidebar_pane))
 
     def showEvent(self, event):
         super().showEvent(event)
         self._update_labels()
         self._refresh_run_state()
+        QTimer.singleShot(0, self._apply_preflight_elision)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._apply_preflight_elision()
 
     def on_theme_changed(self):
         """Refresh console viewport, state badge, and pre-flight summary on theme toggle."""
         self.console_output.viewport().update()
         self._apply_run_badge_style()
+        self._update_labels()
         self._refresh_preflight_summary()
+
+    def _apply_preflight_elision(self):
+        for lbl in getattr(self, "_pf_labels", ()):
+            lbl._refresh_elision()
+        if hasattr(self, "_lbl_result_summary"):
+            self._lbl_result_summary._refresh_elision()
 
     @staticmethod
     def _file_caption(path: str, prefix: str = "Current", empty: str = "None selected") -> str:
         return f"{prefix}: {Path(path).name}" if path and os.path.exists(path) else empty
+
+    def _is_default_template_selected(self) -> bool:
+        if not self.template_file or not os.path.exists(self.template_file):
+            return False
+        if not self._DEFAULT_TEMPLATE.exists():
+            return False
+        try:
+            tpl_path = Path(self.template_file)
+            if tpl_path.resolve() == self._DEFAULT_TEMPLATE.resolve():
+                return True
+            if (
+                tpl_path.name == self._DEFAULT_TEMPLATE.name
+                and tpl_path.stat().st_size == self._DEFAULT_TEMPLATE.stat().st_size
+                and tpl_path.read_bytes() == self._DEFAULT_TEMPLATE.read_bytes()
+            ):
+                return True
+            return False
+        except OSError:
+            return os.path.abspath(self.template_file) == os.path.abspath(
+                str(self._DEFAULT_TEMPLATE)
+            )
 
     def _phsp_caption(self) -> str:
         if not self.phsp_file or not os.path.exists(self.phsp_file):
@@ -680,14 +955,100 @@ class MonteCarloPanel(BasePanel):
             return f"Current: {name} ({' · '.join(parts)})"
         return f"Current: {name}"
 
+    def _inspect_cached_aperture(self, ap_path: str | None = None) -> dict | None:
+        target = ap_path if ap_path is not None else self.aperture_file
+        if not target or not os.path.isfile(target):
+            return None
+        try:
+            mtime = os.path.getmtime(target)
+        except OSError:
+            return None
+        if (
+            self._ap_info_cache is not None
+            and self._ap_info_cache[0] == target
+            and self._ap_info_cache[1] == mtime
+        ):
+            return self._ap_info_cache[2]
+        try:
+            info = inspect_ap_file(target)
+        except (ValueError, OSError):
+            info = None
+        self._ap_info_cache = (target, mtime, info)
+        return info
+
+    def _aperture_rmax_conflict(self, ap_info: dict | None, meta: dict) -> tuple[bool, float | None, list[str]]:
+        """Return ``(exceeds_rmax, min_rmax_mm, exceeded_components)``."""
+        if not ap_info:
+            return False, None, []
+        rmax_map: dict[str, float] = meta.get("aperture_rmax_mm") or {}
+        if not rmax_map:
+            return False, None, []
+        max_r = float(ap_info.get("max_radius_mm", 0.0))
+        exceeded = [comp for comp, r_mm in rmax_map.items() if max_r >= r_mm]
+        min_rmax = min(rmax_map.values())
+        return bool(exceeded), min_rmax, exceeded
+
     def _update_labels(self):
         self._lbl_topas.setText(self._file_caption(self.topas_path, empty="Not configured"))
+        self._lbl_topas.setToolTip(self.topas_path or "")
+
         self._lbl_param.setText(self._file_caption(self.parameter_file))
+        self._lbl_param.setToolTip(self.parameter_file or "")
+
         self._lbl_phsp.setText(self._phsp_caption())
+        self._lbl_phsp.setToolTip(self.phsp_file or "")
+
         self._lbl_template.setText(self._file_caption(self.template_file))
-        self._lbl_aperture.setText(
-            self._file_caption(self.aperture_file, "Aperture", "No aperture loaded")
-        )
+        self._lbl_template.setToolTip(self.template_file or "")
+        if hasattr(self, "_btn_default_template"):
+            show_reset = self._DEFAULT_TEMPLATE.exists() and not self._is_default_template_selected()
+            self._btn_default_template.setVisible(show_reset)
+
+        meta = self._inspect_source_metadata()
+        if self.aperture_file and os.path.exists(self.aperture_file):
+            ap_name = Path(self.aperture_file).name
+            ap_info = self._inspect_cached_aperture(self.aperture_file)
+            exceeds, min_rmax, exceeded_comps = self._aperture_rmax_conflict(ap_info, meta)
+            if ap_info:
+                dims_str = (
+                    f"{ap_info['unique_points']} pts · "
+                    f"{ap_info['width_mm']:.1f} × {ap_info['height_mm']:.1f} mm"
+                )
+                if exceeds and min_rmax is not None:
+                    self._lbl_aperture.setText(
+                        f"⚠ {ap_name} ({dims_str}) — max r {ap_info['max_radius_mm']:.1f} mm "
+                        f"≥ RMax {min_rmax:g} mm"
+                    )
+                    c = theme.current_colors()
+                    self._lbl_aperture.setStyleSheet(f"color: {c['warn']}; font-size: 11px; font-weight: 600;")
+                    self._lbl_aperture.setToolTip(
+                        f"{self.aperture_file}\n"
+                        f"Aperture max radius ({ap_info['max_radius_mm']:.2f} mm) reaches or exceeds "
+                        f"TsAperture RMax ({min_rmax:g} mm) on {', '.join(exceeded_comps)}."
+                    )
+                else:
+                    self._lbl_aperture.setStyleSheet("")
+                    self._lbl_aperture.setText(f"Aperture: {ap_name} ({dims_str})")
+                    self._lbl_aperture.setToolTip(
+                        f"{self.aperture_file}\n"
+                        f"Vertices: {ap_info['unique_points']} · "
+                        f"Span: {ap_info['width_mm']:.2f} × {ap_info['height_mm']:.2f} mm · "
+                        f"Max radius: {ap_info['max_radius_mm']:.2f} mm"
+                    )
+            else:
+                self._lbl_aperture.setStyleSheet("")
+                self._lbl_aperture.setText(f"Aperture: {ap_name}")
+                self._lbl_aperture.setToolTip(self.aperture_file)
+        else:
+            self._lbl_aperture.setStyleSheet("")
+            self._lbl_aperture.setText("No aperture loaded")
+            self._lbl_aperture.setToolTip("")
+
+        if hasattr(self, "_lbl_output_dir"):
+            out_name = Path(self.output_dir).name or self.output_dir
+            self._lbl_output_dir.setText(f"Output: {out_name}/")
+            self._lbl_output_dir.setToolTip(self.output_dir)
+
         active = self._active_param_path()
         self._btn_edit_param.setEnabled(bool(active and os.path.exists(active)))
         self._refresh_preflight_summary()
@@ -695,7 +1056,7 @@ class MonteCarloPanel(BasePanel):
     # ── Source & Phase Space metadata & Pre-Flight readiness ─────────────
 
     def _inspect_phsp_header(self, phsp_path: str | None = None) -> dict | None:
-        """Parse ``<stem>.header`` if present next to ``phsp_path``."""
+        """Parse ``<stem>.header`` if present next to ``phsp_path`` (mtime-cached)."""
         target = phsp_path if phsp_path is not None else self.phsp_file
         if not target:
             return None
@@ -713,29 +1074,13 @@ class MonteCarloPanel(BasePanel):
             and self._phsp_header_cache[1] == mtime
         ):
             return self._phsp_header_cache[2]
-        try:
-            text = Path(header_path).read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            return None
-
-        info: dict[str, int] = {}
-        m_orig = _PHSP_ORIG_HIST_RE.search(text)
-        if m_orig:
-            info["original_histories"] = int(m_orig.group(1))
-        m_reached = _PHSP_REACHED_HIST_RE.search(text)
-        if m_reached:
-            info["reached_histories"] = int(m_reached.group(1))
-        m_part = _PHSP_PARTICLES_RE.search(text)
-        if m_part:
-            info["scored_particles"] = int(m_part.group(1))
-
-        result = info if info else None
+        result = inspect_phsp_header(target)
         self._phsp_header_cache = (header_path, mtime, result)
         return result
 
     def _inspect_source_metadata(self) -> dict:
         """Read lightweight cached metadata from the active template/parameter file."""
-        empty = {"apertures": [], "histories": None, "threads": None}
+        empty = {"apertures": [], "aperture_rmax_mm": {}, "histories": None, "threads": None}
         source = self._active_param_path()
         if not source or not os.path.isfile(source):
             return empty
@@ -754,14 +1099,7 @@ class MonteCarloPanel(BasePanel):
         except OSError:
             return empty
 
-        apertures = list(dict.fromkeys(_APERTURE_TYPE_RE.findall(text)))
-        hist_vals = [int(v) for v in _HIST_INT_RE.findall(text)]
-        thr_m = _THREADS_INT_RE.search(text)
-        meta = {
-            "apertures": apertures,
-            "histories": sum(hist_vals) if hist_vals else None,
-            "threads": int(thr_m.group(1)) if thr_m else None,
-        }
+        meta = inspect_source_text(text)
         self._source_meta_cache = (source, mtime, meta)
         return meta
 
@@ -776,14 +1114,20 @@ class MonteCarloPanel(BasePanel):
 
         # 1. Executable
         if self.topas_path and os.path.exists(self.topas_path):
-            self._pf_exec.setText(f"✓ {Path(self.topas_path).name}")
-            _set_state_object_name(self._pf_exec, "statusReady")
+            _set_label_state(self._pf_exec, "statusReady")
+            self._pf_exec.set_full_text(
+                f"✓ {Path(self.topas_path).name}",
+                tooltip=f"TOPAS executable: {self.topas_path}",
+            )
         elif self.topas_path:
-            self._pf_exec.setText(f"Missing ({Path(self.topas_path).name})")
-            _set_state_object_name(self._pf_exec, "statusEmpty")
+            _set_label_state(self._pf_exec, "statusEmpty", warn=True)
+            self._pf_exec.set_full_text(
+                f"Missing ({Path(self.topas_path).name})",
+                tooltip=f"Executable not found: {self.topas_path}",
+            )
         else:
-            self._pf_exec.setText("Not configured")
-            _set_state_object_name(self._pf_exec, "statusEmpty")
+            _set_label_state(self._pf_exec, "statusEmpty")
+            self._pf_exec.set_full_text("Not configured", tooltip="Select a TOPAS executable")
 
         # 2. Mode & Source
         phsp_hdr = (
@@ -800,28 +1144,51 @@ class MonteCarloPanel(BasePanel):
                     if phsp_hdr and phsp_hdr.get("original_histories") is not None
                     else ""
                 )
-                self._pf_source.setText(
-                    f"✓ Phase Space · {Path(self.template_file).name} + {Path(self.phsp_file).name}{avail_sfx}"
+                tip_lines = [
+                    f"Mode: Template + Phase Space",
+                    f"Template: {self.template_file}",
+                    f"Phase Space: {self.phsp_file}",
+                ]
+                if phsp_hdr:
+                    if phsp_hdr.get("original_histories") is not None:
+                        tip_lines.append(f"Original histories: {phsp_hdr['original_histories']:,}")
+                    if phsp_hdr.get("scored_particles") is not None:
+                        tip_lines.append(f"Scored particles: {phsp_hdr['scored_particles']:,}")
+                    if phsp_hdr.get("max_kinetic_energy_mev") is not None:
+                        tip_lines.append(
+                            f"Max kinetic energy: {phsp_hdr['max_kinetic_energy_mev']:.2f} MeV"
+                        )
+                _set_label_state(self._pf_source, "statusReady")
+                self._pf_source.set_full_text(
+                    f"✓ Phase Space · {Path(self.template_file).name} + {Path(self.phsp_file).name}{avail_sfx}",
+                    tooltip="\n".join(tip_lines),
                 )
-                _set_state_object_name(self._pf_source, "statusReady")
             elif tpl_ok:
-                self._pf_source.setText(
-                    f"Phase Space · {Path(self.template_file).name} (load .phsp)"
+                _set_label_state(self._pf_source, "statusEmpty")
+                self._pf_source.set_full_text(
+                    f"Phase Space · {Path(self.template_file).name} (load .phsp)",
+                    tooltip=f"Template: {self.template_file}\nLoad a .phsp file to enable runs.",
                 )
-                _set_state_object_name(self._pf_source, "statusEmpty")
             else:
-                self._pf_source.setText("Phase Space · load template and .phsp")
-                _set_state_object_name(self._pf_source, "statusEmpty")
+                _set_label_state(self._pf_source, "statusEmpty")
+                self._pf_source.set_full_text(
+                    "Phase Space · load template and .phsp",
+                    tooltip="Select a TOPAS template and .phsp file.",
+                )
         else:
             prm_ok = bool(self.parameter_file and os.path.exists(self.parameter_file))
             if prm_ok:
-                self._pf_source.setText(
-                    f"✓ Parameter File · {Path(self.parameter_file).name}"
+                _set_label_state(self._pf_source, "statusReady")
+                self._pf_source.set_full_text(
+                    f"✓ Parameter File · {Path(self.parameter_file).name}",
+                    tooltip=f"Mode: Parameter File\nPath: {self.parameter_file}",
                 )
-                _set_state_object_name(self._pf_source, "statusReady")
             else:
-                self._pf_source.setText("Parameter File · none loaded")
-                _set_state_object_name(self._pf_source, "statusEmpty")
+                _set_label_state(self._pf_source, "statusEmpty")
+                self._pf_source.set_full_text(
+                    "Parameter File · none loaded",
+                    tooltip="Load a self-contained TOPAS parameter file (.txt).",
+                )
 
         # 3. CT Volume
         ct = getattr(self.app, "ct_panel", None)
@@ -836,55 +1203,108 @@ class MonteCarloPanel(BasePanel):
             )
             src_dicom = getattr(ct, "dicom_series_path", None)
             has_dicom = bool(src_dicom and os.path.isdir(src_dicom))
+            _set_label_state(self._pf_ct, "statusReady")
             if is_identity and has_dicom:
-                self._pf_ct.setText(f"✓ {Path(src_dicom).name} ({dim_str})")
+                self._pf_ct.set_full_text(
+                    f"✓ {Path(src_dicom).name} ({dim_str})",
+                    tooltip=f"DICOM CT: {src_dicom}\nGrid: {dim_str} (canonical LPS)",
+                )
             elif not is_identity:
-                self._pf_ct.setText(f"✓ {dim_str} (reoriented → DICOM export)")
+                self._pf_ct.set_full_text(
+                    f"✓ {dim_str} (reoriented → DICOM export)",
+                    tooltip=f"Reoriented CT ({dim_str}) — exported as canonical LPS DICOM into {self.output_dir}",
+                )
             else:
-                self._pf_ct.setText(f"✓ {dim_str} (NIfTI → DICOM export)")
-            _set_state_object_name(self._pf_ct, "statusReady")
+                self._pf_ct.set_full_text(
+                    f"✓ {dim_str} (NIfTI → DICOM export)",
+                    tooltip=f"NIfTI CT ({dim_str}) — exported as canonical LPS DICOM into {self.output_dir}",
+                )
         else:
-            self._pf_ct.setText("Template default (no CT loaded)")
-            _set_state_object_name(self._pf_ct, "statusEmpty")
+            _set_label_state(self._pf_ct, "statusEmpty")
+            self._pf_ct.set_full_text(
+                "Template default (no CT loaded)",
+                tooltip="No CT loaded in the CT tab; template Ge/Patient/DicomDirectory will be used.",
+            )
 
         # 4. Aperture
         meta = self._inspect_source_metadata()
         ap_comps = meta["apertures"]
         if self.aperture_file and os.path.exists(self.aperture_file):
             ap_name = Path(self.aperture_file).name
+            ap_info = self._inspect_cached_aperture(self.aperture_file)
+            exceeds, min_rmax, exceeded_comps = self._aperture_rmax_conflict(ap_info, meta)
+            dims_sfx = (
+                f" ({ap_info['unique_points']} pts · {ap_info['width_mm']:.1f} × {ap_info['height_mm']:.1f} mm)"
+                if ap_info
+                else ""
+            )
             active = self._active_param_path()
             if active and os.path.exists(active) and not ap_comps:
-                self._pf_aperture.setText(f"{ap_name} (no TsAperture in template)")
-                _set_state_object_name(self._pf_aperture, "statusEmpty")
-            elif len(ap_comps) == 1:
-                self._pf_aperture.setText(f"✓ {ap_name} → {ap_comps[0]}")
-                _set_state_object_name(self._pf_aperture, "statusReady")
-            elif len(ap_comps) > 1:
-                self._pf_aperture.setText(
-                    f"✓ {ap_name} → {len(ap_comps)} TsAperture"
+                _set_label_state(self._pf_aperture, "statusEmpty", warn=True)
+                self._pf_aperture.set_full_text(
+                    f"⚠ {ap_name} (no TsAperture in template)",
+                    tooltip=f"{self.aperture_file}\nActive template contains no TsAperture component.",
                 )
-                _set_state_object_name(self._pf_aperture, "statusReady")
+            elif exceeds and ap_info and min_rmax is not None:
+                _set_label_state(self._pf_aperture, "statusEmpty", warn=True)
+                self._pf_aperture.set_full_text(
+                    f"⚠ {ap_name} (r={ap_info['max_radius_mm']:.1f} ≥ RMax {min_rmax:g} mm)",
+                    tooltip=(
+                        f"Aperture: {self.aperture_file}\n"
+                        f"Span: {ap_info['width_mm']:.2f} × {ap_info['height_mm']:.2f} mm ({ap_info['unique_points']} pts)\n"
+                        f"Max radius {ap_info['max_radius_mm']:.2f} mm ≥ RMax {min_rmax:g} mm "
+                        f"on {', '.join(exceeded_comps)} — aperture extends to outer collimator rim!"
+                    ),
+                )
+            elif len(ap_comps) == 1:
+                _set_label_state(self._pf_aperture, "statusReady")
+                self._pf_aperture.set_full_text(
+                    f"✓ {ap_name}{dims_sfx} → {ap_comps[0]}",
+                    tooltip=f"Aperture: {self.aperture_file}\nTarget component: {ap_comps[0]}",
+                )
+            elif len(ap_comps) > 1:
+                _set_label_state(self._pf_aperture, "statusReady")
+                self._pf_aperture.set_full_text(
+                    f"✓ {ap_name}{dims_sfx}",
+                    tooltip=(
+                        f"Aperture: {self.aperture_file}\n"
+                        f"Injected into {len(ap_comps)} TsAperture components: {', '.join(ap_comps)}"
+                    ),
+                )
             else:
-                self._pf_aperture.setText(f"✓ {ap_name}")
-                _set_state_object_name(self._pf_aperture, "statusReady")
+                _set_label_state(self._pf_aperture, "statusReady")
+                self._pf_aperture.set_full_text(
+                    f"✓ {ap_name}{dims_sfx}",
+                    tooltip=f"Aperture: {self.aperture_file}",
+                )
         elif ap_comps:
-            self._pf_aperture.setText(
-                f"Template default ({len(ap_comps)} TsAperture)"
+            _set_label_state(self._pf_aperture, "statusEmpty")
+            self._pf_aperture.set_full_text(
+                f"Template default ({len(ap_comps)} TsAperture)",
+                tooltip=f"Using template aperture InputFile on: {', '.join(ap_comps)}",
             )
-            _set_state_object_name(self._pf_aperture, "statusEmpty")
         else:
-            self._pf_aperture.setText("None loaded")
-            _set_state_object_name(self._pf_aperture, "statusEmpty")
+            _set_label_state(self._pf_aperture, "statusEmpty")
+            self._pf_aperture.set_full_text("None loaded", tooltip="No custom aperture (.ap) loaded.")
 
         # 5. CAX Alignment
         if self._apply_position_requested():
             dx = self._trans_x_spin.value()
             dy = self._trans_y_spin.value()
-            self._pf_cax.setText(f"✓ Override ({dx:+.3f}, {dy:+.3f}) cm")
-            _set_state_object_name(self._pf_cax, "statusReady")
+            _set_label_state(self._pf_cax, "statusReady")
+            self._pf_cax.set_full_text(
+                f"✓ Override ({dx:+.3f}, {dy:+.3f}) cm",
+                tooltip=(
+                    f"Ge/Patient/TransX = {dx:+.4f} cm ({dx * 10.0:+.2f} mm)\n"
+                    f"Ge/Patient/TransY = {dy:+.4f} cm ({dy * 10.0:+.2f} mm)"
+                ),
+            )
         else:
-            self._pf_cax.setText("Template position")
-            _set_state_object_name(self._pf_cax, "statusEmpty")
+            _set_label_state(self._pf_cax, "statusEmpty")
+            self._pf_cax.set_full_text(
+                "Template position",
+                tooltip="Using Ge/Patient/TransX,Y from template (click Sync from Target (PTV) to align CAX).",
+            )
 
         # 6. Histories / Threads
         if self.beam_source_mode == "phsp":
@@ -916,16 +1336,75 @@ class MonteCarloPanel(BasePanel):
             thr_part = f"{self.num_threads} threads"
 
         active_ok = bool(self._active_param_path() and os.path.exists(self._active_param_path()))
-        self._pf_runtime.setText(f"{hist_part} · {thr_part}")
-        _set_state_object_name(
+        _set_label_state(
             self._pf_runtime,
             "statusReady" if active_ok else "statusEmpty",
         )
+        self._pf_runtime.set_full_text(
+            f"{hist_part} · {thr_part}",
+            tooltip=f"{hist_part}\n{thr_part}\nOutput folder: {self.output_dir}",
+        )
 
-    # ── File selection slots ─────────────────────────────────────────────
+    # ── Setters & File selection slots ───────────────────────────────────
+
+    def set_parameter_file(self, path: str, save: bool = True) -> None:
+        self.parameter_file = path or ""
+        self._cfg["parameter_file"] = self.parameter_file
+        if save:
+            self._save_cfg()
+        self._update_labels()
+        self._refresh_run_state()
+
+    def set_template_file(self, path: str, save: bool = True) -> None:
+        self.template_file = path or ""
+        self._cfg["template_file"] = self.template_file
+        if save:
+            self._save_cfg()
+        self._update_labels()
+        self._refresh_run_state()
+
+    def set_output_dir(self, path: str, save: bool = True) -> None:
+        raw = path.strip() if path else ""
+        resolved = (
+            os.path.abspath(os.path.expanduser(raw))
+            if raw
+            else str(self._DEFAULT_OUTPUT_DIR)
+        )
+        self.output_dir = resolved
+        self._cfg["output_dir"] = self.output_dir
+        if save:
+            self._save_cfg()
+        self._update_labels()
+        self._refresh_run_state()
+
+    def set_auto_load_dose(self, enabled: bool, save: bool = True) -> None:
+        self._auto_load_dose = bool(enabled)
+        self._cfg["auto_load_dose"] = self._auto_load_dose
+        for attr in ("_auto_load_dose_cb", "_result_auto_load_cb"):
+            cb = getattr(self, attr, None)
+            if cb is not None and cb.isChecked() != self._auto_load_dose:
+                cb.blockSignals(True)
+                cb.setChecked(self._auto_load_dose)
+                cb.blockSignals(False)
+        if save:
+            self._save_cfg()
+
+    def _on_auto_load_dose_toggled(self, checked: bool) -> None:
+        self.set_auto_load_dose(checked, save=True)
+
+    def _default_data_start_dir(self, subdir: str = "") -> str:
+        if subdir:
+            cand = self._PROJECT_ROOT / "data" / subdir
+            if cand.is_dir():
+                return str(cand)
+        data_dir = self._PROJECT_ROOT / "data"
+        if data_dir.is_dir():
+            return str(data_dir)
+        return str(self._PROJECT_ROOT)
 
     def _on_select_topas(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Select TOPAS Executable")
+        start = os.path.dirname(self.topas_path) if self.topas_path else ""
+        path, _ = QFileDialog.getOpenFileName(self, "Select TOPAS Executable", start)
         if path:
             self.topas_path = path
             self._cfg["topas_path"] = path
@@ -935,7 +1414,11 @@ class MonteCarloPanel(BasePanel):
             self._show_status(f"TOPAS executable set: {Path(path).name}")
 
     def _on_select_param(self):
-        start = os.path.dirname(self.parameter_file) if self.parameter_file else ""
+        start = (
+            os.path.dirname(self.parameter_file)
+            if self.parameter_file and os.path.isdir(os.path.dirname(self.parameter_file))
+            else self._default_data_start_dir()
+        )
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Select TOPAS Parameter File",
@@ -943,12 +1426,49 @@ class MonteCarloPanel(BasePanel):
             "TOPAS files (*.txt);;All files (*)",
         )
         if path:
-            self.parameter_file = path
-            self._cfg["parameter_file"] = path
-            self._save_cfg()
-            self._update_labels()
-            self._refresh_run_state()
+            self.set_parameter_file(path, save=True)
             self._show_status(f"Selected TOPAS parameter file: {Path(path).name}")
+
+    def _on_use_default_template(self):
+        if not self._DEFAULT_TEMPLATE.exists():
+            QMessageBox.warning(
+                self,
+                "Default Template Missing",
+                f"Default template not found:\n{self._DEFAULT_TEMPLATE}",
+            )
+            return
+        self.set_template_file(str(self._DEFAULT_TEMPLATE), save=True)
+        self._show_status(
+            f"Restored default phase-space template: {self._DEFAULT_TEMPLATE.name}"
+        )
+
+    def _on_select_output_dir(self):
+        start = (
+            self.output_dir
+            if self.output_dir and os.path.isdir(self.output_dir)
+            else str(self._PROJECT_ROOT)
+        )
+        folder = QFileDialog.getExistingDirectory(
+            self, "Select Simulation Output Folder", start
+        )
+        if folder:
+            self.set_output_dir(folder, save=True)
+            self._show_status(f"Monte Carlo output folder: {Path(folder).name}")
+
+    def _on_open_output_dir(self):
+        target = self.output_dir or str(self._DEFAULT_OUTPUT_DIR)
+        try:
+            Path(target).mkdir(parents=True, exist_ok=True)
+            if sys.platform == "darwin":
+                subprocess.Popen(["open", target])
+            elif os.name == "nt":
+                os.startfile(target)
+            else:
+                subprocess.Popen(["xdg-open", target])
+        except OSError as err:
+            QMessageBox.critical(
+                self, "Open Folder Failed", f"Could not open output folder:\n{err}"
+            )
 
     def _on_edit_param(self):
         target = self._active_param_path()
@@ -969,10 +1489,15 @@ class MonteCarloPanel(BasePanel):
             QMessageBox.critical(self, "Open Failed", f"Could not open file:\n{err}")
 
     def _on_load_ec(self):
+        start = (
+            os.path.dirname(self.aperture_file)
+            if self.aperture_file and os.path.isdir(os.path.dirname(self.aperture_file))
+            else self._aperture_library_dir()
+        )
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Select TOPAS Aperture",
-            "",
+            start,
             "TOPAS aperture files (*.ap);;Text files (*.txt);;All files (*)",
         )
         if path:
@@ -1177,7 +1702,11 @@ class MonteCarloPanel(BasePanel):
         self._refresh_run_state()
 
     def _on_select_phsp(self):
-        start = os.path.dirname(self.phsp_file) if self.phsp_file else ""
+        start = (
+            os.path.dirname(self.phsp_file)
+            if self.phsp_file and os.path.isdir(os.path.dirname(self.phsp_file))
+            else self._default_data_start_dir()
+        )
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Select Phase Space File",
@@ -1189,11 +1718,11 @@ class MonteCarloPanel(BasePanel):
             self._show_status(f"Selected phase space file: {Path(path).name}")
 
     def _on_select_template(self):
-        if self.template_file:
-            start = os.path.dirname(self.template_file)
-        else:
-            default_dir = self._PROJECT_ROOT / "data" / "topas_templates"
-            start = str(default_dir) if default_dir.is_dir() else ""
+        start = (
+            os.path.dirname(self.template_file)
+            if self.template_file and os.path.isdir(os.path.dirname(self.template_file))
+            else self._default_data_start_dir("topas_templates")
+        )
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Select TOPAS Template",
@@ -1201,12 +1730,63 @@ class MonteCarloPanel(BasePanel):
             "TOPAS files (*.txt);;All files (*)",
         )
         if path:
-            self.template_file = path
-            self._cfg["template_file"] = path
-            self._save_cfg()
-            self._update_labels()
-            self._refresh_run_state()
+            self.set_template_file(path, save=True)
             self._show_status(f"Selected TOPAS template: {Path(path).name}")
+
+    def apply_cax_shift_mm(
+        self,
+        dx_mm: float,
+        dy_mm: float,
+        expand: bool = True,
+    ) -> None:
+        """Apply ``(dx_mm, dy_mm)`` patient shift in cm and refresh Pre-Flight Summary."""
+        if expand and hasattr(self, "_pos_section_body"):
+            self._pos_section_body._section_btn.setChecked(True)
+        self._apply_pos_cb.setChecked(True)
+        self._trans_x_spin.setValue(float(dx_mm) / 10.0)
+        self._trans_y_spin.setValue(float(dy_mm) / 10.0)
+        self._refresh_position_state()
+
+    def sync_cax_from_ptv(self, silent: bool = False) -> bool:
+        """Pull the active CT ``Target (PTV)`` BEV CAX shift into ``TransX,Y`` (cm)."""
+        ct = getattr(self.app, "ct_panel", None)
+        if ct is None or getattr(ct, "image", None) is None:
+            if not silent:
+                QMessageBox.information(
+                    self,
+                    "No CT Loaded",
+                    "Load a CT volume in the CT tab first.",
+                )
+            return False
+
+        ptv = getattr(ct, "ptv_name", None)
+        structures = getattr(ct, "structures", None) or {}
+        if not ptv or ptv not in structures:
+            if not silent:
+                QMessageBox.information(
+                    self,
+                    "No Target (PTV)",
+                    "Select a Target (PTV) in the CT tab (Structures → PTV) first.",
+                )
+            return False
+
+        shift = compute_ptv_cax_shift_mm(ct, ptv)
+        if shift is None:
+            if not silent:
+                QMessageBox.warning(
+                    self,
+                    "No Contour Data",
+                    f"Target (PTV) '{ptv}' contains no usable contour points.",
+                )
+            return False
+
+        dx_mm, dy_mm = shift
+        self.apply_cax_shift_mm(dx_mm, dy_mm, expand=True)
+        self._show_status(
+            f"Synced CAX from {ptv}: TransX = {self._trans_x_spin.value():+.3f} cm, "
+            f"TransY = {self._trans_y_spin.value():+.3f} cm"
+        )
+        return True
 
     def _on_trans_changed(self):
         self._cfg["trans_x"] = self._trans_x_spin.value()
@@ -1240,7 +1820,7 @@ class MonteCarloPanel(BasePanel):
     def _refresh_run_state(self):
         if not hasattr(self, "_btn_run"):
             return
-        running = self.topas_process is not None and self.topas_process.poll() is None
+        running = self.is_running()
         target = self._active_param_path()
         ready = bool(target and os.path.exists(target))
         if self.beam_source_mode == "phsp":
@@ -1252,6 +1832,7 @@ class MonteCarloPanel(BasePanel):
             self._btn_inspect_run.setEnabled(ready)
 
         if hasattr(self, "_lbl_run_state"):
+            out_name = Path(self.output_dir).name or self.output_dir
             if running:
                 msg = "Simulation running…"
             elif not target or not os.path.exists(target):
@@ -1260,25 +1841,33 @@ class MonteCarloPanel(BasePanel):
                 self.phsp_file and os.path.exists(self.phsp_file)
             ):
                 msg = "Load a phase space file (.phsp)."
+            elif not (self.topas_path and os.path.exists(self.topas_path)):
+                msg = "Select a TOPAS executable above."
             else:
-                msg = f"Ready — run file written next to {Path(target).name}."
+                msg = f"Ready — output saved in {out_name}/."
             self._lbl_run_state.setText(msg)
+            self._lbl_run_state.setToolTip(self.output_dir)
+
         self._refresh_preflight_summary()
+        self._notify_workflow_status()
 
     # ── Aperture hand-off & validation ───────────────────────────────────
 
-    def set_aperture_file(self, path: str, silent: bool = False):
-        """Register and validate a .ap file without modifying the source template."""
+    def set_aperture_file(self, path: str, silent: bool = False, save: bool = True):
+        """Register and validate a ``.ap`` file without modifying the source template."""
         self.aperture_file = path
         self._cfg["aperture_file"] = path
-        self._save_cfg()
+        if save:
+            self._save_cfg()
         self.aperture_sent = True
-        self._update_labels()
+        if hasattr(self, "_aperture_section_body"):
+            self._aperture_section_body._section_btn.setChecked(True)
 
         try:
-            _, radius_cm = self._validate_aperture(path)
-            self.aperture_radius_cm = radius_cm
+            ap_info = inspect_ap_file(path)
+            self.aperture_radius_cm = float(ap_info["radius_cm"])
         except (ValueError, OSError) as exc:
+            self._update_labels()
             self._notify(
                 "Invalid Aperture",
                 f"Aperture file appears invalid:\n{exc}",
@@ -1286,14 +1875,29 @@ class MonteCarloPanel(BasePanel):
                 "critical",
             )
         else:
-            self._notify(
-                "Aperture Loaded",
-                f"'{Path(path).name}' ready — injected when previewing or running.",
-                silent,
+            self._update_labels()
+            meta = self._inspect_source_metadata()
+            exceeds, min_rmax, exceeded_comps = self._aperture_rmax_conflict(ap_info, meta)
+            dims_desc = (
+                f"{ap_info['unique_points']} pts, "
+                f"{ap_info['width_mm']:.1f} × {ap_info['height_mm']:.1f} mm"
             )
+            if exceeds and min_rmax is not None:
+                self._notify(
+                    "Aperture Exceeds RMax",
+                    f"'{Path(path).name}' ({dims_desc}) has max radius "
+                    f"{ap_info['max_radius_mm']:.1f} mm ≥ RMax {min_rmax:g} mm on "
+                    f"{', '.join(exceeded_comps)}.",
+                    silent,
+                    "warning",
+                )
+            else:
+                self._notify(
+                    "Aperture Loaded",
+                    f"'{Path(path).name}' ({dims_desc}) ready — injected when previewing or running.",
+                    silent,
+                )
         self._refresh_run_state()
-        if hasattr(self.app, "update_workflow_status"):
-            self.app.update_workflow_status()
 
     def _notify(self, title: str, message: str, silent: bool, level: str = "info"):
         if silent:
@@ -1309,34 +1913,7 @@ class MonteCarloPanel(BasePanel):
 
     @staticmethod
     def _validate_aperture(path: str):
-        with open(path, encoding="utf-8") as f:
-            first = f.readline()
-            if not first:
-                raise ValueError("File is empty")
-            try:
-                count = int(first.strip())
-            except ValueError as exc:
-                raise ValueError("First line must be the number of points") from exc
-            read, max_r = 0, 0.0
-            while read < count:
-                line = f.readline()
-                if not line:
-                    raise ValueError("File ended before all points were read")
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                parts = [p.strip() for p in stripped.split(",")]
-                if len(parts) != 2:
-                    raise ValueError(f"Invalid coordinate on line {read + 2}: {stripped}")
-                try:
-                    x, y = float(parts[0]), float(parts[1])
-                except ValueError as exc:
-                    raise ValueError(f"Non-numeric coordinate on line {read + 2}") from exc
-                max_r = max(max_r, math.hypot(x, y))
-                read += 1
-        if count <= 0:
-            raise ValueError("Aperture must have at least one point")
-        return count, max_r / 10.0 if max_r > 0 else 1.0
+        return validate_aperture(path)
 
     # ── Run-file composition ─────────────────────────────────────────────
 
@@ -1350,14 +1927,7 @@ class MonteCarloPanel(BasePanel):
 
     @staticmethod
     def _replace_source_histories(content: str, count: int) -> str:
-        """Set every ``So/<Source>/NumberOfHistoriesInRun`` line to ``count``."""
-        if _HIST_LINE_RE.search(content):
-            return _HIST_LINE_RE.sub(rf"\1 = {int(count)}", content)
-        src_m = _SOURCE_TYPE_RE.search(content)
-        src_name = src_m.group(1) if src_m else "PhaseSpaceSource"
-        return _set_topas(
-            content, f"i:So/{src_name}/NumberOfHistoriesInRun", str(int(count))
-        )
+        return replace_source_histories(content, count)
 
     def _compose_topas_text(
         self, preview: bool = False, dry_run: bool = False
@@ -1449,7 +2019,7 @@ class MonteCarloPanel(BasePanel):
             log(f"  [Threads] Ts/NumberOfThreads = {thr_desc}\n")
 
         if self.aperture_file and os.path.exists(self.aperture_file):
-            names = list(dict.fromkeys(_APERTURE_TYPE_RE.findall(content)))
+            names = find_aperture_components(content)
             if names:
                 ap = os.path.abspath(self.aperture_file).replace("\\", "/")
                 for name in names:
@@ -1460,6 +2030,15 @@ class MonteCarloPanel(BasePanel):
                 log(
                     f"  [Aperture] {Path(self.aperture_file).name} → {', '.join(names)}\n"
                 )
+                ap_info = self._inspect_cached_aperture(self.aperture_file)
+                rmax_map = inspect_aperture_rmax_mm(content, names)
+                if ap_info and rmax_map:
+                    min_rmax = min(rmax_map.values())
+                    if ap_info["max_radius_mm"] >= min_rmax:
+                        log(
+                            f"  [Aperture warning] max radius {ap_info['max_radius_mm']:.1f} mm "
+                            f"≥ RMax {min_rmax:g} mm\n"
+                        )
             else:
                 log("  [Aperture] no TsAperture component in template — skipped.\n")
 
@@ -1474,11 +2053,29 @@ class MonteCarloPanel(BasePanel):
         else:
             log("  [Patient position] using template defaults\n")
 
-        content = self._apply_dicom_directory(
-            content, os.path.dirname(source), dry_run=dry_run
+        # Resolve template-relative includeFile / InputFile / DicomDirectory paths
+        # before writing into self.output_dir so data/topas_templates/ stays untouched.
+        source_dir = os.path.dirname(os.path.abspath(source))
+        content = resolve_template_relative_paths(
+            content,
+            source_dir,
+            extra_dirs=(str(self._PROJECT_ROOT / "data"), str(self._PROJECT_ROOT)),
         )
+
+        out_dir = self.output_dir or str(self._DEFAULT_OUTPUT_DIR)
+        content = self._apply_dicom_directory(content, out_dir, dry_run=dry_run)
         if content is None:
             return None
+
+        ct = getattr(self.app, "ct_panel", None)
+        ct_img = getattr(ct, "image", None) if ct is not None else None
+        if ct_img is not None:
+            content, clamped_notes = clamp_show_specific_slices(
+                content, ct_img.GetDimensions()
+            )
+            for note in clamped_notes:
+                log(f"  [CT slice clamp] {note}\n")
+
         return (
             self._apply_preview_settings(content)
             if preview
@@ -1487,8 +2084,10 @@ class MonteCarloPanel(BasePanel):
 
     def _write_generated(self, content: str, suffix: str) -> Path | None:
         source = Path(self._active_param_path())
-        out = source.with_name(f"{source.stem}{suffix}")
+        out_dir = Path(self.output_dir) if self.output_dir else self._DEFAULT_OUTPUT_DIR
         try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out = out_dir / f"{source.stem}{suffix}"
             out.write_text(content, encoding="utf-8")
         except OSError as exc:
             QMessageBox.critical(
@@ -1570,6 +2169,7 @@ class MonteCarloPanel(BasePanel):
             reason = "reoriented" if not is_identity else "NIfTI"
             if not dry_run:
                 try:
+                    Path(dicom_dir).parent.mkdir(parents=True, exist_ok=True)
                     log(f"  [CT] exporting {reason} CT as DICOM → {dicom_dir}/\n")
                     from utils import save_dicom
 
@@ -1612,7 +2212,7 @@ class MonteCarloPanel(BasePanel):
 
         top_row = QHBoxLayout()
         src_lbl = _muted(
-            f"Source template: {Path(source).name} (read-only — never modified)"
+            f"Source template: {Path(source).name} (read-only — generated in {Path(self.output_dir).name}/)"
             if source
             else "Composed TOPAS file"
         )
@@ -1747,20 +2347,12 @@ class MonteCarloPanel(BasePanel):
         return True
 
     def _extract_total_histories(self, content: str) -> int | None:
-        m_mult = re.search(
-            r"^[ \t]*ic?:[ \t]*So/[^\s=/]+/PhaseSpaceMultipleUse[ \t]*=[ \t]*(\d+)",
-            content,
-            re.MULTILINE,
+        hdr = (
+            self._inspect_phsp_header(self.phsp_file)
+            if self.beam_source_mode == "phsp"
+            else None
         )
-        if m_mult and int(m_mult.group(1)) > 0 and self.beam_source_mode == "phsp":
-            hdr = self._inspect_phsp_header(self.phsp_file)
-            if hdr:
-                per_cycle = hdr.get("reached_histories") or hdr.get("original_histories")
-                if per_cycle and per_cycle > 0:
-                    return int(m_mult.group(1)) * int(per_cycle)
-        vals = [int(v) for v in _HIST_INT_RE.findall(content)]
-        total = sum(vals)
-        return total if total > 0 else None
+        return extract_total_histories(content, self.beam_source_mode, hdr)
 
     def _set_run_badge(self, status: str):
         self._run_status = status
@@ -1791,11 +2383,35 @@ class MonteCarloPanel(BasePanel):
             self._lbl_state_badge.setStyleSheet("")
             _set_state_object_name(self._lbl_state_badge, "stepPending")
 
+    def _sample_throughput_rate(self, now_mono: float, elapsed_s: float) -> float | None:
+        if self._current_history <= 0 or elapsed_s < 0.5:
+            return None
+        avg_rate = self._current_history / elapsed_s
+        if self._last_rate_sample is None:
+            self._last_rate_sample = (now_mono, self._current_history)
+            self._smoothed_rate_hps = avg_rate
+            return self._smoothed_rate_hps
+
+        prev_mono, prev_hist = self._last_rate_sample
+        dt = now_mono - prev_mono
+        dh = self._current_history - prev_hist
+        if dt >= 0.25 and dh > 0:
+            inst_rate = dh / dt
+            base = self._smoothed_rate_hps if self._smoothed_rate_hps is not None else avg_rate
+            self._smoothed_rate_hps = 0.65 * base + 0.35 * inst_rate
+            self._last_rate_sample = (now_mono, self._current_history)
+        elif self._smoothed_rate_hps is None:
+            self._smoothed_rate_hps = avg_rate
+        else:
+            self._smoothed_rate_hps = 0.8 * self._smoothed_rate_hps + 0.2 * avg_rate
+        return self._smoothed_rate_hps
+
     def _update_progress_widgets(self):
         if not hasattr(self, "_progress_bar"):
             return
+        now_mono = time.monotonic()
         elapsed_s = (
-            time.monotonic() - self._sim_start_mono
+            now_mono - self._sim_start_mono
             if self._sim_start_mono is not None
             else 0.0
         )
@@ -1804,6 +2420,10 @@ class MonteCarloPanel(BasePanel):
 
         if self._run_status == "Running":
             total = self._target_histories
+            rate = self._sample_throughput_rate(now_mono, elapsed_s)
+            rate_sfx = format_throughput_eta(
+                self._current_history, total, elapsed_s, rate_hps=rate
+            )
             if total and total > 0 and (self._current_history > 0 or self._saw_history_line):
                 permille = min(1000, int(round(1000.0 * self._current_history / total)))
                 pct = min(100.0, 100.0 * self._current_history / total)
@@ -1812,7 +2432,7 @@ class MonteCarloPanel(BasePanel):
                 self._progress_bar.setTextVisible(True)
                 self._progress_bar.setFormat(f"{pct:.0f}%")
                 self._lbl_progress_meta.setText(
-                    f"{run_prefix}Elapsed {el_txt} · {self._current_history:,} / {total:,} histories"
+                    f"{run_prefix}Elapsed {el_txt} · {self._current_history:,} / {total:,} histories{rate_sfx}"
                 )
             elif total and total > 0:
                 self._progress_bar.setRange(0, 0)
@@ -1824,7 +2444,7 @@ class MonteCarloPanel(BasePanel):
                 self._progress_bar.setRange(0, 0)
                 self._progress_bar.setTextVisible(False)
                 hist_sfx = (
-                    f" · {self._current_history:,} histories"
+                    f" · {self._current_history:,} histories{rate_sfx}"
                     if self._current_history > 0 or self._saw_history_line
                     else ""
                 )
@@ -1859,7 +2479,7 @@ class MonteCarloPanel(BasePanel):
     def _on_run_mc(self):
         if not self._require_topas_executable():
             return
-        if self.topas_process and self.topas_process.poll() is None:
+        if self.is_running():
             QMessageBox.warning(
                 self, "Already Running", "A TOPAS simulation is already running."
             )
@@ -1891,6 +2511,8 @@ class MonteCarloPanel(BasePanel):
         self._current_history = 0
         self._saw_history_line = False
         self._current_run = None
+        self._smoothed_rate_hps = None
+        self._last_rate_sample = None
 
         try:
             proc = subprocess.Popen(
@@ -1967,7 +2589,7 @@ class MonteCarloPanel(BasePanel):
         )
 
     def _on_stop_mc(self):
-        if self.topas_process and self.topas_process.poll() is None:
+        if self.is_running():
             self.topas_process.kill()
             self._console_sig.emit("\n--- Simulation Stopped by User ---\n")
 
@@ -2051,6 +2673,8 @@ class MonteCarloPanel(BasePanel):
         )
         el_txt = _format_elapsed(elapsed_s)
         self._sim_start_mono = None
+        self._smoothed_rate_hps = None
+        self._last_rate_sample = None
 
         self._refresh_run_state()
         self._cleanup_phsp_temp()
@@ -2064,7 +2688,12 @@ class MonteCarloPanel(BasePanel):
             self._progress_bar.setTextVisible(True)
             self._progress_bar.setFormat("100%")
             hist_done = self._current_history or self._target_histories or 0
-            hist_sfx = f" · {hist_done:,} histories" if hist_done > 0 else ""
+            rate_sfx = (
+                f" ({hist_done / elapsed_s:,.0f}/s)"
+                if hist_done > 0 and elapsed_s >= 0.5
+                else ""
+            )
+            hist_sfx = f" · {hist_done:,} histories{rate_sfx}" if hist_done > 0 else ""
             self._lbl_progress_meta.setText(f"Completed in {el_txt}{hist_sfx}")
             self._console_sig.emit("\n--- Simulation Completed Successfully ---\n")
             self._offer_dose_feedback()
@@ -2084,10 +2713,67 @@ class MonteCarloPanel(BasePanel):
             self._lbl_progress_meta.setText(f"Failed (exit {rc}) · {el_txt}")
             self._console_sig.emit(f"\n--- Simulation Failed (exit {rc}) ---\n")
 
-    # ── Dose output loading ──────────────────────────────────────────────
+    # ── Dose output inspection & TPS handoff ─────────────────────────────
+
+    def _update_last_dose_banner(self, dose_path: str) -> dict | None:
+        """Inspect ``dose_path``, populate ``_result_bar``, and show it."""
+        self.last_dose_output = str(dose_path)
+        summary = inspect_dicom_dose(dose_path)
+        self.last_dose_summary = summary
+
+        if not hasattr(self, "_result_bar"):
+            return summary
+
+        fname = Path(dose_path).name
+        if summary is not None:
+            nx, ny, nz = summary["grid_dims"]
+            nz_vox = summary["nonzero_voxels"]
+            max_str = format_dose_stat(summary["max_gy"], 3)
+            mean_str = format_dose_stat(summary["mean_nonzero_gy"], 3)
+            _set_label_state(
+                self._lbl_result_summary,
+                "statusReady" if nz_vox > 0 else "statusEmpty",
+                warn=(nz_vox == 0),
+            )
+            label_txt = (
+                f"✓ {fname} · {nx}×{ny}×{nz} · {nz_vox:,} scored voxels · Peak {max_str} Gy"
+                if nz_vox > 0
+                else f"⚠ {fname} · {nx}×{ny}×{nz} · 0 non-zero voxels"
+            )
+            tip_txt = (
+                f"Dose file: {dose_path}\n"
+                f"Grid: {nx} × {ny} × {nz} ({summary['total_voxels']:,} voxels)\n"
+                f"Non-zero voxels: {nz_vox:,}\n"
+                f"Peak raw dose: {max_str} Gy · Mean non-zero: {mean_str} Gy"
+            )
+            self._lbl_result_summary.set_full_text(label_txt, tooltip=tip_txt)
+        else:
+            _set_label_state(self._lbl_result_summary, "statusReady")
+            self._lbl_result_summary.set_full_text(
+                f"✓ {fname} · Ready to load",
+                tooltip=f"Dose file: {dose_path}",
+            )
+
+        self._result_bar.setVisible(True)
+        return summary
+
+    def _on_load_last_dose(self):
+        if not self.last_dose_output or not os.path.exists(self.last_dose_output):
+            QMessageBox.warning(
+                self,
+                "Dose File Missing",
+                "No simulated RT Dose file is available. Run a simulation or click Load Dose Output…",
+            )
+            return
+        self._load_dose_into_tps(self.last_dose_output)
 
     def _load_dose_into_tps(self, dose_path: str) -> bool:
-        ct = self.app.ct_panel
+        ct = getattr(self.app, "ct_panel", None)
+        if ct is None or getattr(ct, "image", None) is None:
+            QMessageBox.warning(self, "No CT Loaded", "Load a CT volume first.")
+            return False
+
+        self._update_last_dose_banner(dose_path)
         self.app.navigate_to("ct")
         try:
             ct._on_load_rtdose_path(dose_path)
@@ -2104,14 +2790,45 @@ class MonteCarloPanel(BasePanel):
             pass
         ct.open_section("dose")
 
+        if hasattr(ct, "_refresh_rcf_gamma_window"):
+            try:
+                ct._refresh_rcf_gamma_window()
+            except Exception:
+                pass
+
         if hasattr(self.app, "home_panel"):
             self.app.home_panel.refresh_status()
         if hasattr(self.app, "update_workflow_status"):
             self.app.update_workflow_status()
-        self._show_status(
-            "RT Dose loaded into CT and DVH — normalize in Dose, then review DVH",
-            8000,
-        )
+
+        is_norm = bool(hasattr(ct, "_is_dose_normalized") and ct._is_dose_normalized())
+        if is_norm:
+            rx = (
+                float(ct.prescription_dose_spin.value())
+                if hasattr(ct, "prescription_dose_spin")
+                else float(getattr(ct, "prescription_dose", 0.0))
+            )
+            tgt = (
+                float(ct.ref_target_spin.value())
+                if hasattr(ct, "ref_target_spin")
+                else float(getattr(ct, "ref_target_pct", 100.0))
+            )
+            status_msg = (
+                f"RT Dose loaded into CT and DVH — auto-normalized to Rx ({rx:g} Gy at {tgt:g}%)"
+            )
+        else:
+            max_d = getattr(ct, "_max_dose", None)
+            raw_sfx = (
+                f" (peak {format_dose_stat(max_d, 3)} Gy)"
+                if max_d is not None and getattr(ct, "dose_image", None) is not None
+                else ""
+            )
+            status_msg = (
+                f"RT Dose loaded into CT and DVH — displaying raw Gy{raw_sfx}; normalize in Dose if needed"
+            )
+
+        self._console_sig.emit(f"[Dose Handoff] {status_msg}\n")
+        self._show_status(status_msg, 8000)
         return True
 
     def _on_load_dose_output(self):
@@ -2123,6 +2840,7 @@ class MonteCarloPanel(BasePanel):
         start_dir = ""
         for candidate in (
             self._run_dir or "",
+            self.output_dir or "",
             os.path.dirname(self._active_param_path() or ""),
             str(self._PROJECT_ROOT / "data"),
         ):
@@ -2140,7 +2858,7 @@ class MonteCarloPanel(BasePanel):
             self._load_dose_into_tps(path)
 
     def _offer_dose_feedback(self):
-        """Locate the simulated DICOM dose output and load it into the CT & DVH tabs."""
+        """Locate the simulated DICOM dose output, update result bar, and load into TPS."""
         run_dir = getattr(self, "_run_dir", None)
         ts = getattr(self, "_last_output_ts", None)
         if not run_dir or not os.path.isdir(run_dir):
@@ -2168,6 +2886,22 @@ class MonteCarloPanel(BasePanel):
             return
 
         dose_path = candidates[0]
+        self._update_last_dose_banner(dose_path)
+
+        if self.auto_load_dose:
+            ct = getattr(self.app, "ct_panel", None)
+            if ct is not None and getattr(ct, "image", None) is not None:
+                self._console_sig.emit(
+                    f"Auto-loading simulated RT Dose: {Path(dose_path).name}\n"
+                )
+                self._load_dose_into_tps(dose_path)
+            else:
+                self._console_sig.emit(
+                    f"Dose output ready: {dose_path}\n"
+                    "(Load a CT volume, then click Load into CT & DVH.)\n"
+                )
+            return
+
         reply = QMessageBox.question(
             self,
             "Simulation Complete",
@@ -2179,7 +2913,7 @@ class MonteCarloPanel(BasePanel):
         if reply != QMessageBox.Yes:
             self._console_sig.emit(
                 f"Dose output ready: {dose_path}\n"
-                "(Load later via Load Dose Output… or CT → Data → Load RT Dose…)\n"
+                "(Load later via Load into CT & DVH, Load Dose Output…, or CT → Data → Load RT Dose…)\n"
             )
             return
 

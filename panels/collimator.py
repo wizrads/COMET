@@ -1055,6 +1055,73 @@ def apply_margin_and_simplify(points, margin_mm, method, tolerance, use_convex_h
     return points, warnings
 
 
+def _projection_axes_for_ct(ct_panel):
+    """Return ``(r_img, u_img, image_origin, proj_axis_ijk)`` for ``ct_panel``, or ``None``."""
+    image = getattr(ct_panel, "image", None) if ct_panel is not None else None
+    if image is None:
+        return None
+    F = np.asarray(ct_panel.F, dtype=np.float64)
+    G = np.asarray(ct_panel.G, dtype=np.float64)
+    N = np.asarray(ct_panel.N, dtype=np.float64)
+    M = np.column_stack((F, G, N))
+    try:
+        M_inv = np.linalg.inv(M)
+    except np.linalg.LinAlgError:
+        M_inv = M.T
+    r_img = M_inv @ np.array([1.0, 0.0, 0.0])
+    u_img = M_inv @ np.array([0.0, 0.0, 1.0])
+    proj_axis_ijk = int(np.argmax(np.abs([F[1], G[1], N[1]])))
+    return r_img, u_img, image.GetOrigin(), proj_axis_ijk
+
+
+def _dicom_center_for_ct(ct_panel, r_img, u_img) -> tuple[float, float]:
+    """Return projected ``(dicom_cx, dicom_cy)`` center offset in mm on the BEV plane."""
+    dims = np.asarray(ct_panel.image.GetDimensions(), dtype=np.float64)
+    spacing = np.asarray(ct_panel.image.GetSpacing(), dtype=np.float64)
+    center_offset = (dims - 1.0) * 0.5 * spacing
+    return float(center_offset @ r_img), float(center_offset @ u_img)
+
+
+def compute_ptv_cax_shift_mm(
+    ct_panel,
+    roi_name: str | None = None,
+) -> tuple[float, float] | None:
+    """Compute ``(delta_x_mm, -delta_z_mm)`` patient shift aligning Target (PTV) to CAX.
+
+    Matches :meth:`CollimatorPanel._on_extract_bev` ``last_dicom_shift_mm`` so
+    Monte Carlo's ``Sync from Target (PTV)`` agrees identically whether or not
+    the user visited the Collimator tab first.
+    """
+    axes = _projection_axes_for_ct(ct_panel)
+    if axes is None:
+        return None
+    r_img, u_img, image_origin, proj_axis_ijk = axes
+
+    target = roi_name if roi_name is not None else getattr(ct_panel, "ptv_name", None)
+    structures = getattr(ct_panel, "structures", None) or {}
+    if not target or target not in structures:
+        return None
+    mask_vtk = structures[target].get("vtk_mask")
+    if mask_vtk is None:
+        return None
+
+    loops_3d = cross_section_loops_from_mask(mask_vtk, proj_axis_ijk)
+    pts_3d = [pt for lp in loops_3d for pt in lp]
+    if not pts_3d:
+        return None
+
+    proj_mat = np.column_stack((r_img, u_img))
+    offsets = np.asarray(pts_3d, dtype=np.float64) - np.asarray(image_origin, dtype=np.float64)
+    proj = offsets @ proj_mat
+    roi_cx = float(proj[:, 0].mean())
+    roi_cy = float(proj[:, 1].mean())
+
+    dicom_cx, dicom_cy = _dicom_center_for_ct(ct_panel, r_img, u_img)
+    delta_x = roi_cx - dicom_cx
+    delta_z = roi_cy - dicom_cy
+    return float(delta_x), float(-delta_z)
+
+
 # ---------------------------------------------------------------------------
 # Panel
 # ---------------------------------------------------------------------------
@@ -1565,10 +1632,13 @@ class CollimatorPanel(BasePanel):
         mc = self.app.mc_panel
         if self.push_cax_cb.isChecked():
             dx_mm, dy_mm = self.last_dicom_shift_mm
-            if hasattr(mc, "_apply_pos_cb"):
-                mc._apply_pos_cb.setChecked(True)
-            mc._trans_x_spin.setValue(dx_mm / 10.0)
-            mc._trans_y_spin.setValue(dy_mm / 10.0)
+            if hasattr(mc, "apply_cax_shift_mm"):
+                mc.apply_cax_shift_mm(dx_mm, dy_mm, expand=True)
+            else:
+                if hasattr(mc, "_apply_pos_cb"):
+                    mc._apply_pos_cb.setChecked(True)
+                mc._trans_x_spin.setValue(dx_mm / 10.0)
+                mc._trans_y_spin.setValue(dy_mm / 10.0)
 
         try:
             mc.set_aperture_file(self._temp_ap_path, silent=True)
@@ -1596,30 +1666,15 @@ class CollimatorPanel(BasePanel):
 
     def _bev_projection_axes(self):
         """Return ``(r_img, u_img, image_origin, proj_axis_ijk)`` in image space."""
-        ct = self.app.ct_panel
-        if getattr(ct, "image", None) is None:
+        axes = _projection_axes_for_ct(self.app.ct_panel)
+        if axes is None:
             raise RuntimeError(
                 "No CT loaded. Load a CT volume in the CT tab first."
             )
-        F = np.asarray(ct.F, dtype=np.float64)
-        G = np.asarray(ct.G, dtype=np.float64)
-        N = np.asarray(ct.N, dtype=np.float64)
-        M = np.column_stack((F, G, N))
-        try:
-            M_inv = np.linalg.inv(M)
-        except np.linalg.LinAlgError:
-            M_inv = M.T
-        r_img = M_inv @ np.array([1.0, 0.0, 0.0])
-        u_img = M_inv @ np.array([0.0, 0.0, 1.0])
-        proj_axis_ijk = int(np.argmax(np.abs([F[1], G[1], N[1]])))
-        return r_img, u_img, ct.image.GetOrigin(), proj_axis_ijk
+        return axes
 
     def _dicom_center_bev(self, r_img, u_img):
-        ct = self.app.ct_panel
-        dims = np.asarray(ct.image.GetDimensions(), dtype=np.float64)
-        spacing = np.asarray(ct.image.GetSpacing(), dtype=np.float64)
-        center_offset = (dims - 1.0) * 0.5 * spacing
-        return float(center_offset @ r_img), float(center_offset @ u_img)
+        return _dicom_center_for_ct(self.app.ct_panel, r_img, u_img)
 
     def _compute_drr(self, r_img, u_img, proj_axis_ijk, cax_x, cax_y):
         """Cached planar radiograph DRR (ray-sum attenuation + bone emphasis)."""
