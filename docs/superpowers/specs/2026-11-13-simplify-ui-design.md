@@ -20,6 +20,17 @@ theme, centered tabs) is already clean and stays.
    UI thread with a visible busy indicator.
 4. **Normal letter spacing.** Remove the 1 px / 3 px `letter-spacing` on
    `appTitle` / `appSubtitle` in `theme.py`.
+5. **Less empty space** (added 2026-11-13 after the user saw the app).
+   - Home: the Recent Files and Workspace Status boxes size to their content
+     instead of stretching to fill the window; leftover height goes to a
+     spacer at the bottom, so the page reads top-down without a big empty box.
+   - CT sidebar: tighter section padding and row spacing (margins and spacing
+     roughly halved) so more of the controls fit on screen at once.
+   - Applies through `BasePanel` helpers / theme where possible, so the other
+     tabs get the same density without per-panel edits.
+
+Already done on this branch (`9bdc4de`): tab bar stays centered; CT views
+redraw at the right size when the tab is shown.
 
 ## Non-goals
 
