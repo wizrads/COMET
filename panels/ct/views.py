@@ -30,6 +30,8 @@ _TEXT_PRIMARY = (0.82, 0.85, 0.90)
 _TEXT_MUTED = (0.58, 0.63, 0.70)
 _EDGE_LABEL_COLOR = (0.66, 0.71, 0.78)
 _CROSSHAIR_Z = 0.02
+_DEFAULT_3D_VIEW_DIR = (-0.70, -0.30, 0.65)
+_DEFAULT_3D_VIEW_UP = (0.0, -1.0, 0.0)
 
 
 def _style_ruler_axis(axis):
@@ -453,7 +455,31 @@ class ViewsMixin:
             self.slice_planes[view_name] = plane
             self._active_slice_planes.append(plane)
 
+        self._reset_3d_camera()
+
+    def _reset_3d_camera(self):
+        """Frame the 3D viewport from an anterior-right-superior oblique angle
+        with Anterior (-Y) up and the coronal plane roughly horizontal."""
+        if not hasattr(self, "ren_3d") or self.ren_3d is None:
+            return
+        cam = self.ren_3d.GetActiveCamera()
+        focal = (
+            self.image.GetCenter()
+            if getattr(self, "image", None) is not None
+            else cam.GetFocalPoint()
+        )
+        fx, fy, fz = (float(c) for c in focal)
+        vec = np.asarray(_DEFAULT_3D_VIEW_DIR, dtype=float)
+        vec /= max(float(np.linalg.norm(vec)), 1e-9)
+        cam.SetFocalPoint(fx, fy, fz)
+        cam.SetPosition(
+            float(fx + vec[0] * 100.0),
+            float(fy + vec[1] * 100.0),
+            float(fz + vec[2] * 100.0),
+        )
+        cam.SetViewUp(*(float(c) for c in _DEFAULT_3D_VIEW_UP))
         self.ren_3d.ResetCamera()
+        cam.OrthogonalizeViewUp()
         self.ren_3d.ResetCameraClippingRange()
 
     def _sync_slice_plane(self, view_name):

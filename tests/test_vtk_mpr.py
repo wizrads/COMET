@@ -180,6 +180,39 @@ def test_mpr_clipping_pan_and_zoom_clamping(ct_window):
     assert ct.ren_3d.GetActiveCamera().GetDistance() == pytest.approx(20000.0, rel=1e-4)
 
 
+def _assert_default_3d_camera(cam):
+    vx, vy, vz = cam.GetViewUp()
+    assert vy < -0.85, f"Expected Anterior (-Y) ViewUp, got {(vx, vy, vz)}"
+    offset = np.asarray(cam.GetPosition(), dtype=float) - np.asarray(
+        cam.GetFocalPoint(), dtype=float
+    )
+    norm = float(np.linalg.norm(offset))
+    assert norm > 1.0
+    dx, dy, dz = offset / norm
+    assert dx < -0.4 and dy < -0.1 and dz > 0.4, (
+        f"Expected (-X, -Y, +Z) oblique 3D camera offset, got {(dx, dy, dz)}"
+    )
+
+
+def test_default_3d_camera_orientation_and_fit_reset(ct_window):
+    _app_inst, _win, ct, _tmp = ct_window
+    cam = ct.ren_3d.GetActiveCamera()
+
+    _assert_default_3d_camera(cam)
+
+    # Scrolling slices or flipping MPR preserves manual 3D camera rotation.
+    fp = cam.GetFocalPoint()
+    cam.SetPosition(fp[0], fp[1], fp[2] + 150.0)
+    cam.SetViewUp(0.0, 1.0, 0.0)
+    ct._step_slice(ct.ren_axial, 1)
+    ct._on_flip("X")
+    assert cam.GetViewUp()[1] == pytest.approx(1.0)
+
+    # Toolbar Fit restores the default oblique 3D camera orientation.
+    ct._on_reset_camera_all()
+    _assert_default_3d_camera(cam)
+
+
 def test_3d_surface_skips_when_opacity_zero_and_recovers(ct_window):
     _app_inst, _win, ct, _tmp = ct_window
 

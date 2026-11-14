@@ -414,8 +414,7 @@ class LoadingMixin:
         with self._batch_render():
             self._reposition_overlay_bars()
             self._update_mpr_orientations()
-            self.ren_3d.ResetCamera()
-            self.ren_3d.ResetCameraClippingRange()
+            self._reset_3d_camera()
             self._render()
 
     def _on_save_nifti(self):

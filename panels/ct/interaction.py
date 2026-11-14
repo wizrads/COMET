@@ -406,6 +406,5 @@ class InteractionMixin:
                     if key in d:
                         d[key][1].SetVisibility(True)
                 self._reset_mpr_clipping(d["renderer"])
-            self.ren_3d.ResetCamera()
-            self.ren_3d.ResetCameraClippingRange()
+            self._reset_3d_camera()
             self._render()
