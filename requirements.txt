@@ -15,6 +15,9 @@ rt-utils>=1.2,<=1.2.7
 # DVH panel — dose-volume histogram plotting
 matplotlib>=3.7
 
+# RCF film 2D gamma analysis (Wendling physical-grid algorithm)
+pymedphys>=0.38
+
 # Study save / load
 pyyaml>=6.0
 

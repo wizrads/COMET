@@ -25,6 +25,9 @@ class FilmMixin:
     RCF_DEPTH_OFFSET_MM = 0.05
 
     def _build_film_section(self, sb):
+        self.rcf_rgba = getattr(self, "rcf_rgba", None)
+        self._gamma_window = getattr(self, "_gamma_window", None)
+
         body, rcf = self._collapsible_section("RCF Film Overlay", sb)
         body._section_btn.setToolTip(
             "Register a scanned radiochromic film to the Coronal CT/dose plane "
@@ -128,6 +131,23 @@ class FilmMixin:
         reset_row.addWidget(self.rcf_clear_btn)
         rcf.addLayout(reset_row)
 
+        self.rcf_gamma_btn = QPushButton("Gamma Analysis…")
+        self.rcf_gamma_btn.setToolTip(
+            "Compare registered film against the Coronal RT Dose slice using 2D gamma analysis."
+        )
+        self.rcf_gamma_btn.clicked.connect(self._on_open_rcf_gamma)
+        rcf.addWidget(self.rcf_gamma_btn)
+
+        for attr, sig_name in (
+            ("dose_scale_spin", "valueChanged"),
+            ("_btn_normalize", "clicked"),
+            ("slice_coronal", "valueChanged"),
+        ):
+            w = getattr(self, attr, None)
+            sig = getattr(w, sig_name, None) if w is not None else None
+            if sig is not None:
+                sig.connect(self._refresh_rcf_gamma_window)
+
     @staticmethod
     def _spin_row(label, spinbox):
         row = QHBoxLayout()
@@ -194,6 +214,7 @@ class FilmMixin:
         with self._batch_render():
             self._remove_rcf_actor()
             self.rcf_image_path = str(path)
+            self.rcf_rgba = rgba
             self.rcf_image = film
             self.rcf_image_dims = (width, height)
             self.rcf_actor = actor
@@ -205,6 +226,7 @@ class FilmMixin:
             self.open_section("more")
             self._render()
 
+        self._refresh_rcf_gamma_window()
         self.app.statusBar().showMessage(
             f"RCF film loaded: {width} × {height} px — register it in Coronal view."
         )
@@ -218,6 +240,7 @@ class FilmMixin:
         with self._batch_render():
             self._remove_rcf_actor()
             self.rcf_image_path = None
+            self.rcf_rgba = None
             self.rcf_image = None
             self.rcf_image_dims = (0, 0)
             self.rcf_film_coronal_index = None
@@ -228,6 +251,7 @@ class FilmMixin:
             if "Coronal" in getattr(self, "views", {}):
                 self._reset_mpr_clipping(self.ren_coronal)
             self._render()
+        self._refresh_rcf_gamma_window()
 
     def _reset_rcf_registration(self, _checked=False, auto_fit=False):
         widgets = (
@@ -301,6 +325,7 @@ class FilmMixin:
             self._update_rcf_visibility()
             self._reset_mpr_clipping(self.ren_coronal)
             self._render()
+        self._refresh_rcf_gamma_window()
 
     def _set_rcf_film_depth(self, _checked=False):
         if self.rcf_actor is None or not self.image or "Coronal" not in self.views:
@@ -315,6 +340,7 @@ class FilmMixin:
             self._update_rcf_visibility()
             self._reset_mpr_clipping(self.ren_coronal)
             self._render()
+        self._refresh_rcf_gamma_window()
 
     def _go_to_rcf_film_depth(self, _checked=False):
         if self.rcf_film_coronal_index is None:
@@ -370,3 +396,42 @@ class FilmMixin:
         if "Coronal" in getattr(self, "views", {}):
             self._reset_mpr_clipping(self.ren_coronal)
         self._render()
+
+    def _refresh_rcf_gamma_window(self, *_args):
+        win = getattr(self, "_gamma_window", None)
+        if win is not None and win.isVisible():
+            win.refresh_from_ct()
+
+    def _on_open_rcf_gamma(self, _checked=False):
+        if getattr(self, "busy", False):
+            return None
+        if hasattr(self, "vtk_widget"):
+            self.vtk_widget.clearFocus()
+        if hasattr(self, "app") and self.app is not None:
+            self.app.activateWindow()
+        if not self.image or "Coronal" not in self.views:
+            QMessageBox.warning(self, "No CT Loaded", "Load a CT volume first.")
+            return None
+        if getattr(self, "rcf_rgba", None) is None or self.rcf_actor is None:
+            QMessageBox.warning(
+                self, "No Film Loaded", "Load and register a film image first."
+            )
+            return None
+        if getattr(self, "_dose_raw", None) is None:
+            QMessageBox.warning(
+                self, "No RT Dose Loaded", "Load an RT Dose volume first."
+            )
+            return None
+
+        from panels.gamma_window import GammaWindow
+
+        win = getattr(self, "_gamma_window", None)
+        if win is None:
+            win = GammaWindow(self)
+            self._gamma_window = win
+        else:
+            win.refresh_from_ct(force=True)
+        win.show()
+        win.raise_()
+        win.activateWindow()
+        return win
