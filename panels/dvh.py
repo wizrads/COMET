@@ -23,6 +23,7 @@ from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QBrush, QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QFormLayout,
@@ -58,6 +59,11 @@ from panels.figures import (
     safe_tight_layout,
     style_mpl_toolbar,
 )
+from panels.uncertainty import (
+    compute_dvh_uncertainty_bands,
+    effective_gy_scale,
+    infield_uncertainty_summary,
+)
 
 DOSE_THRESHOLD_GY = 0.01  # sub-clinical noise floor for clinical (>= 1 Gy) plans
 
@@ -75,6 +81,7 @@ _DVH_COLUMNS = [
     ("D95 (Gy)", "Dose covering 95% of structure volume (Gy)"),
     ("D50 (Gy)", "Median dose covering 50% of structure volume (Gy)"),
     ("D5 (Gy)", "Near-maximum dose covering 5% of structure volume (Gy)"),
+    ("MC ±1σ", "Mean voxel Monte Carlo 1-sigma statistical uncertainty (Gy)"),
     ("Coverage", "Fraction of structure volume inside the scored dose grid (%)"),
 ]
 
@@ -89,6 +96,7 @@ _DRVH_COLUMNS = [
     ("UHDR (%)", "Structure volume fraction receiving at least the UHDR threshold (%)"),
     ("DPP (Gy)", "Mean dose per pulse (Gy/pulse)"),
     ("IDR (Gy/s)", "Mean instantaneous intra-pulse dose rate (Gy/s)"),
+    ("MC ±1σ", "Mean voxel Monte Carlo 1-sigma dose-rate uncertainty (Gy/s)"),
     ("Coverage", "Fraction of structure volume inside the scored dose grid (%)"),
 ]
 
@@ -174,6 +182,14 @@ class DVHPanel(BasePanel):
         self.dvh_type_combo.currentIndexChanged.connect(self._refresh_plot)
         disp_form.addRow("Histogram:", self.dvh_type_combo)
         sec_disp.addLayout(disp_form)
+
+        self.show_unc_cb = QCheckBox("Show ±1σ bands")
+        self.show_unc_cb.setChecked(True)
+        self.show_unc_cb.setToolTip(
+            "Show Monte Carlo 1-sigma statistical confidence ribbons when companion uncertainty is loaded."
+        )
+        self.show_unc_cb.toggled.connect(self._on_unc_bands_toggled)
+        sec_disp.addWidget(self.show_unc_cb)
 
         _, sec_drvh = self._collapsible_section("Dose Rate (DRVH)", sb, expanded=True)
         drvh_form = QFormLayout()
@@ -296,6 +312,8 @@ class DVHPanel(BasePanel):
         self._home_limits = {"dvh": None, "drvh": None}
         self._dvh_curve_lines: dict[str, object] = {}
         self._drvh_curve_lines: dict[str, object] = {}
+        self._dvh_band_polys: dict[str, object] = {}
+        self._drvh_band_polys: dict[str, object] = {}
 
         self._annot = None
         self._dvh_crosshair = None
@@ -502,35 +520,50 @@ class DVHPanel(BasePanel):
                         break
             tbl.blockSignals(False)
 
+    def _on_unc_bands_toggled(self, _checked=False):
+        self._refresh_plot()
+        self._refresh_drvh_plot()
+
     def _apply_curve_highlight(self):
         target = self._highlighted_struct
-        for line_map, fig, canvas in (
-            (self._dvh_curve_lines, self.figure, self.canvas),
-            (self._drvh_curve_lines, self.drvh_figure, self.drvh_canvas),
+        for line_map, band_map, fig, canvas in (
+            (self._dvh_curve_lines, self._dvh_band_polys, self.figure, self.canvas),
+            (self._drvh_curve_lines, self._drvh_band_polys, self.drvh_figure, self.drvh_canvas),
         ):
             if not line_map:
                 continue
             active = target in line_map
             for name, ln in line_map.items():
+                band = band_map.get(name)
                 if not active:
                     ln.set_linewidth(2.1)
                     ln.set_alpha(1.0)
                     ln.set_zorder(3)
+                    if band is not None:
+                        band.set_alpha(0.18)
                 elif name == target:
                     ln.set_linewidth(3.0)
                     ln.set_alpha(1.0)
                     ln.set_zorder(4)
+                    if band is not None:
+                        band.set_alpha(0.22)
                 else:
                     ln.set_linewidth(1.75)
                     ln.set_alpha(0.40)
                     ln.set_zorder(2)
+                    if band is not None:
+                        band.set_alpha(0.06)
             if fig.axes:
                 leg = fig.axes[0].get_legend()
                 if leg is not None:
                     for txt in leg.get_texts():
                         lbl = txt.get_text()
                         is_match = active and (lbl == target or lbl.startswith(f"{target}  ("))
-                        txt.set_alpha(1.0 if (not active or is_match or lbl.startswith("UHDR")) else 0.55)
+                        txt.set_alpha(
+                            1.0
+                            if (not active or is_match or lbl.startswith(("UHDR", "Rx (")))
+                            else 0.55
+                        )
             canvas.draw_idle()
 
     # ── Cached mask resampling & DVH computation ─────────────────────────
@@ -577,6 +610,7 @@ class DVHPanel(BasePanel):
         return (
             id(dose_raw),
             dose_raw.shape,
+            id(getattr(ct, "_dose_unc_raw", None)),
             probe,
             eff_scale,
             tuple(float(v) for v in ct._dose_origin_lps),
@@ -608,11 +642,7 @@ class DVHPanel(BasePanel):
             for k in stale:
                 self._mask_cache.pop(k, None)
 
-        eff_scale = (
-            float(ct.dose_scale_spin.value())
-            if hasattr(ct, "dose_scale_spin")
-            else 1.0
-        )
+        eff_scale = effective_gy_scale(ct)
         cache_key = self._build_cache_key(ct, eff_scale)
         if not force and cache_key == self._dvh_cache_key:
             self._refresh_plot()
@@ -638,6 +668,13 @@ class DVHPanel(BasePanel):
             self._highlighted_struct = None
         scale_txt = format_dose_stat(eff_scale) if eff_scale < 0.01 else f"{eff_scale:.3f}"
         msg = f"{len(new_dvhs)} structure(s) · scale ×{scale_txt}"
+        unc_raw = getattr(ct, "_dose_unc_raw", None)
+        if unc_raw is not None and unc_raw.shape == ct._dose_raw.shape:
+            unc_sum = infield_uncertainty_summary(ct._dose_raw * eff_scale, unc_raw * eff_scale)
+            if unc_sum is not None:
+                msg += f" · MC ±{unc_sum[1]:.1f}% (1σ)"
+            else:
+                msg += " · MC 1σ"
         if skipped:
             msg += f" · skipped: {', '.join(skipped[:3])}"
             if len(skipped) > 3:
@@ -649,7 +686,7 @@ class DVHPanel(BasePanel):
             self._recompute_drvh(switch_tab=False)
 
     def _compute_dvh(self, name, ct, eff_scale: float):
-        """Compute cumulative DVH and statistics for one structure."""
+        """Compute cumulative DVH, statistics, and optional ±1σ bands for one structure."""
         s = ct.structures[name]
         mask_vtk = s.get("vtk_mask")
         if mask_vtk is None:
@@ -660,6 +697,14 @@ class DVHPanel(BasePanel):
             return None
 
         values = ct._dose_raw[mask].astype(np.float64) * eff_scale
+        unc_raw = getattr(ct, "_dose_unc_raw", None)
+        has_unc = unc_raw is not None and unc_raw.shape == ct._dose_raw.shape
+        unc_vals = (
+            np.maximum(unc_raw[mask].astype(np.float64) * eff_scale, 0.0)
+            if has_unc
+            else None
+        )
+
         n_voxels = int(values.size)
         sx, sy, sz = ct._dose_spacing
         volume_cc = n_voxels * (float(sx) * float(sy) * float(sz) / 1000.0)
@@ -670,7 +715,7 @@ class DVHPanel(BasePanel):
         color = tuple(float(v) for v in s.get("color", (1, 1, 1)))
 
         if v_max <= 0.0:
-            return {
+            res = {
                 "dose": np.array([0.0, 1e-9]),
                 "volume_pct": np.array([100.0, 100.0]),
                 "volume_cc": volume_cc,
@@ -679,18 +724,30 @@ class DVHPanel(BasePanel):
                 "coverage": coverage,
                 "color": color,
             }
+            if unc_vals is not None:
+                res.update({
+                    "volume_pct_lo": np.array([100.0, 100.0]),
+                    "volume_pct_hi": np.array([100.0, 100.0]),
+                    "mean_sigma_gy": 0.0,
+                    "voxel_mean_sigma_gy": float(np.mean(unc_vals)),
+                    "d95_sigma_gy": 0.0,
+                    "d50_sigma_gy": 0.0,
+                    "d5_sigma_gy": 0.0,
+                })
+            return res
 
         n_bins = 1024
         pos_vals = values[values > 0.0]
-        eps = min(v_max * 1e-7, 0.5 * float(pos_vals.min()))
-        pos_edges = np.linspace(eps, v_max * 1.02, n_bins + 1)
+        edge_max = float((values + unc_vals).max()) if unc_vals is not None else v_max
+        eps = min(edge_max * 1e-7, 0.5 * float(pos_vals.min()))
+        pos_edges = np.linspace(eps, edge_max * 1.02, n_bins + 1)
         diff_counts, _ = np.histogram(pos_vals, bins=pos_edges)
         pos_cum = np.concatenate([np.cumsum(diff_counts[::-1])[::-1], [0]])
         dose = np.concatenate([[0.0], pos_edges])
         volume_pct = 100.0 * np.concatenate([[n_voxels], pos_cum]) / max(n_voxels, 1)
 
         d95, d50, d5 = (float(v) for v in np.percentile(values, [5.0, 50.0, 95.0]))
-        return {
+        out = {
             "dose": dose,
             "volume_pct": volume_pct,
             "volume_cc": volume_cc,
@@ -699,6 +756,18 @@ class DVHPanel(BasePanel):
             "coverage": coverage,
             "color": color,
         }
+        if unc_vals is not None:
+            bands = compute_dvh_uncertainty_bands(values, unc_vals, pos_edges)
+            out.update({
+                "volume_pct_lo": bands["volume_pct_lo"],
+                "volume_pct_hi": bands["volume_pct_hi"],
+                "mean_sigma_gy": bands["mean_sigma"],
+                "voxel_mean_sigma_gy": bands["voxel_mean_sigma"],
+                "d95_sigma_gy": bands["p95_sigma"],
+                "d50_sigma_gy": bands["p50_sigma"],
+                "d5_sigma_gy": bands["p5_sigma"],
+            })
+        return out
 
     # ── DVH plot & metrics table ─────────────────────────────────────────
 
@@ -782,13 +851,17 @@ class DVHPanel(BasePanel):
         max_y_val = 0.0
         self._plot_data = []
         self._dvh_curve_lines = {}
+        self._dvh_band_polys = {}
         active_hl = self._highlighted_struct if self._highlighted_struct in selected else None
+        show_unc = hasattr(self, "show_unc_cb") and self.show_unc_cb.isChecked()
 
         for name in selected:
             d = self._dvhs[name]
             if d["max"] <= 0.0:
                 continue
             x = d["dose"]
+            y_lo = None
+            y_hi = None
             if differential:
                 mask = x >= dose_floor
                 xp = x[mask]
@@ -803,8 +876,12 @@ class DVHPanel(BasePanel):
                     continue
                 xp = x
                 yp = d["volume_pct"]
+                vol_scale = 1.0 if rel_vol else (d["volume_cc"] / 100.0)
                 if not rel_vol:
-                    yp = yp * d["volume_cc"] / 100.0
+                    yp = yp * vol_scale
+                if show_unc and "volume_pct_lo" in d and "volume_pct_hi" in d:
+                    y_lo = d["volume_pct_lo"] * vol_scale
+                    y_hi = d["volume_pct_hi"] * vol_scale
                 above = x[x >= dose_floor]
                 if above.size > 0:
                     max_meaningful_dose = max(max_meaningful_dose, float(above.max()))
@@ -814,6 +891,20 @@ class DVHPanel(BasePanel):
             lw = 3.0 if active_hl == name else (1.75 if active_hl else 2.1)
             alpha = 1.0 if (not active_hl or active_hl == name) else 0.40
             zord = 4 if active_hl == name else (2 if active_hl else 3)
+            if y_lo is not None and y_hi is not None:
+                b_alpha = 0.22 if active_hl == name else (0.06 if active_hl else 0.18)
+                poly = ax.fill_between(
+                    x_disp,
+                    y_lo,
+                    y_hi,
+                    color=color,
+                    alpha=b_alpha,
+                    linewidth=0,
+                    zorder=max(zord - 1, 1),
+                    label="_nolegend_",
+                )
+                self._dvh_band_polys[name] = poly
+                max_y_val = max(max_y_val, float(y_hi.max()))
             (ln,) = ax.plot(
                 x_disp,
                 yp,
@@ -828,14 +919,18 @@ class DVHPanel(BasePanel):
             self._dvh_curve_lines[name] = ln
             any_drawn = True
             max_y_val = max(max_y_val, float(yp.max()))
-            self._plot_data.append({
+            entry = {
                 "name": name,
                 "x": xp,
                 "y": yp,
                 "x_disp": x_disp,
                 "color": d["color"],
                 "plot_color": color,
-            })
+            }
+            if y_lo is not None and y_hi is not None:
+                entry["y_lo"] = y_lo
+                entry["y_hi"] = y_hi
+            self._plot_data.append(entry)
 
         ax.set_xlabel("Dose (% of Rx)" if use_rel_dose else "Dose (Gy)", fontsize=11.5)
         ax.set_ylabel(
@@ -871,6 +966,7 @@ class DVHPanel(BasePanel):
 
             if show_rx:
                 rx_x = 100.0 if use_rel_dose else rx
+                rx_lbl = "Rx (100%)" if use_rel_dose else f"Rx ({rx:g} Gy)"
                 ax.axvline(
                     rx_x,
                     color=c["warn"],
@@ -878,20 +974,21 @@ class DVHPanel(BasePanel):
                     linewidth=1.1,
                     alpha=0.78,
                     zorder=1,
-                    label="_nolegend_",
+                    label=rx_lbl,
                 )
-                ax.text(
-                    rx_x,
-                    0.965,
-                    " Rx ",
-                    transform=ax.get_xaxis_transform(),
-                    color=c["warn"],
-                    fontsize=10.0,
-                    fontweight="normal",
-                    ha="right" if rx_x > 0.72 * x_lim[1] else "left",
-                    va="top",
-                    zorder=2,
-                )
+                if rx_x <= 0.62 * x_lim[1]:
+                    ax.text(
+                        rx_x,
+                        0.965,
+                        " Rx ",
+                        transform=ax.get_xaxis_transform(),
+                        color=c["warn"],
+                        fontsize=10.0,
+                        fontweight="normal",
+                        ha="left",
+                        va="top",
+                        zorder=2,
+                    )
 
             leg = ax.legend(
                 loc="upper right",
@@ -903,7 +1000,8 @@ class DVHPanel(BasePanel):
             for txt in leg.get_texts():
                 txt.set_color(c["text"])
                 txt.set_fontweight("normal")
-                if active_hl and txt.get_text() != active_hl:
+                lbl = txt.get_text()
+                if active_hl and lbl != active_hl and not lbl.startswith("Rx ("):
                     txt.set_alpha(0.55)
         else:
             self._home_limits["dvh"] = None
@@ -927,7 +1025,14 @@ class DVHPanel(BasePanel):
         safe_tight_layout(self.figure, self.canvas, pad=0.85)
         self.canvas.draw_idle()
 
-    def _populate_table(self, table: QTableWidget, names: list[str], source: dict, row_fn):
+    def _populate_table(
+        self,
+        table: QTableWidget,
+        names: list[str],
+        source: dict,
+        row_fn,
+        tip_fn=None,
+    ):
         c = theme.current_colors()
         is_light = theme.current_mode() == "light"
         warn_qcolor = QColor(c["warn"])
@@ -938,6 +1043,7 @@ class DVHPanel(BasePanel):
         for r, name in enumerate(names):
             d = source[name]
             vals = row_fn(name, d)
+            tips = tip_fn(name, d) if tip_fn is not None else {}
             rgb = legible_color(d["color"], light_bg=is_light)
             for col, val in enumerate(vals):
                 item = QTableWidgetItem(str(val))
@@ -949,6 +1055,8 @@ class DVHPanel(BasePanel):
                     item.setToolTip(f"{name} — click to highlight curve")
                 else:
                     item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    if col in tips:
+                        item.setToolTip(tips[col])
                     if col == len(vals) - 1 and d["coverage"] < utils.DOSE_COVERAGE_WARN_THRESHOLD:
                         item.setForeground(warn_qcolor)
                         item.setToolTip(_COVERAGE_TIP)
@@ -958,6 +1066,22 @@ class DVHPanel(BasePanel):
 
     def _refresh_metrics_table(self):
         names = [n for n in self._selected_structure_names() if n in self._dvhs]
+
+        def _dvh_tips(_name: str, d: dict) -> dict[int, str]:
+            if "voxel_mean_sigma_gy" not in d:
+                return {}
+            return {
+                2: f"Mean 1σ (SEM): ±{format_dose_stat(d['mean_sigma_gy'], 3)} Gy (voxel 1σ: ±{format_dose_stat(d['voxel_mean_sigma_gy'], 3)} Gy)",
+                5: f"D95 1σ: ±{format_dose_stat(d['d95_sigma_gy'], 3)} Gy",
+                6: f"D50 1σ: ±{format_dose_stat(d['d50_sigma_gy'], 3)} Gy",
+                7: f"D5 1σ: ±{format_dose_stat(d['d5_sigma_gy'], 3)} Gy",
+                8: (
+                    f"Mean voxel 1σ: ±{format_dose_stat(d['voxel_mean_sigma_gy'], 3)} Gy · "
+                    f"Mean SEM: ±{format_dose_stat(d['mean_sigma_gy'], 3)} Gy · "
+                    f"D95 ±{format_dose_stat(d['d95_sigma_gy'], 3)} Gy"
+                ),
+            }
+
         self._populate_table(
             self.metrics_table,
             names,
@@ -971,8 +1095,14 @@ class DVHPanel(BasePanel):
                 format_dose_stat(d["D95"], 3),
                 format_dose_stat(d["D50"], 3),
                 format_dose_stat(d["D5"], 3),
+                (
+                    f"±{format_dose_stat(d['voxel_mean_sigma_gy'], 2)}"
+                    if "voxel_mean_sigma_gy" in d
+                    else "—"
+                ),
                 f"{100.0 * d['coverage']:.1f}%",
             ],
+            tip_fn=_dvh_tips,
         )
 
     # ── DRVH computation, plot & table ───────────────────────────────────
@@ -987,11 +1117,7 @@ class DVHPanel(BasePanel):
             self._refresh_drvh_metrics_table()
             return
 
-        eff_scale = (
-            float(ct.dose_scale_spin.value())
-            if hasattr(ct, "dose_scale_spin")
-            else 1.0
-        )
+        eff_scale = effective_gy_scale(ct)
         prf = self._prf_spin.value()
         pulse_s = self._pulse_us_spin.value() / 1_000_000.0
         n_pulses = self._n_pulses_spin.value()
@@ -1035,7 +1161,7 @@ class DVHPanel(BasePanel):
             self._right_tabs.setCurrentIndex(1)
 
     def _compute_drvh(self, name, ct, eff_scale, pulse_s, n_pulses, T_total, uhdr_threshold):
-        """Compute mean-dose-rate histogram (MDR = D_total / T_total) for one ROI."""
+        """Compute mean-dose-rate histogram (MDR = D_total / T_total) and optional ±1σ bands."""
         s = ct.structures[name]
         mask_vtk = s.get("vtk_mask")
         if mask_vtk is None:
@@ -1049,6 +1175,14 @@ class DVHPanel(BasePanel):
         if dose_values.size == 0:
             return None
 
+        unc_raw = getattr(ct, "_dose_unc_raw", None)
+        has_unc = unc_raw is not None and unc_raw.shape == ct._dose_raw.shape
+        unc_mdr = (
+            np.maximum((unc_raw[mask].astype(np.float64) * eff_scale) / T_total, 0.0)
+            if has_unc
+            else None
+        )
+
         sx, sy, sz = ct._dose_spacing
         volume_cc = float(mask.sum()) * (float(sx) * float(sy) * float(sz) / 1000.0)
         mdr_values = dose_values / T_total
@@ -1061,8 +1195,9 @@ class DVHPanel(BasePanel):
             return None
 
         pos_dr = mdr_values[mdr_values > 0.0]
-        eps = min(v_max * 1e-7, 0.5 * float(pos_dr.min()))
-        pos_edges = np.linspace(eps, v_max * 1.02, 1025)
+        edge_max = float((mdr_values + unc_mdr).max()) if unc_mdr is not None else v_max
+        eps = min(edge_max * 1e-7, 0.5 * float(pos_dr.min()))
+        pos_edges = np.linspace(eps, edge_max * 1.02, 1025)
         counts, _ = np.histogram(pos_dr, bins=pos_edges)
         pos_cum = np.concatenate([np.cumsum(counts[::-1])[::-1], [0]])
         dr = np.concatenate([[0.0], pos_edges])
@@ -1072,7 +1207,7 @@ class DVHPanel(BasePanel):
             float(v) for v in np.percentile(mdr_values, [5.0, 50.0, 95.0])
         )
 
-        return {
+        out = {
             "dr": dr,
             "volume_pct": volume_pct,
             "volume_cc": volume_cc,
@@ -1087,6 +1222,18 @@ class DVHPanel(BasePanel):
             "coverage": coverage,
             "color": color,
         }
+        if unc_mdr is not None:
+            bands = compute_dvh_uncertainty_bands(mdr_values, unc_mdr, pos_edges)
+            out.update({
+                "volume_pct_lo": bands["volume_pct_lo"],
+                "volume_pct_hi": bands["volume_pct_hi"],
+                "mean_mdr_sigma": bands["mean_sigma"],
+                "voxel_mean_mdr_sigma": bands["voxel_mean_sigma"],
+                "mdr95_sigma": bands["p95_sigma"],
+                "mdr50_sigma": bands["p50_sigma"],
+                "mdr5_sigma": bands["p5_sigma"],
+            })
+        return out
 
     def _refresh_drvh_plot(self):
         c = theme.current_colors()
@@ -1098,8 +1245,10 @@ class DVHPanel(BasePanel):
         uhdr = self._uhdr_spin.value()
         self._drvh_plot_data = []
         self._drvh_curve_lines = {}
+        self._drvh_band_polys = {}
         names = [n for n in self._selected_structure_names() if n in self._drvhs]
         active_hl = self._highlighted_struct if self._highlighted_struct in names else None
+        show_unc = hasattr(self, "show_unc_cb") and self.show_unc_cb.isChecked()
 
         max_dr = 0.0
         for name in names:
@@ -1110,6 +1259,24 @@ class DVHPanel(BasePanel):
             alpha = 1.0 if (not active_hl or active_hl == name) else 0.40
             zord = 4 if active_hl == name else (2 if active_hl else 3)
             label = f"{name}  ({d['v_uhdr_pct']:.0f}% ≥ UHDR)"
+            y_lo = None
+            y_hi = None
+            if show_unc and "volume_pct_lo" in d and "volume_pct_hi" in d:
+                y_lo = d["volume_pct_lo"]
+                y_hi = d["volume_pct_hi"]
+                b_alpha = 0.22 if active_hl == name else (0.06 if active_hl else 0.18)
+                poly = ax.fill_between(
+                    xs,
+                    y_lo,
+                    y_hi,
+                    color=color,
+                    alpha=b_alpha,
+                    linewidth=0,
+                    zorder=max(zord - 1, 1),
+                    label="_nolegend_",
+                )
+                self._drvh_band_polys[name] = poly
+                max_dr = max(max_dr, float(xs[-1]))
             (ln,) = ax.plot(
                 xs,
                 ys,
@@ -1123,13 +1290,17 @@ class DVHPanel(BasePanel):
             )
             self._drvh_curve_lines[name] = ln
             max_dr = max(max_dr, float(d["max_mdr"]))
-            self._drvh_plot_data.append({
+            entry = {
                 "name": name,
                 "x_disp": xs,
                 "y": ys,
                 "color": d["color"],
                 "plot_color": color,
-            })
+            }
+            if y_lo is not None and y_hi is not None:
+                entry["y_lo"] = y_lo
+                entry["y_hi"] = y_hi
+            self._drvh_plot_data.append(entry)
 
         ax.set_xlabel("Dose Rate (Gy/s)", fontsize=11.5)
         ax.set_ylabel("Volume (%)", fontsize=11.5)
@@ -1223,6 +1394,24 @@ class DVHPanel(BasePanel):
 
     def _refresh_drvh_metrics_table(self):
         names = [n for n in self._selected_structure_names() if n in self._drvhs]
+
+        def _drvh_tips(_name: str, d: dict) -> dict[int, str]:
+            if "voxel_mean_mdr_sigma" not in d:
+                return {}
+            return {
+                2: (
+                    f"Mean 1σ (SEM): ±{format_dose_stat(d['mean_mdr_sigma'], 2)} Gy/s "
+                    f"(voxel 1σ: ±{format_dose_stat(d['voxel_mean_mdr_sigma'], 2)} Gy/s)"
+                ),
+                4: f"DR95 1σ: ±{format_dose_stat(d['mdr95_sigma'], 2)} Gy/s",
+                5: f"DR50 1σ: ±{format_dose_stat(d['mdr50_sigma'], 2)} Gy/s",
+                6: f"DR5 1σ: ±{format_dose_stat(d['mdr5_sigma'], 2)} Gy/s",
+                10: (
+                    f"Mean voxel 1σ: ±{format_dose_stat(d['voxel_mean_mdr_sigma'], 2)} Gy/s · "
+                    f"Mean SEM: ±{format_dose_stat(d['mean_mdr_sigma'], 2)} Gy/s"
+                ),
+            }
+
         self._populate_table(
             self.drvh_metrics_table,
             names,
@@ -1238,8 +1427,14 @@ class DVHPanel(BasePanel):
                 f"{d['v_uhdr_pct']:.1f}",
                 format_dose_stat(d["dpp_mean"], 4),
                 format_dose_stat(d["idr_mean"], 1),
+                (
+                    f"±{format_dose_stat(d['voxel_mean_mdr_sigma'], 2)}"
+                    if "voxel_mean_mdr_sigma" in d
+                    else "—"
+                ),
                 f"{100.0 * d['coverage']:.1f}%",
             ],
+            tip_fn=_drvh_tips,
         )
 
     # ── Interactive scroll zoom, reset & crosshair hover ─────────────────
@@ -1383,6 +1578,57 @@ class DVHPanel(BasePanel):
 
     # ── Export ───────────────────────────────────────────────────────────
 
+    def export_dvh_csv(self, path: str):
+        """Write cumulative DVH curves and optional 1-sigma uncertainty metrics to ``path``."""
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            has_any_unc = any("mean_sigma_gy" in d for d in self._dvhs.values())
+            if has_any_unc:
+                w.writerow([
+                    "# structure",
+                    "mean_gy",
+                    "mean_sigma_gy",
+                    "voxel_mean_sigma_gy",
+                    "d95_gy",
+                    "d95_sigma_gy",
+                    "d50_gy",
+                    "d50_sigma_gy",
+                    "d5_gy",
+                    "d5_sigma_gy",
+                ])
+                for name, d in self._dvhs.items():
+                    w.writerow([
+                        f"# {name}",
+                        f"{d['mean']:.6g}",
+                        f"{d.get('mean_sigma_gy', 0.0):.6g}",
+                        f"{d.get('voxel_mean_sigma_gy', 0.0):.6g}",
+                        f"{d['D95']:.6g}",
+                        f"{d.get('d95_sigma_gy', 0.0):.6g}",
+                        f"{d['D50']:.6g}",
+                        f"{d.get('d50_sigma_gy', 0.0):.6g}",
+                        f"{d['D5']:.6g}",
+                        f"{d.get('d5_sigma_gy', 0.0):.6g}",
+                    ])
+                w.writerow([])
+
+            for name, d in self._dvhs.items():
+                if "volume_pct_lo" in d and "volume_pct_hi" in d:
+                    w.writerow([
+                        f"{name} dose (Gy)",
+                        f"{name} volume (%)",
+                        f"{name} volume_lo_sigma (%)",
+                        f"{name} volume_hi_sigma (%)",
+                    ])
+                    for x, y, y_lo, y_hi in zip(
+                        d["dose"], d["volume_pct"], d["volume_pct_lo"], d["volume_pct_hi"]
+                    ):
+                        w.writerow([f"{x:.6g}", f"{y:.4f}", f"{y_lo:.4f}", f"{y_hi:.4f}"])
+                else:
+                    w.writerow([f"{name} dose (Gy)", f"{name} volume (%)"])
+                    for x, y in zip(d["dose"], d["volume_pct"]):
+                        w.writerow([f"{x:.6g}", f"{y:.4f}"])
+                w.writerow([])
+
     def _on_export_csv(self):
         if not self._dvhs:
             QMessageBox.information(self, "No DVH Data", "Nothing to export yet.")
@@ -1393,17 +1639,53 @@ class DVHPanel(BasePanel):
         if not path:
             return
         try:
-            with open(path, "w", newline="", encoding="utf-8") as f:
-                w = csv.writer(f)
-                for name, d in self._dvhs.items():
-                    w.writerow([f"{name} dose (Gy)", f"{name} volume (%)"])
-                    for x, y in zip(d["dose"], d["volume_pct"]):
-                        w.writerow([f"{x:.6g}", f"{y:.4f}"])
-                    w.writerow([])
+            self.export_dvh_csv(path)
         except OSError as exc:
             QMessageBox.critical(self, "Export Failed", f"Could not write CSV:\n{exc}")
             return
         self.app.statusBar().showMessage(f"DVH exported: {path}")
+
+    def export_pdf(self, path: str):
+        """Write publication DVH / DRVH / TG-268 RECORDS PDF report to ``path``."""
+        title = getattr(self.app, "_current_study_path", None)
+        if title:
+            import yaml
+
+            p = Path(title)
+            try:
+                title = (yaml.safe_load(p.read_text()) or {}).get("title", p.stem)
+            except Exception:
+                title = p.stem
+        rx = float(getattr(self.app.ct_panel, "prescription_dose", 0.0) or 0.0)
+        use_rel_dose = (self.dose_axis_combo.currentIndex() == 1) and rx > 0
+        rel_vol = self.vol_axis_combo.currentIndex() == 0
+        differential = self.dvh_type_combo.currentIndex() == 1
+        xlabel = "Dose (% of Rx)" if use_rel_dose else "Dose (Gy)"
+        ylabel = ("Volume (%)" if rel_vol else "Volume (cm³)") + (
+            "/Gy" if differential else ""
+        )
+        selected_dvhs = {
+            n: self._dvhs[n]
+            for n in self._selected_structure_names()
+            if n in self._dvhs
+        } or self._dvhs
+        selected_drvhs = {
+            n: self._drvhs[n]
+            for n in self._selected_structure_names()
+            if n in self._drvhs
+        } or self._drvhs
+        export_dvh_pdf(
+            path,
+            selected_dvhs,
+            self._plot_data,
+            drvhs=selected_drvhs,
+            drvh_plot_data=self._drvh_plot_data,
+            uhdr_threshold=self._uhdr_spin.value(),
+            title=title or "",
+            xlabel=xlabel,
+            ylabel=ylabel,
+            mc_records=getattr(self.app.ct_panel, "_mc_records", None),
+        )
 
     def _on_export_pdf(self):
         if not self._dvhs:
@@ -1415,48 +1697,66 @@ class DVHPanel(BasePanel):
         if not path:
             return
         try:
-            title = getattr(self.app, "_current_study_path", None)
-            if title:
-                import yaml
-
-                p = Path(title)
-                try:
-                    title = (yaml.safe_load(p.read_text()) or {}).get("title", p.stem)
-                except Exception:
-                    title = p.stem
-            rx = float(getattr(self.app.ct_panel, "prescription_dose", 0.0) or 0.0)
-            use_rel_dose = (self.dose_axis_combo.currentIndex() == 1) and rx > 0
-            rel_vol = self.vol_axis_combo.currentIndex() == 0
-            differential = self.dvh_type_combo.currentIndex() == 1
-            xlabel = "Dose (% of Rx)" if use_rel_dose else "Dose (Gy)"
-            ylabel = ("Volume (%)" if rel_vol else "Volume (cm³)") + (
-                "/Gy" if differential else ""
-            )
-            selected_dvhs = {
-                n: self._dvhs[n]
-                for n in self._selected_structure_names()
-                if n in self._dvhs
-            } or self._dvhs
-            selected_drvhs = {
-                n: self._drvhs[n]
-                for n in self._selected_structure_names()
-                if n in self._drvhs
-            } or self._drvhs
-            export_dvh_pdf(
-                path,
-                selected_dvhs,
-                self._plot_data,
-                drvhs=selected_drvhs,
-                drvh_plot_data=self._drvh_plot_data,
-                uhdr_threshold=self._uhdr_spin.value(),
-                title=title or "",
-                xlabel=xlabel,
-                ylabel=ylabel,
-            )
+            self.export_pdf(path)
         except Exception as exc:
             QMessageBox.critical(self, "Export Failed", f"Could not write PDF:\n{exc}")
             return
         self.app.statusBar().showMessage(f"DVH PDF exported: {path}")
+
+    def export_drvh_csv(self, path: str):
+        """Write DRVH curves and optional 1-sigma uncertainty columns to ``path``."""
+        prf = self._prf_spin.value()
+        tau_us = self._pulse_us_spin.value()
+        n_p = self._n_pulses_spin.value()
+        uhdr = self._uhdr_spin.value()
+        T_total = max((n_p - 1) / prf + tau_us / 1_000_000.0, 1e-12)
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["# DRVH export — FLASH TPS"])
+            w.writerow(["# PRF (Hz)", prf])
+            w.writerow(["# Pulse duration (us)", tau_us])
+            w.writerow(["# N pulses", n_p])
+            w.writerow(["# T_irr (ms)", f"{T_total * 1000:.4f}"])
+            w.writerow(["# UHDR threshold (Gy/s)", uhdr])
+            has_any_unc = any("mean_mdr_sigma" in d for d in self._drvhs.values())
+            if has_any_unc:
+                w.writerow([
+                    "# structure",
+                    "mean_mdr_gy_s",
+                    "mean_mdr_sigma",
+                    "voxel_mean_mdr_sigma",
+                    "mdr95_sigma",
+                    "mdr50_sigma",
+                    "mdr5_sigma",
+                ])
+                for name, d in self._drvhs.items():
+                    w.writerow([
+                        f"# {name}",
+                        f"{d['mean_mdr']:.6g}",
+                        f"{d.get('mean_mdr_sigma', 0.0):.6g}",
+                        f"{d.get('voxel_mean_mdr_sigma', 0.0):.6g}",
+                        f"{d.get('mdr95_sigma', 0.0):.6g}",
+                        f"{d.get('mdr50_sigma', 0.0):.6g}",
+                        f"{d.get('mdr5_sigma', 0.0):.6g}",
+                    ])
+            w.writerow([])
+            for name, d in self._drvhs.items():
+                if "volume_pct_lo" in d and "volume_pct_hi" in d:
+                    w.writerow([
+                        f"{name} DR (Gy/s)",
+                        f"{name} volume (%)",
+                        f"{name} volume_lo_sigma (%)",
+                        f"{name} volume_hi_sigma (%)",
+                    ])
+                    for x, y, y_lo, y_hi in zip(
+                        d["dr"], d["volume_pct"], d["volume_pct_lo"], d["volume_pct_hi"]
+                    ):
+                        w.writerow([f"{x:.6g}", f"{y:.4f}", f"{y_lo:.4f}", f"{y_hi:.4f}"])
+                else:
+                    w.writerow([f"{name} DR (Gy/s)", f"{name} volume (%)"])
+                    for x, y in zip(d["dr"], d["volume_pct"]):
+                        w.writerow([f"{x:.6g}", f"{y:.4f}"])
+                w.writerow([])
 
     def _on_export_drvh_csv(self):
         if not self._drvhs:
@@ -1467,26 +1767,8 @@ class DVHPanel(BasePanel):
         )
         if not path:
             return
-        prf = self._prf_spin.value()
-        tau_us = self._pulse_us_spin.value()
-        n_p = self._n_pulses_spin.value()
-        uhdr = self._uhdr_spin.value()
-        T_total = max((n_p - 1) / prf + tau_us / 1_000_000.0, 1e-12)
         try:
-            with open(path, "w", newline="", encoding="utf-8") as f:
-                w = csv.writer(f)
-                w.writerow(["# DRVH export — FLASH TPS"])
-                w.writerow(["# PRF (Hz)", prf])
-                w.writerow(["# Pulse duration (us)", tau_us])
-                w.writerow(["# N pulses", n_p])
-                w.writerow(["# T_irr (ms)", f"{T_total * 1000:.4f}"])
-                w.writerow(["# UHDR threshold (Gy/s)", uhdr])
-                w.writerow([])
-                for name, d in self._drvhs.items():
-                    w.writerow([f"{name} DR (Gy/s)", f"{name} volume (%)"])
-                    for x, y in zip(d["dr"], d["volume_pct"]):
-                        w.writerow([f"{x:.6g}", f"{y:.4f}"])
-                    w.writerow([])
+            self.export_drvh_csv(path)
         except OSError as exc:
             QMessageBox.critical(self, "Export Failed", f"Could not write CSV:\n{exc}")
             return

@@ -3,9 +3,12 @@
 import math
 
 import numpy as np
+import vtk
 
 import utils
 from panels.ct.views import PRESET_KEYS, WINDOWING_PRESETS
+from panels.profile_window import ProfileWindow
+from panels.uncertainty import sample_ct_line_profile
 
 _MIN_PARALLEL_SCALE = 0.5
 _MAX_PARALLEL_SCALE = 5000.0
@@ -159,6 +162,14 @@ class InteractionMixin:
                     self._capture_ref_point(x, y, ren)
                     self._abort_event(event)
                     return
+                if (
+                    bool(self.iren.GetShiftKey())
+                    and (self.image is not None or getattr(self, "_dose_raw", None) is not None)
+                    and self._profile_begin_drag(x, y, ren)
+                ):
+                    self._drag_left = True
+                    self._abort_event(event)
+                    return
             self._drag_left = True
         elif "Right" in event:
             self._drag_right = True
@@ -178,6 +189,13 @@ class InteractionMixin:
 
         if "Left" in event and self._contour_stroke is not None:
             self._contour_finish_stroke()
+            self._drag_left = False
+            self._drag_renderer = None
+            self._abort_event(event)
+            return
+
+        if "Left" in event and getattr(self, "_profile_drag", None) is not None:
+            self._profile_finish_drag(int(self.iren.GetEventPosition()[0]), int(self.iren.GetEventPosition()[1]))
             self._drag_left = False
             self._drag_renderer = None
             self._abort_event(event)
@@ -209,6 +227,13 @@ class InteractionMixin:
                 self._abort_event(event)
                 return
             self._contour_finish_stroke()
+
+        if getattr(self, "_profile_drag", None) is not None:
+            if self._drag_left:
+                self._profile_extend_drag(x, y)
+                self._abort_event(event)
+                return
+            self._profile_cancel_drag()
 
         with self._batch_render():
             if self._drag_renderer is not None and (
@@ -408,3 +433,104 @@ class InteractionMixin:
                 self._reset_mpr_clipping(d["renderer"])
             self._reset_3d_camera()
             self._render()
+
+    # ------------------------------------------------------------------
+    # 1D Line Profile sampling & interactive MPR Shift-drag tool
+    # ------------------------------------------------------------------
+
+    def _display_to_mpr_plane(self, view_name, x_px, y_px, renderer):
+        d = self.views.get(view_name)
+        if d is None:
+            return None, None
+        renderer.SetDisplayPoint(float(x_px), float(y_px), 0.0)
+        renderer.DisplayToWorld()
+        wp = renderer.GetWorldPoint()
+        w = wp[3] if wp[3] != 0.0 else 1.0
+        out_x, out_y = float(wp[0] / w), float(wp[1] / w)
+        axes = d["reslice"].GetResliceAxes()
+        if axes is not None:
+            lps_h = [0.0, 0.0, 0.0, 1.0]
+            axes.MultiplyPoint([out_x, out_y, 0.0, 1.0], lps_h)
+            lps = (float(lps_h[0]), float(lps_h[1]), float(lps_h[2]))
+        else:
+            lps = (out_x, out_y, 0.0)
+        return (out_x, out_y), lps
+
+    def _profile_begin_drag(self, x_px, y_px, renderer):
+        view_name = self._view_name_for_renderer(renderer)
+        if not view_name or view_name not in self.views:
+            return False
+        xy0, lps0 = self._display_to_mpr_plane(view_name, x_px, y_px, renderer)
+        if xy0 is None or lps0 is None:
+            return False
+
+        line_src = vtk.vtkLineSource()
+        line_src.SetPoint1(xy0[0], xy0[1], 0.12)
+        line_src.SetPoint2(xy0[0], xy0[1], 0.12)
+        mapper = vtk.vtkPolyDataMapper()
+        mapper.SetInputConnection(line_src.GetOutputPort())
+        actor = vtk.vtkActor()
+        actor.SetMapper(mapper)
+        actor.GetProperty().SetColor(0.20, 0.78, 1.00)
+        actor.GetProperty().SetLineWidth(2.0)
+        actor.PickableOff()
+        actor.UseBoundsOff()
+        renderer.AddActor(actor)
+
+        self._profile_drag = {
+            "view": view_name,
+            "renderer": renderer,
+            "p0": lps0,
+            "p1": lps0,
+            "line_src": line_src,
+            "actor": actor,
+        }
+        return True
+
+    def _profile_extend_drag(self, x_px, y_px):
+        drag = getattr(self, "_profile_drag", None)
+        if drag is None:
+            return
+        xy1, lps1 = self._display_to_mpr_plane(drag["view"], x_px, y_px, drag["renderer"])
+        if xy1 is None or lps1 is None:
+            return
+        drag["p1"] = lps1
+        drag["line_src"].SetPoint2(xy1[0], xy1[1], 0.12)
+        self._render()
+
+    def _profile_cancel_drag(self):
+        drag = getattr(self, "_profile_drag", None)
+        if drag is None:
+            return
+        drag["renderer"].RemoveActor(drag["actor"])
+        self._profile_drag = None
+        self._render()
+
+    def _profile_finish_drag(self, x_px, y_px):
+        drag = getattr(self, "_profile_drag", None)
+        if drag is None:
+            return
+        self._profile_extend_drag(x_px, y_px)
+        view_name = drag["view"]
+        p0, p1 = drag["p0"], drag["p1"]
+        self._profile_cancel_drag()
+        if float(np.linalg.norm(np.asarray(p1) - np.asarray(p0))) >= 0.5:
+            self._open_profile_window(view_name, p0, p1)
+
+    def _sample_profile(self, view_name, p0, p1=None, n_samples=None):
+        """Sample CT HU, scaled Dose (or Dose Rate), and scaled ``dose_sigma`` along a 3D line."""
+        if p1 is None and not isinstance(view_name, str):
+            p0, p1 = view_name, p0
+            view_name = "Axial"
+        return sample_ct_line_profile(self, str(view_name), p0, p1, n_samples=n_samples)
+
+    def _open_profile_window(self, view_name, p0, p1=None, n_samples=None):
+        """Sample a 3D line profile on ``view_name`` and display it in ``ProfileWindow``."""
+        profile = self._sample_profile(view_name, p0, p1, n_samples=n_samples)
+        win = ProfileWindow(self, profile)
+        wins = [w for w in getattr(self, "_profile_windows", []) if w.isVisible()]
+        wins.append(win)
+        self._profile_windows = wins
+        win.show()
+        win.raise_()
+        return win

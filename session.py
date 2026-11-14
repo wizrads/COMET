@@ -107,6 +107,8 @@ def save_study(title: str, app) -> Path:
         files["nifti_seg"] = ct._nifti_seg_path
     if getattr(ct, "_rtdose_path", None):
         files["rtdose"] = ct._rtdose_path
+    if getattr(ct, "_rtdose_unc_path", None):
+        files["rtdose_uncertainty"] = ct._rtdose_unc_path
     if getattr(ct, "rcf_image_path", None):
         files["rcf_image"] = ct.rcf_image_path
     if files:
@@ -265,6 +267,11 @@ def save_study(title: str, app) -> Path:
                 "dose_axis": dvh.dose_axis_combo.currentIndex(),
                 "vol_axis": dvh.vol_axis_combo.currentIndex(),
                 "dvh_type": dvh.dvh_type_combo.currentIndex(),
+                "show_uncertainty": (
+                    bool(dvh.show_unc_cb.isChecked())
+                    if hasattr(dvh, "show_unc_cb")
+                    else True
+                ),
                 "visibility": dvh_vis,
             }
         except Exception:
@@ -408,6 +415,15 @@ def _restore_study(path, app) -> None:
             problems.append(f"{label}: no loader available")
         else:
             _step(label, lambda p=p, fn=loader: fn(p), problems)
+
+    unc_p = files.get("rtdose_uncertainty")
+    if unc_p and getattr(ct, "_dose_raw", None) is not None and getattr(ct, "_dose_unc_raw", None) is None:
+        if Path(unc_p).exists():
+            from panels.uncertainty import apply_explicit_uncertainty_path
+
+            _step("RT Dose Uncertainty", lambda u=unc_p: apply_explicit_uncertainty_path(ct, u), problems)
+        else:
+            missing.append(f"RT Dose Uncertainty: {unc_p}")
 
     _step("CT view", lambda: _apply_ct_state(ct, data.get("ct", {})), problems)
     _step(
@@ -827,6 +843,8 @@ def _apply_dvh_state(dvh, d: dict) -> None:
         _set(dvh.dose_axis_combo, "setCurrentIndex", d.get("dose_axis"))
         _set(dvh.vol_axis_combo, "setCurrentIndex", d.get("vol_axis"))
         _set(dvh.dvh_type_combo, "setCurrentIndex", d.get("dvh_type"))
+        if hasattr(dvh, "show_unc_cb") and d.get("show_uncertainty") is not None:
+            _set(dvh.show_unc_cb, "setChecked", bool(d["show_uncertainty"]))
         vis = d.get("visibility", {})
         for i in range(dvh.struct_list.count()):
             item = dvh.struct_list.item(i)

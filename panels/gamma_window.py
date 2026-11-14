@@ -49,9 +49,15 @@ from panels.figures import (
     CLINICAL_FONT_STACK,
     _PUB_RC,
     apply_mpl_theme,
+    build_mc_records_figure,
     configure_mpl_typography,
     format_dose_stat,
     style_mpl_toolbar,
+)
+from panels.uncertainty import (
+    decimated_errorbar_indices,
+    infield_uncertainty_summary,
+    propagate_gaussian_smoothing_sigma,
 )
 
 # ── Channel & Calibration Constants ─────────────────────────────────────────
@@ -153,6 +159,9 @@ class GammaAnalysisResult:
     body_structure_name: str | None = None
     smooth_mm: float = 0.0
     global_norm: float = 0.0
+    sigma_ref: np.ndarray | None = None
+    sigma_ref_gy_overlap: np.ndarray | None = None
+    infield_mc_unc_pct: float | None = None
 
 
 # ── Pure-Physics Coordinate & Dosimetry Helpers ─────────────────────────────
@@ -297,20 +306,52 @@ def extract_coronal_reference_dose(ct) -> dict[str, Any]:
     else:
         dose_ref = vtk_to_numpy(scalars).reshape(ny_ref, nx_ref).astype(np.float64, copy=True)
 
+    sigma_ref: np.ndarray | None = None
+    unc_raw = getattr(ct, "_dose_unc_raw", None)
+    if unc_raw is not None and unc_raw.shape == dose_raw.shape:
+        unc_scaled = np.ascontiguousarray(unc_raw * gy_scale, dtype=np.float32)
+        unc_vtk = vtk.vtkImageData()
+        unc_vtk.SetDimensions(*dims)
+        unc_vtk.SetSpacing(*dose_spacing)
+        unc_vtk.SetOrigin(*dose_origin)
+        unc_vtk.GetPointData().SetScalars(
+            numpy_to_vtk(unc_scaled.ravel(), deep=True, array_type=vtk.VTK_FLOAT)
+        )
+        unc_reslice = vtk.vtkImageReslice()
+        unc_reslice.SetInputData(unc_vtk)
+        unc_reslice.SetOutputDimensionality(2)
+        unc_reslice.SetInterpolationModeToLinear()
+        unc_reslice.SetAutoCropOutput(True)
+        unc_reslice.SetBackgroundLevel(0.0)
+        unc_reslice.SetResliceAxesDirectionCosines(*dc)
+        unc_reslice.SetResliceAxesOrigin(*reslice_origin)
+        unc_reslice.SetOutputSpacing(float(sp_r), float(sp_u), 1.0)
+        unc_reslice.Update()
+        u_sc = unc_reslice.GetOutput().GetPointData().GetScalars()
+        if u_sc is not None and nx_ref > 0 and ny_ref > 0:
+            sigma_ref = vtk_to_numpy(u_sc).reshape(ny_ref, nx_ref).astype(np.float64, copy=True)
+
     if x_ref_mm.size > 1 and x_ref_mm[1] < x_ref_mm[0]:
         x_ref_mm = x_ref_mm[::-1].copy()
         dose_ref = dose_ref[:, ::-1].copy()
+        if sigma_ref is not None:
+            sigma_ref = sigma_ref[:, ::-1].copy()
     if y_ref_mm.size > 1 and y_ref_mm[1] < y_ref_mm[0]:
         y_ref_mm = y_ref_mm[::-1].copy()
         dose_ref = dose_ref[::-1, :].copy()
+        if sigma_ref is not None:
+            sigma_ref = sigma_ref[::-1, :].copy()
 
     dose_ref = np.maximum(dose_ref, 0.0)
+    if sigma_ref is not None:
+        sigma_ref = np.maximum(sigma_ref, 0.0)
     el = utils.edge_labels(dc, getattr(ct, "F", [1, 0, 0]), getattr(ct, "G", [0, 1, 0]), getattr(ct, "N", [0, 0, 1]))
 
     return {
         "x_ref_mm": x_ref_mm,
         "y_ref_mm": y_ref_mm,
         "dose_ref": dose_ref,
+        "sigma_ref": sigma_ref,
         "center_x": center_x,
         "center_y": center_y,
         "slice_index": slice_idx,
@@ -866,6 +907,17 @@ def compute_film_gamma_from_ct(
         smooth_mm=float(smooth_mm),
     )
 
+    sigma_ref_raw_gy = ref_info.get("sigma_ref")
+    sigma_ref_gy: np.ndarray | None = None
+    if sigma_ref_raw_gy is not None:
+        sigma_ref_gy = propagate_gaussian_smoothing_sigma(
+            sigma_ref_raw_gy,
+            x_ref_mm,
+            y_ref_mm,
+            body_mask=body_mask_2d,
+            smooth_mm=float(smooth_mm),
+        )
+
     pixel_size = float(ct.rcf_pixel_size_spin.value())
     offset_x = float(ct.rcf_offset_x_spin.value())
     offset_y = float(ct.rcf_offset_y_spin.value())
@@ -902,6 +954,16 @@ def compute_film_gamma_from_ct(
         cal_b=cal_b,
         cal_n=cal_n,
     )
+
+    sigma_ref_cal: np.ndarray | None = None
+    if sigma_ref_gy is not None:
+        if calibration_mode == CAL_RELATIVE:
+            dx_r = abs(float(x_ref_mm[1] - x_ref_mm[0])) if x_ref_mm.size > 1 else 1.0
+            dy_r = abs(float(y_ref_mm[1] - y_ref_mm[0])) if y_ref_mm.size > 1 else 1.0
+            ref_pk = _robust_ref_dose(dose_ref_gy, dx_r, dy_r, max(float(cutoff_pct) / 100.0, 0.05))
+            sigma_ref_cal = (100.0 / ref_pk) * sigma_ref_gy if ref_pk > 0.0 else np.zeros_like(sigma_ref_gy)
+        else:
+            sigma_ref_cal = sigma_ref_gy.copy()
 
     # Overlap bounding box in Coronal (X_view, Y_view) mm
     ox_min = max(float(x_ref_mm[0]), float(x_eval_mm[0]))
@@ -968,6 +1030,14 @@ def compute_film_gamma_from_ct(
             body_structure_name=resolved_body_name,
             smooth_mm=float(smooth_mm),
             global_norm=0.0,
+            sigma_ref=sigma_ref_cal,
+            sigma_ref_gy_overlap=sigma_ref_gy,
+            infield_mc_unc_pct=(
+                infield_uncertainty_summary(dose_ref_gy, sigma_ref_gy)[1]
+                if sigma_ref_gy is not None
+                and infield_uncertainty_summary(dose_ref_gy, sigma_ref_gy) is not None
+                else None
+            ),
         )
 
     x_ref_c = x_ref_mm[rx_mask]
@@ -1089,6 +1159,19 @@ def compute_film_gamma_from_ct(
 
     peak_xy = _robust_peak_xy(dose_ref_for_gamma, x_ref_c, y_ref_c)
 
+    sigma_ref_gy_ov: np.ndarray | None = None
+    infield_mc_pct: float | None = None
+    if sigma_ref_gy is not None:
+        sigma_ref_gy_ov = sigma_ref_gy[np.ix_(ry_mask, rx_mask)].copy()
+        dose_gy_ov = dose_ref_gy[np.ix_(ry_mask, rx_mask)]
+        if abs(rotation_deg) >= 1e-7:
+            dose_gy_for_unc = np.where(ref_inside_film, dose_gy_ov, 0.0)
+        else:
+            dose_gy_for_unc = dose_gy_ov
+        unc_summary = infield_uncertainty_summary(dose_gy_for_unc, sigma_ref_gy_ov, threshold_frac=0.50)
+        if unc_summary is not None:
+            infield_mc_pct = unc_summary[1]
+
     return GammaAnalysisResult(
         x_ref_mm=x_ref_mm,
         y_ref_mm=y_ref_mm,
@@ -1125,6 +1208,9 @@ def compute_film_gamma_from_ct(
         body_structure_name=resolved_body_name,
         smooth_mm=float(smooth_mm),
         global_norm=float(global_norm),
+        sigma_ref=sigma_ref_cal,
+        sigma_ref_gy_overlap=sigma_ref_gy_ov,
+        infield_mc_unc_pct=infield_mc_pct,
     )
 
 
@@ -1177,6 +1263,20 @@ def _sample_profile_1d(
         prof_ref = np.full_like(coords, np.nan)
         d_ref_pt = float("nan")
 
+    prof_sigma_ref: np.ndarray | None = None
+    sigma_ref_pt = float("nan")
+    if (
+        res.sigma_ref is not None
+        and res.sigma_ref.shape == res.dose_ref.shape
+        and res.x_ref_mm.size >= 2
+        and res.y_ref_mm.size >= 2
+    ):
+        rgi_sig = RegularGridInterpolator(
+            (res.y_ref_mm, res.x_ref_mm), res.sigma_ref, bounds_error=False, fill_value=np.nan
+        )
+        prof_sigma_ref = np.maximum(rgi_sig(pts_q), 0.0)
+        sigma_ref_pt = float(rgi_sig([[cross_y, cross_x]])[0])
+
     if res.x_eval_mm.size >= 2 and res.y_eval_mm.size >= 2:
         film_masked = np.where(res.in_film_mask, res.dose_eval, np.nan)
         rgi_film = RegularGridInterpolator(
@@ -1199,11 +1299,13 @@ def _sample_profile_1d(
     return {
         "coords": coords,
         "prof_ref": prof_ref,
+        "prof_sigma_ref": prof_sigma_ref,
         "prof_film": prof_film,
         "coord_label": coord_label,
         "title": title,
         "marker_pos": marker_pos,
         "d_ref_pt": d_ref_pt,
+        "sigma_ref_pt": sigma_ref_pt,
         "d_film_pt": d_film_pt,
         "gamma_pt": gamma_pt,
     }
@@ -1672,6 +1774,7 @@ class GammaWindow(QDialog):
         return (
             id(ct.image),
             id(ct._dose_raw),
+            id(getattr(ct, "_dose_unc_raw", None)),
             round(gy_scale, 9),
             is_norm,
             rx_gy,
@@ -1859,6 +1962,8 @@ class GammaWindow(QDialog):
 
         norm_tag = "Local" if res.is_local else "Global"
         cond_bits = []
+        if res.infield_mc_unc_pct is not None and np.isfinite(res.infield_mc_unc_pct):
+            cond_bits.append(f"MC ±{res.infield_mc_unc_pct:.1f}%")
         if res.use_body_mask and res.body_structure_name:
             cond_bits.append(f"Clip: {res.body_structure_name}")
         if res.smooth_mm > 1e-6:
@@ -2069,6 +2174,7 @@ class GammaWindow(QDialog):
                 fontsize=10.0,
                 fontweight="bold",
                 color="#111827" if publication else colors["text"],
+                labelpad=8 if cbar_lbl == "γ" else 4,
             )
             cb.ax.tick_params(
                 labelsize=9.5,
@@ -2111,12 +2217,52 @@ class GammaWindow(QDialog):
         prof = _sample_profile_1d(res, cx, cy, self.profile_axis_combo.currentText())
         coords = prof["coords"]
         p_ref = prof["prof_ref"]
+        p_sig = prof["prof_sigma_ref"]
         p_film = prof["prof_film"]
 
-        ref_col = "#1d4ed8" if (publication or theme.current_mode() == "light") else colors["accent_hi"]
+        ref_col = "#0072B2" if (publication or theme.current_mode() == "light") else colors["accent_hi"]
         film_col = "#ea580c" if (publication or theme.current_mode() == "light") else "#fb923c"
         muted_col = "#64748b" if publication else colors["muted"]
         text_col = "#111827" if publication else colors["text"]
+
+        has_prof_unc = (
+            p_sig is not None
+            and p_sig.shape == p_ref.shape
+            and bool(np.any(np.isfinite(p_sig)))
+        )
+        ref_label = "TOPAS RT Dose (±1σ)" if has_prof_unc else "TOPAS RT Dose"
+        hi_vals = p_ref
+
+        if has_prof_unc:
+            sig_clean = np.where(np.isfinite(p_sig), np.maximum(p_sig, 0.0), 0.0)
+            y_lo = np.maximum(0.0, p_ref - sig_clean)
+            y_hi = p_ref + sig_clean
+            hi_vals = y_hi
+            ax_prof.fill_between(
+                coords,
+                y_lo,
+                y_hi,
+                color=ref_col,
+                alpha=0.22,
+                linewidth=0,
+                zorder=2,
+                label="_nolegend_",
+            )
+            valid_idx = np.where(np.isfinite(p_ref) & np.isfinite(p_sig))[0]
+            if valid_idx.size > 0:
+                pick = valid_idx[decimated_errorbar_indices(valid_idx.size, target_bars=20)]
+                ax_prof.errorbar(
+                    coords[pick],
+                    p_ref[pick],
+                    yerr=[p_ref[pick] - y_lo[pick], y_hi[pick] - p_ref[pick]],
+                    fmt="none",
+                    ecolor=ref_col,
+                    capsize=2.5,
+                    elinewidth=0.9,
+                    alpha=0.75,
+                    zorder=3,
+                    label="_nolegend_",
+                )
 
         ax_prof.plot(
             coords,
@@ -2125,8 +2271,8 @@ class GammaWindow(QDialog):
             color=ref_col,
             linewidth=2.1,
             solid_capstyle="round",
-            label="TOPAS RT Dose",
-            zorder=3,
+            label=ref_label,
+            zorder=4,
         )
         ax_prof.plot(
             coords,
@@ -2136,7 +2282,7 @@ class GammaWindow(QDialog):
             linewidth=2.0,
             dash_capstyle="round",
             label="Registered Film",
-            zorder=4,
+            zorder=5,
         )
         ax_prof.axvline(
             prof["marker_pos"],
@@ -2150,7 +2296,7 @@ class GammaWindow(QDialog):
 
         finite_vals = np.concatenate(
             [
-                p_ref[np.isfinite(p_ref)],
+                hi_vals[np.isfinite(hi_vals)],
                 p_film[np.isfinite(p_film)],
             ]
         )
@@ -2169,7 +2315,13 @@ class GammaWindow(QDialog):
 
         pt_bits = []
         if np.isfinite(prof["d_ref_pt"]):
-            pt_bits.append(f"Ref {format_dose_stat(prof['d_ref_pt'], 2)} {res.short_unit}")
+            if np.isfinite(prof["sigma_ref_pt"]):
+                pt_bits.append(
+                    f"Ref {format_dose_stat(prof['d_ref_pt'], 2)} ± "
+                    f"{format_dose_stat(prof['sigma_ref_pt'], 2)} {res.short_unit}"
+                )
+            else:
+                pt_bits.append(f"Ref {format_dose_stat(prof['d_ref_pt'], 2)} {res.short_unit}")
         if np.isfinite(prof["d_film_pt"]):
             pt_bits.append(f"Film {format_dose_stat(prof['d_film_pt'], 2)} {res.short_unit}")
         if np.isfinite(prof["gamma_pt"]):
@@ -2251,14 +2403,26 @@ class GammaWindow(QDialog):
                 "# Coronal Slice",
                 f"{res.slice_index + 1} ({res.slice_axis_name} = {res.slice_coord_mm:.3f} mm)",
             ])
-            w.writerow([
+            if res.infield_mc_unc_pct is not None and np.isfinite(res.infield_mc_unc_pct):
+                w.writerow(["# In-Field MC Uncertainty (1-sigma %)", f"{res.infield_mc_unc_pct:.2f}"])
+
+            has_sig_ov = (
+                res.sigma_ref_gy_overlap is not None
+                and res.sigma_ref_gy_overlap.shape == res.dose_ref_overlap.shape
+            )
+            cols = [
                 "x_mm",
                 "y_mm",
                 f"dose_ref_{res.short_unit}",
+            ]
+            if has_sig_ov:
+                cols.append("ref_dose_sigma_gy")
+            cols.extend([
                 f"dose_film_{res.short_unit}",
                 "gamma",
                 "passed",
             ])
+            w.writerow(cols)
             for iy, yv in enumerate(res.y_gamma_mm):
                 for ix, xv in enumerate(res.x_gamma_mm):
                     gv = res.gamma_map[iy, ix]
@@ -2266,20 +2430,33 @@ class GammaWindow(QDialog):
                         continue
                     dr = res.dose_ref_overlap[iy, ix]
                     df = film_on_ref[iy, ix]
-                    w.writerow([
+                    row = [
                         f"{xv:.4f}",
                         f"{yv:.4f}",
                         f"{dr:.6g}",
+                    ]
+                    if has_sig_ov:
+                        sg = res.sigma_ref_gy_overlap[iy, ix]
+                        row.append(f"{sg:.6g}" if np.isfinite(sg) else "")
+                    row.extend([
                         f"{df:.6g}" if np.isfinite(df) else "",
                         f"{gv:.4f}",
                         "1" if gv <= 1.0 else "0",
                     ])
+                    w.writerow(row)
 
     def export_gamma_pdf(self, path: str):
         """Write a white-canvas publication 2x2 Gamma QA report PDF to ``path``."""
         res = self.last_result
         if res is None:
             raise ValueError("No gamma analysis result available to export.")
+
+        mc_records = getattr(self.ct, "_mc_records", None)
+        mc_tag = (
+            f"  ·  MC ±{res.infield_mc_unc_pct:.1f}% (1σ)"
+            if (res.infield_mc_unc_pct is not None and np.isfinite(res.infield_mc_unc_pct))
+            else ""
+        )
 
         with mpl.rc_context(_PUB_RC):
             fig = plt.figure(figsize=(11.0, 7.6))
@@ -2290,16 +2467,32 @@ class GammaWindow(QDialog):
             norm_tag = "Local" if res.is_local else "Global"
             fig.suptitle(
                 f"2D Film Gamma Analysis  ·  Pass Rate (γ ≤ 1): {pr_txt}  ·  "
-                f"{res.dose_pct:.1f}% / {res.dta_mm:.2f} mm ({norm_tag})  ·  "
+                f"{res.dose_pct:.1f}% / {res.dta_mm:.2f} mm ({norm_tag}){mc_tag}  ·  "
                 f"Coronal Slice {res.slice_index + 1} ({res.slice_axis_name} = {res.slice_coord_mm:.2f} mm)",
-                fontsize=12.5,
+                fontsize=12.0,
                 fontweight="bold",
                 color="#111827",
                 y=0.985,
             )
             with PdfPages(path) as pdf:
                 pdf.savefig(fig, bbox_inches="tight", pad_inches=0.08)
-            plt.close(fig)
+                plt.close(fig)
+
+                if mc_records:
+                    extra_rows = []
+                    if res.infield_mc_unc_pct is not None and np.isfinite(res.infield_mc_unc_pct):
+                        extra_rows.append(
+                            ("Coronal In-Field MC Uncertainty (1σ)", f"±{res.infield_mc_unc_pct:.2f}%")
+                        )
+                    fig_rec = build_mc_records_figure(
+                        mc_records,
+                        title="2D Film Gamma QA",
+                        extra_rows=extra_rows or None,
+                        figsize=(11.0, 7.6),
+                    )
+                    if fig_rec is not None:
+                        pdf.savefig(fig_rec, bbox_inches="tight", pad_inches=0.08)
+                        plt.close(fig_rec)
 
     def _on_export_csv(self):
         if self.last_result is None:

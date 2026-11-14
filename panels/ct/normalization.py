@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 import utils
 from panels.base import NoScrollDoubleSpinBox
 from panels.ct.structures import _render_panel
+from panels.uncertainty import compute_anchor_uncertainty_line
 
 
 def _fmt_radius_mm(r):
@@ -579,8 +580,12 @@ class NormalizationMixin:
         head = {"click": "Click", "centroid": "Centroid", "dvh_stat": "DVH"}[
             self.ref_anchor_mode
         ]
+        unc_line = compute_anchor_uncertainty_line(self)
         if self.ref_point_anchor_value is None:
-            self.ref_point_lbl.setText(f"{head}: not set")
+            txt = f"{head}: not set"
+            if unc_line:
+                txt += f"\n{unc_line}"
+            self.ref_point_lbl.setText(txt)
             return
         target_dose = self.prescription_dose * (self.ref_target_pct / 100.0)
         coord = ""
@@ -594,12 +599,15 @@ class NormalizationMixin:
                 float(self.dose_scale_spin.value())
                 if hasattr(self, "dose_scale_spin") else 1.0
             )
-            self.ref_point_lbl.setText(
+            txt = (
                 f"{coord}{summary}\n"
                 f"Raw {self.ref_point_anchor_value:.6g} Gy, scaled to "
                 f"{target_dose:.2f} Gy "
                 f"({self.ref_target_pct:.1f}% × Rx, ×{eff_scale:.3f})"
             )
+            if unc_line:
+                txt += f"\n{unc_line}"
+            self.ref_point_lbl.setText(txt)
 
     def _on_prescription_dose_changed(self, value):
         self.prescription_dose = float(value)
