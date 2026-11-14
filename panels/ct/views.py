@@ -27,10 +27,7 @@ RULER_COLOR = (0.5, 1.0, 0.5)
 
 
 class ViewsMixin:
-    def _build_views_section(self, sb):
-        # ── 2 · View Controls ───────────────────────────────────────────────
-        _, vc = self._collapsible_section("2 · View Controls", sb, expanded=True)
-
+    def _build_views_section(self, vc):
         vc.addWidget(QLabel("Windowing"))
         self.wl_window_slider = self._make_slider(1, 3000, 400)
         self.wl_level_slider = self._make_slider(-1024, 3000, 40)
@@ -69,8 +66,7 @@ class ViewsMixin:
         vc.addWidget(btn_rulers)
 
     def _build_flip_section(self, sb):
-        # ── Orientation / Flip ──────────────────────────────────────────────
-        _, flip_layout = self._collapsible_section("Orientation · Flip", sb)
+        _, flip_layout = self._collapsible_section("Flip", sb)
         flip_row = QHBoxLayout()
         for axis in ("X", "Y", "Z"):
             btn = QPushButton(f"Flip {axis}")

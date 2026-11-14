@@ -1151,7 +1151,7 @@ class MonteCarloPanel(BasePanel):
         if reply != QMessageBox.Yes:
             self._console_sig.emit(
                 f"Dose output ready: {dose_path}\n"
-                "(Load it later via the CT tab → 1 · Load Data → Load RTDose.)\n"
+                "(Load it later via the CT tab → Data → Load RTDose.)\n"
             )
             return
 
@@ -1174,16 +1174,14 @@ class MonteCarloPanel(BasePanel):
             ct.dose_display_combo.setCurrentText("Color wash")
         except Exception:
             pass
-        dn = getattr(ct, "_dn_section_body", None)
-        if dn is not None and hasattr(dn, "_section_btn"):
-            dn._section_btn.setChecked(True)
+        ct.open_section("dose")
 
         self.app.navigate_to("ct")
         if hasattr(self.app, "home_panel"):
             self.app.home_panel.refresh_status()
         self.app.statusBar().showMessage(
             "Dose loaded into the CT viewer and the DVH tab — set the "
-            "reference point / prescription in '5 · Dose Normalization', "
+            "reference point / prescription in the Dose section, "
             "then open the DVH tab to evaluate the plan."
         )
 

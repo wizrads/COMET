@@ -307,6 +307,16 @@ def load_study(path: str | Path, app) -> None:
     missing file or a panel that has moved on since the study was written
     degrades that one section instead of losing the whole study.
     """
+    ct = app.ct_panel
+    ct._restoring = True   # open one sidebar section at the end, not per file
+    try:
+        _restore_study(path, app)
+    finally:
+        ct._restoring = False
+    ct.open_section_for_loaded()
+
+
+def _restore_study(path, app) -> None:
     path = Path(path)
     data = yaml.safe_load(path.read_text())
     if not isinstance(data, dict):

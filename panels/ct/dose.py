@@ -34,10 +34,7 @@ class DoseMixin:
         (400, (1.00, 0.00, 0.50)),   # magenta
     ]
 
-    def _build_dose_section(self, sb):
-        # ── 4 · Dose Visualization ──────────────────────────────────────────
-        _, dv = self._collapsible_section("4 · Dose Visualization", sb, expanded=True)
-
+    def _build_dose_section(self, dv):
         # Mutually-exclusive dose display: off, colour wash, or isodose lines.
         dv.addWidget(QLabel("Dose display"))
         self.dose_display_combo = QComboBox()

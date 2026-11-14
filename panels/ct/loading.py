@@ -64,10 +64,7 @@ def _nifti_label_metadata(path):
 
 
 class LoadingMixin:
-    def _build_loading_section(self, sb):
-        # ── 1 · Load Data (essential — all loaders in one place) ────────────
-        _, ld = self._collapsible_section("1 · Load Data", sb, expanded=True)
-
+    def _build_loading_section(self, ld):
         btn_load = QPushButton("Open CT  (DICOM / NIfTI)…")
         btn_load.setObjectName("primaryButton")
         btn_load.clicked.connect(self._on_load)
@@ -89,7 +86,6 @@ class LoadingMixin:
         ld.addWidget(self.info_label)
 
     def _build_export_section(self, sb):
-        # ── Export ──────────────────────────────────────────────────────────
         _, ex = self._collapsible_section("Export", sb)
         btn_nifti = QPushButton("Save NIfTI (.nii.gz)")
         btn_nifti.clicked.connect(self._on_save_nifti)
@@ -216,6 +212,7 @@ class LoadingMixin:
         # resize event; we trigger the same effect by deferring one extra
         # camera reset + render to the next event-loop tick.
         QTimer.singleShot(0, self._refit_after_load)
+        self.open_section("view")
         self.app.statusBar().showMessage(f"Loaded: {path}")
 
     def _refit_after_load(self):
@@ -426,6 +423,7 @@ class LoadingMixin:
 
         self._add_structures_to_list(new_structures)
         self.rtstruct_path = path
+        self.open_section("structures")
         self.render_window.Render()
         self.app.home_panel.refresh_status()
         note = f" (skipped {', '.join(skipped)})" if skipped else ""
@@ -518,6 +516,7 @@ class LoadingMixin:
 
         self._add_structures_to_list(new_structures)
         self._nifti_seg_path = path
+        self.open_section("structures")
         self.render_window.Render()
         self.app.home_panel.refresh_status()
         metadata_note = (
@@ -610,6 +609,7 @@ class LoadingMixin:
         # Dose cloud in the 3D viewport — built here so it appears as soon as
         # a dose distribution exists.
         self._update_dose_3d()
+        self.open_section("dose")
         self.render_window.Render()
         self.app.home_panel.refresh_status()
 

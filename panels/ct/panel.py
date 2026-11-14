@@ -164,18 +164,21 @@ class CTViewerPanel(
         sb = QVBoxLayout(sidebar_inner)
         sb.setContentsMargins(6, 6, 6, 6)
         sb.setSpacing(4)
-        self._build_loading_section(sb)
-        self._build_views_section(sb)
-        self._build_structures_section(sb)
-        self._build_dose_section(sb)
-        self._build_normalization_section(sb)
-        self._build_contouring_section(sb)
-        # ════ Non-essential tools (kept at the bottom, collapsed) ═══════════
-        self._build_flip_section(sb)
-        self._build_export_section(sb)
-        self._build_trim_section(sb)
-        sb.addWidget(self._separator())
-        self._build_film_section(sb)
+        # Five accordion sections; loaders open the one for what they loaded.
+        self._restoring = False   # session restore opens one section at the end
+        self.sections, lay, group = {}, {}, []
+        for key in ("data", "view", "structures", "dose", "more"):
+            self.sections[key], lay[key] = self._collapsible_section(
+                key.title(), sb, expanded=key == "data", group=group)
+        self._build_loading_section(lay["data"])
+        self._build_views_section(lay["view"])
+        self._build_structures_section(lay["structures"])
+        self._build_contouring_section(lay["structures"])
+        self._build_dose_section(lay["dose"])
+        self._build_normalization_section(lay["dose"])
+        for build in (self._build_film_section, self._build_trim_section,
+                      self._build_flip_section, self._build_export_section):
+            build(lay["more"])
         sb.addStretch()
 
         # ---- VTK area: toolbar + _VtkArea (VTK widget + overlay slice bars) --
@@ -344,6 +347,25 @@ class CTViewerPanel(
         self.app.statusBar().showMessage(
             "Ready — click 'Open DICOM / NIfTI...' to load data"
         )
+
+    def open_section(self, key):
+        if not self._restoring:
+            self.sections[key]._section_btn.setChecked(True)
+
+    def open_section_for_loaded(self):
+        if self.dose_image is not None:
+            self.open_section("dose")
+        elif self.structures:
+            self.open_section("structures")
+        elif self.image is not None:
+            self.open_section("view")
+
+    def _subheading(self, layout, text, tip):
+        layout.addWidget(self._separator())
+        lbl = QLabel(text)
+        lbl.setStyleSheet("font-weight: 600;")
+        lbl.setToolTip(tip)
+        layout.addWidget(lbl)
 
     # ------------------------------------------------------------------
     # Renderer / text helpers

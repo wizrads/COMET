@@ -27,11 +27,8 @@ from panels.base import NoScrollSpinBox
 
 
 class ContouringMixin:
-    def _build_contouring_section(self, sb):
-        # ── 6 · Contouring (optional — draw your own structures) ────────────
-        self._contour_body, cn = self._collapsible_section("6 · Contouring", sb)
-
-        cn.addWidget(QLabel(
+    def _build_contouring_section(self, cn):
+        self._subheading(cn, "Contouring", (
             "Draw a structure directly on the MPR views. Contours are shared\n"
             "by all views and the 3D scene, and behave like any loaded ROI\n"
             "(PTV selection, collimator, DVH)."

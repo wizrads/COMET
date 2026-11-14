@@ -20,10 +20,7 @@ import utils
 
 
 class StructuresMixin:
-    def _build_structures_section(self, sb):
-        # ── 3 · Contours (RTStruct / NIfTI seg) ─────────────────────────────
-        _, ct = self._collapsible_section("3 · Contours", sb, expanded=True)
-
+    def _build_structures_section(self, ct):
         ct.addWidget(QLabel("Structures  (click name to toggle visibility)"))
         self.struct_list = QListWidget()
         self.struct_list.setMaximumHeight(120)
@@ -52,8 +49,7 @@ class StructuresMixin:
         ct.addWidget(self.ptv_combo)
 
     def _build_trim_section(self, sb):
-        # ── Advanced · Trim Contours ────────────────────────────────────────
-        _, tr = self._collapsible_section("Advanced · Trim Contours", sb)
+        _, tr = self._collapsible_section("Trim Contours", sb)
 
         _trim_note = QLabel(
             "⚠ Only use if the CT's ImagePositionPatient was NOT corrected.\n"

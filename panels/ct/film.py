@@ -24,16 +24,12 @@ class FilmMixin:
     RCF_DEPTH_OFFSET_MM = 0.05
 
     def _build_film_section(self, sb):
-        # ── RCF film overlay ------------------------------------------------
-        _, rcf = self._collapsible_section("RCF Film Overlay", sb)
-        rcf_note = QLabel(
-            "Import a coronal film image and manually register its anatomical "
-            "landmarks to the CT/dose plane. This is a visual relative-dose "
+        body, rcf = self._collapsible_section("RCF Film Overlay", sb)
+        body._section_btn.setToolTip(
+            "Import a coronal film image and manually register its anatomical\n"
+            "landmarks to the CT/dose plane. This is a visual relative-dose\n"
             "comparison; image colors are not converted to Gy."
         )
-        rcf_note.setWordWrap(True)
-        rcf_note.setStyleSheet("color: #888; font-size: 11px;")
-        rcf.addWidget(rcf_note)
 
         self.rcf_load_btn = QPushButton("Load RCF Image...")
         self.rcf_load_btn.clicked.connect(self._on_load_rcf_image)

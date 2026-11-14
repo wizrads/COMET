@@ -16,17 +16,11 @@ from panels.base import NoScrollDoubleSpinBox
 
 
 class NormalizationMixin:
-    def _build_normalization_section(self, sb):
-        # ── 5 · Dose Normalization / Planning ───────────────────────────────
-        self._dn_section_body, dn = self._collapsible_section(
-            "5 · Dose Normalization", sb
-        )
-
-        dn.addWidget(QLabel(
+    def _build_normalization_section(self, dn):
+        self._subheading(dn, "Dose Normalization", (
             "Set a reference point and prescription dose to rescale\n"
             "the display so D_anchor = Target% × Rx."
         ))
-        dn.addWidget(self._separator())
 
         dn.addWidget(QLabel("Prescription Dose (Gy)"))
         self.prescription_dose_spin = NoScrollDoubleSpinBox()
