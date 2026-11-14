@@ -313,6 +313,17 @@ def inspect_ap_file(path: str | os.PathLike[str]) -> dict:
     width_mm = float(x_max - x_min)
     height_mm = float(y_max - y_min)
     max_r_mm = float(np.max(np.hypot(arr[:, 0], arr[:, 1])))
+    area_mm2 = (
+        0.5
+        * float(
+            abs(
+                np.dot(arr[:, 0], np.roll(arr[:, 1], -1))
+                - np.dot(arr[:, 1], np.roll(arr[:, 0], -1))
+            )
+        )
+        if len(arr) >= 3
+        else 0.0
+    )
 
     unique_pts = count
     if len(pts) >= 2 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) <= 1e-6:
@@ -324,6 +335,8 @@ def inspect_ap_file(path: str | os.PathLike[str]) -> dict:
         "points": pts,
         "width_mm": width_mm,
         "height_mm": height_mm,
+        "area_mm2": area_mm2,
+        "area_cm2": area_mm2 / 100.0,
         "max_radius_mm": max_r_mm,
         "radius_cm": (max_r_mm / 10.0) if max_r_mm > 0.0 else 1.0,
     }
@@ -587,3 +600,376 @@ def inspect_dicom_dose(path: str | os.PathLike[str]) -> dict | None:
         "nonzero_voxels": nonzero,
         "total_voxels": int(dose_gy.size),
     }
+
+
+_DICOM_PATIENT_TYPE_RE = re.compile(
+    r'^[ \t]*sc?:[ \t]*Ge/([^\s=/]+)/Type[ \t]*=[ \t]*"TsDicomPatient"',
+    re.MULTILINE,
+)
+_PATIENT_HL_RE = re.compile(
+    r"^[ \t]*dc?:[ \t]*Ge/PatientHL[ \t]*=[ \t]*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)[ \t]*(mm|cm|m)\b",
+    re.MULTILINE,
+)
+_SCORER_PROP_RE = re.compile(
+    r'^[ \t]*[sbidu]v?c?:[ \t]*Sc/([^\s=/]+)/(Component|OutputType|Quantity)[ \t]*=[ \t]*"([^"]*)"',
+    re.MULTILINE,
+)
+
+
+def find_dicom_patient_components(content: str) -> list[str]:
+    """Return ordered ``TsDicomPatient`` component names in ``content``."""
+    comps = list(dict.fromkeys(_DICOM_PATIENT_TYPE_RE.findall(content)))
+    if "Patient" not in comps and re.search(
+        r'^[ \t]*sc?:[ \t]*Ge/Patient/DicomDirectory[ \t]*=',
+        content,
+        re.MULTILINE,
+    ):
+        comps.append("Patient")
+    return comps
+
+
+def extract_dicom_directory(content: str, comp_name: str = "Patient") -> str | None:
+    """Return uncommented ``Ge/<comp_name>/DicomDirectory`` string if present."""
+    m = re.search(
+        rf'^[ \t]*sc?:[ \t]*Ge/{re.escape(comp_name)}/DicomDirectory[ \t]*=[ \t]*"([^"]+)"',
+        content,
+        re.MULTILINE,
+    )
+    return m.group(1).strip() if m else None
+
+
+def extract_template_patient_hl_cm(content: str) -> float | None:
+    """Extract numeric ``Ge/PatientHL`` half-length in cm if declared."""
+    m = _PATIENT_HL_RE.search(content)
+    if not m:
+        return None
+    scale_mm = _LENGTH_UNIT_TO_MM.get(m.group(2))
+    if scale_mm is None:
+        return None
+    try:
+        val_cm = float(m.group(1)) * scale_mm / 10.0
+    except ValueError:
+        return None
+    return val_cm if val_cm > 0.0 else None
+
+
+def fast_dicom_box_half_lengths_cm(
+    dicom_dir: str | os.PathLike[str] | None,
+) -> tuple[float, float, float] | None:
+    """Compute CT half-lengths ``(hlx_cm, hly_cm, hlz_cm)`` from first/last DICOM headers only."""
+    if not dicom_dir or not os.path.isdir(dicom_dir):
+        return None
+    try:
+        with os.scandir(dicom_dir) as it:
+            all_files = sorted(
+                entry.path
+                for entry in it
+                if entry.is_file() and not entry.name.startswith(".")
+            )
+    except OSError:
+        return None
+    if not all_files:
+        return None
+
+    dcm_files = [p for p in all_files if p.lower().endswith(".dcm")] or all_files
+    try:
+        import pydicom
+
+        first = pydicom.dcmread(dcm_files[0], stop_before_pixels=True, force=True)
+        last = (
+            pydicom.dcmread(dcm_files[-1], stop_before_pixels=True, force=True)
+            if len(dcm_files) > 1
+            else first
+        )
+        cols = int(getattr(first, "Columns", 0) or 0)
+        rows = int(getattr(first, "Rows", 0) or 0)
+        if cols <= 0 or rows <= 0:
+            return None
+        ps = [float(v) for v in getattr(first, "PixelSpacing", [1.0, 1.0])]
+        row_sp_mm, col_sp_mm = float(ps[0]), float(ps[1])
+        iop = [float(v) for v in getattr(first, "ImageOrientationPatient", [1, 0, 0, 0, 1, 0])]
+        row_dir = np.abs(np.asarray(iop[0:3], dtype=np.float64))
+        col_dir = np.abs(np.asarray(iop[3:6], dtype=np.float64))
+        slc_dir = np.abs(np.cross(iop[0:3], iop[3:6]))
+        norm_s = float(np.linalg.norm(slc_dir))
+        slc_dir = slc_dir / norm_s if norm_s > 1e-9 else np.array([0.0, 0.0, 1.0])
+
+        dz_mm = 0.0
+        n_slices = len(dcm_files)
+        if (
+            n_slices > 1
+            and hasattr(first, "ImagePositionPatient")
+            and hasattr(last, "ImagePositionPatient")
+        ):
+            ipp0 = np.asarray([float(v) for v in first.ImagePositionPatient], dtype=np.float64)
+            ipp1 = np.asarray([float(v) for v in last.ImagePositionPatient], dtype=np.float64)
+            dz_mm = float(np.linalg.norm(ipp1 - ipp0)) / float(n_slices - 1)
+        if dz_mm <= 1e-6:
+            dz_mm = float(
+                getattr(first, "SpacingBetweenSlices", 0.0)
+                or getattr(first, "SliceThickness", 1.0)
+                or 1.0
+            )
+            dz_mm = abs(dz_mm)
+
+        ext_mm = (
+            float(cols) * col_sp_mm * row_dir
+            + float(rows) * row_sp_mm * col_dir
+            + float(n_slices) * dz_mm * slc_dir
+        )
+        hl_cm = (
+            float(ext_mm[0] / 20.0),
+            float(ext_mm[1] / 20.0),
+            float(ext_mm[2] / 20.0),
+        )
+        if min(hl_cm) <= 0.0:
+            return None
+        return hl_cm
+    except Exception:
+        return None
+
+
+def compute_ct_half_lengths_cm(
+    ct_panel,
+    content: str,
+) -> tuple[float, float, float]:
+    """Determine CT bounding-box half-lengths ``(hlx_cm, hly_cm, hlz_cm)`` in LPS."""
+    ct_img = getattr(ct_panel, "image", None) if ct_panel is not None else None
+    if ct_img is not None:
+        dims = np.asarray(ct_img.GetDimensions(), dtype=np.float64)
+        sp = np.asarray(ct_img.GetSpacing(), dtype=np.float64)
+        if dims.size >= 3 and np.all(dims > 0) and np.all(sp > 0):
+            hl_vtk = dims * sp / 20.0
+            f_vec = getattr(ct_panel, "F", None)
+            g_vec = getattr(ct_panel, "G", None)
+            n_vec = getattr(ct_panel, "N", None)
+            if f_vec is not None and g_vec is not None and n_vec is not None:
+                mat = np.abs(np.column_stack((f_vec, g_vec, n_vec)))
+                hl_lps = mat @ hl_vtk
+            else:
+                hl_lps = hl_vtk
+            return (float(hl_lps[0]), float(hl_lps[1]), float(hl_lps[2]))
+
+    comps = find_dicom_patient_components(content) or ["Patient"]
+    for comp in comps:
+        dicom_dir = extract_dicom_directory(content, comp)
+        if dicom_dir:
+            box_hl = fast_dicom_box_half_lengths_cm(dicom_dir)
+            if box_hl is not None:
+                return box_hl
+
+    pat_hl = extract_template_patient_hl_cm(content)
+    if pat_hl is not None:
+        return (3.3, float(pat_hl), 6.66)
+    return (3.3, 3.3, 6.66)
+
+
+def compute_ptv_preview_frame_cm(
+    ct_panel,
+    patient_hl_cm: Sequence[float],
+) -> dict[str, float | str] | None:
+    """Compute PTV wireframe box center offset and half-lengths (cm) inside ``Patient``."""
+    if ct_panel is None or getattr(ct_panel, "image", None) is None:
+        return None
+    ptv_name = getattr(ct_panel, "ptv_name", None) or getattr(ct_panel, "_ptv_name", None)
+    structures = getattr(ct_panel, "structures", None) or {}
+    if not ptv_name or ptv_name not in structures:
+        return None
+    mask_vtk = structures[ptv_name].get("vtk_mask")
+    if mask_vtk is None or mask_vtk.GetPointData().GetScalars() is None:
+        return None
+
+    from vtk.util import numpy_support
+
+    m_dims = mask_vtk.GetDimensions()
+    if min(m_dims) <= 0:
+        return None
+    raw = numpy_support.vtk_to_numpy(mask_vtk.GetPointData().GetScalars())
+    arr_zyx = np.reshape(raw, (int(m_dims[2]), int(m_dims[1]), int(m_dims[0])))
+    nz_z = np.flatnonzero(np.any(arr_zyx > 0, axis=(1, 2)))
+    if nz_z.size == 0:
+        return None
+    nz_y = np.flatnonzero(np.any(arr_zyx > 0, axis=(0, 2)))
+    nz_x = np.flatnonzero(np.any(arr_zyx > 0, axis=(0, 1)))
+    if nz_y.size == 0 or nz_x.size == 0:
+        return None
+
+    x0, x1 = int(nz_x[0]), int(nz_x[-1])
+    y0, y1 = int(nz_y[0]), int(nz_y[-1])
+    z0, z1 = int(nz_z[0]), int(nz_z[-1])
+
+    m_org = np.asarray(mask_vtk.GetOrigin(), dtype=np.float64)
+    m_sp = np.asarray(mask_vtk.GetSpacing(), dtype=np.float64)
+    ptv_center_mm = m_org + 0.5 * np.array([x0 + x1, y0 + y1, z0 + z1], dtype=np.float64) * m_sp
+    ptv_hl_cm = 0.5 * np.array([x1 - x0 + 1, y1 - y0 + 1, z1 - z0 + 1], dtype=np.float64) * np.abs(m_sp) / 10.0
+
+    ct_img = ct_panel.image
+    ct_dims = np.asarray(ct_img.GetDimensions(), dtype=np.float64)
+    ct_org = np.asarray(ct_img.GetOrigin(), dtype=np.float64)
+    ct_sp = np.asarray(ct_img.GetSpacing(), dtype=np.float64)
+    ct_center_mm = ct_org + 0.5 * (ct_dims - 1.0) * ct_sp
+
+    delta_vtk_cm = (ptv_center_mm - ct_center_mm) / 10.0
+    f_vec = getattr(ct_panel, "F", None)
+    g_vec = getattr(ct_panel, "G", None)
+    n_vec = getattr(ct_panel, "N", None)
+    if f_vec is not None and g_vec is not None and n_vec is not None:
+        mat = np.asarray(np.column_stack((f_vec, g_vec, n_vec)), dtype=np.float64)
+        offset_cm = mat @ delta_vtk_cm
+        hl_cm = np.abs(mat) @ ptv_hl_cm
+    else:
+        offset_cm = delta_vtk_cm
+        hl_cm = ptv_hl_cm
+
+    # Keep daughter TargetFrame strictly inside mother Patient box (margin 0.001 cm)
+    margin = 0.001
+    clamped_hl: list[float] = []
+    clamped_off: list[float] = []
+    for axis in range(3):
+        p_hl = max(0.01, float(patient_hl_cm[axis]))
+        h = min(max(0.005, float(hl_cm[axis])), max(0.005, p_hl - 2.0 * margin))
+        max_d = max(0.0, p_hl - h - margin)
+        d = float(np.clip(offset_cm[axis], -max_d, max_d))
+        clamped_hl.append(h)
+        clamped_off.append(d)
+
+    return {
+        "name": str(ptv_name),
+        "dx_cm": clamped_off[0],
+        "dy_cm": clamped_off[1],
+        "dz_cm": clamped_off[2],
+        "hlx_cm": clamped_hl[0],
+        "hly_cm": clamped_hl[1],
+        "hlz_cm": clamped_hl[2],
+    }
+
+
+def convert_dicom_patient_to_preview_box(
+    content: str,
+    patient_hl_cm: Sequence[float] | None = None,
+    target_frame: dict | None = None,
+) -> str:
+    """Replace ``TsDicomPatient`` with a fast wireframe ``TsBox`` for Qt preview."""
+    comps = find_dicom_patient_components(content)
+    if not comps:
+        return content
+
+    if patient_hl_cm is None:
+        patient_hl_cm = compute_ct_half_lengths_cm(None, content)
+    hlx_cm, hly_cm, hlz_cm = (
+        float(patient_hl_cm[0]),
+        float(patient_hl_cm[1]),
+        float(patient_hl_cm[2]),
+    )
+
+    comp_set = set(comps)
+    patient_scorers = {
+        m.group(1)
+        for m in _SCORER_PROP_RE.finditer(content)
+        if m.group(2) == "Component" and m.group(3).strip() in comp_set
+    }
+
+    comp_pat = "|".join(re.escape(c) for c in comps)
+    dicom_param_re = re.compile(
+        rf"^[ \t]*[sbidu]v?c?:[ \t]*Ge/(?:{comp_pat})/"
+        r"(?:DicomDirectory|DicomModalityTags|ShowSpecificSlices[A-Za-z]*|CloneRTDoseGridFrom)\b"
+    )
+    schneider_re = re.compile(
+        r"^[ \t]*includeFile[ \t]*=[^\n#]*HUtoMaterialSchneider",
+        re.IGNORECASE,
+    )
+    scorer_re = (
+        re.compile(
+            rf"^[ \t]*[sbidu]v?c?:[ \t]*Sc/(?:{'|'.join(re.escape(s) for s in sorted(patient_scorers))})/"
+        )
+        if patient_scorers
+        else None
+    )
+
+    kept_lines: list[str] = []
+    for line in content.splitlines():
+        if dicom_param_re.match(line):
+            continue
+        if schneider_re.match(line):
+            continue
+        if scorer_re is not None and scorer_re.match(line):
+            continue
+        kept_lines.append(line)
+    out = "\n".join(kept_lines) + ("\n" if content.endswith("\n") else "")
+
+    for comp in comps:
+        out = _set_topas(out, f"s:Ge/{comp}/Type", '"TsBox"')
+        out = _set_topas(out, f"s:Ge/{comp}/Material", '"G4_AIR"')
+        out = _set_topas(out, f"d:Ge/{comp}/HLX", f"{hlx_cm:.4f} cm")
+        out = _set_topas(out, f"d:Ge/{comp}/HLY", f"{hly_cm:.4f} cm")
+        out = _set_topas(out, f"d:Ge/{comp}/HLZ", f"{hlz_cm:.4f} cm")
+        out = _set_topas(out, f"s:Ge/{comp}/DrawingStyle", '"WireFrame"')
+        out = _set_topas(out, f"s:Ge/{comp}/Color", '"skyblue"')
+
+    if target_frame and not re.search(
+        r"^[ \t]*sc?:[ \t]*Ge/TargetFrame/Type\b", out, re.MULTILINE
+    ):
+        parent_comp = comps[0]
+        tf_lines = [
+            "",
+            "# --- Target (PTV) wireframe preview ---",
+            's:Ge/TargetFrame/Type = "TsBox"',
+            f's:Ge/TargetFrame/Parent = "{parent_comp}"',
+            's:Ge/TargetFrame/Material = "G4_AIR"',
+            f"d:Ge/TargetFrame/HLX = {float(target_frame['hlx_cm']):.4f} cm",
+            f"d:Ge/TargetFrame/HLY = {float(target_frame['hly_cm']):.4f} cm",
+            f"d:Ge/TargetFrame/HLZ = {float(target_frame['hlz_cm']):.4f} cm",
+            f"d:Ge/TargetFrame/TransX = {float(target_frame['dx_cm']):.4f} cm",
+            f"d:Ge/TargetFrame/TransY = {float(target_frame['dy_cm']):.4f} cm",
+            f"d:Ge/TargetFrame/TransZ = {float(target_frame['dz_cm']):.4f} cm",
+            's:Ge/TargetFrame/DrawingStyle = "WireFrame"',
+            's:Ge/TargetFrame/Color = "red"',
+        ]
+        out = out.rstrip() + "\n" + "\n".join(tf_lines) + "\n"
+
+    return out
+
+
+def inject_companion_uncertainty_scorer(content: str, ts: str) -> str:
+    """Append a companion binary ``Sum + Standard_Deviation`` scorer for each DICOM patient scorer."""
+    patient_comps = set(find_dicom_patient_components(content)) | {"Patient"}
+    props: dict[str, dict[str, str]] = {}
+    for m in _SCORER_PROP_RE.finditer(content):
+        sc_name, prop_key, prop_val = m.group(1), m.group(2), m.group(3).strip()
+        props.setdefault(sc_name, {})[prop_key] = prop_val
+
+    blocks: list[str] = []
+    for idx, (sc_name, info) in enumerate(props.items()):
+        if sc_name.endswith("Unc"):
+            continue
+        comp = info.get("Component", "")
+        out_type = info.get("OutputType", "")
+        if comp not in patient_comps or out_type.upper() != "DICOM":
+            continue
+        unc_name = f"{sc_name}Unc"
+        if unc_name in props or re.search(
+            rf"^[ \t]*[sbidu]v?c?:[ \t]*Sc/{re.escape(unc_name)}/",
+            content,
+            re.MULTILINE,
+        ):
+            continue
+        quantity = info.get("Quantity") or "DoseToMedium"
+        out_file = f"dose_unc_{ts}" if idx == 0 else f"dose_unc_{sc_name}_{ts}"
+        blocks.extend(
+            [
+                "",
+                f"# --- Companion voxel-wise uncertainty scorer for {sc_name} ---",
+                f's:Sc/{unc_name}/Quantity = "{quantity}"',
+                f's:Sc/{unc_name}/Component = "{comp}"',
+                f'b:Sc/{unc_name}/OutputToConsole = "False"',
+                f's:Sc/{unc_name}/OutputType = "binary"',
+                f's:Sc/{unc_name}/OutputFile = "{out_file}"',
+                f's:Sc/{unc_name}/IfOutputFileAlreadyExists = "Overwrite"',
+                f'b:Sc/{unc_name}/OutputAfterRun = "True"',
+                f'sv:Sc/{unc_name}/Report = 2 "Sum" "Standard_Deviation"',
+            ]
+        )
+
+    if not blocks:
+        return content
+    return content.rstrip() + "\n" + "\n".join(blocks) + "\n"

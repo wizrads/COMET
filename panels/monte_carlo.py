@@ -70,11 +70,15 @@ from panels.mc_helpers import (
     adaptive_history_count_interval,
     apply_adaptive_history_interval,
     clamp_show_specific_slices,
+    compute_ct_half_lengths_cm,
+    compute_ptv_preview_frame_cm,
+    convert_dicom_patient_to_preview_box,
     extract_total_histories,
     find_aperture_components,
     format_display_rate,
     format_elapsed,
     format_throughput_eta,
+    inject_companion_uncertainty_scorer,
     inspect_ap_file,
     inspect_aperture_rmax_mm,
     inspect_dicom_dose,
@@ -86,6 +90,15 @@ from panels.mc_helpers import (
     resolve_template_relative_paths,
     set_topas,
     validate_aperture,
+)
+from panels.mc_records import (
+    build_companion_uncertainty_dcm,
+    build_mc_records,
+    cleanup_binary_scorer_files,
+    export_records_report,
+    load_mc_records_for_dose,
+    records_json_path_for_dose,
+    save_mc_records,
 )
 import theme
 
@@ -227,6 +240,8 @@ class MonteCarloPanel(BasePanel):
     _MACOS_DYLD_CANDIDATES = (
         "/Applications/TOPAS/OpenTOPAS-install/lib",
         "/Applications/GEANT4/geant4-install/lib",
+        str(Path.home() / "topas_install" / "lib"),
+        str(Path.home() / "miniconda3" / "envs" / "topas_build" / "lib"),
     )
 
     _HISTORIES_PRESETS = (
@@ -311,6 +326,12 @@ class MonteCarloPanel(BasePanel):
         self._last_output_ts: str | None = None
         self.last_dose_output: str | None = None
         self.last_dose_summary: dict | None = None
+        self.last_uncertainty_output: str | None = None
+        self.last_records_output: str | None = None
+        self.last_records: dict | None = None
+        self._last_composed_run_text: str = ""
+        self._last_wall_s: float | None = None
+        self._last_rate_hps: float | None = None
         self._ap_library: list[str] = []
         self._source_meta_cache: tuple[str, float, dict] | None = None
         self._phsp_header_cache: tuple[str, float, dict | None] | None = None
@@ -574,6 +595,14 @@ class MonteCarloPanel(BasePanel):
             "Automatically load newly scored DICOM RT Dose into CT and DVH when a simulation completes."
         )
         res_row.addWidget(self._result_auto_load_cb)
+
+        self._btn_export_report = QPushButton("Export Report…")
+        self._btn_export_report.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        self._btn_export_report.setToolTip(
+            "Export an AAPM TG-268 RECORDS simulation report as Markdown (.md, with LaTeX table and Methods draft) or CSV (.csv)."
+        )
+        self._btn_export_report.clicked.connect(lambda: self._on_export_report())
+        res_row.addWidget(self._btn_export_report)
 
         self._btn_load_last_dose = _LiteralAmpersandButton("Load into CT & DVH")
         self._btn_load_last_dose.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
@@ -2073,12 +2102,30 @@ class MonteCarloPanel(BasePanel):
             extra_dirs=(str(self._PROJECT_ROOT / "data"), str(self._PROJECT_ROOT)),
         )
 
+        ct = getattr(self.app, "ct_panel", None)
+        if preview:
+            patient_hl_cm = compute_ct_half_lengths_cm(ct, content)
+            target_frame = compute_ptv_preview_frame_cm(ct, patient_hl_cm)
+            log(
+                f"  [Preview] CT wireframe box "
+                f"{2.0 * patient_hl_cm[0]:.2f} × {2.0 * patient_hl_cm[1]:.2f} × "
+                f"{2.0 * patient_hl_cm[2]:.2f} cm\n"
+            )
+            if target_frame is not None:
+                log(
+                    f"  [Preview] Target ({target_frame['name']}) wireframe box included\n"
+                )
+            return self._apply_preview_settings(
+                content,
+                patient_hl_cm=patient_hl_cm,
+                target_frame=target_frame,
+            )
+
         out_dir = self.output_dir or str(self._DEFAULT_OUTPUT_DIR)
         content = self._apply_dicom_directory(content, out_dir, dry_run=dry_run)
         if content is None:
             return None
 
-        ct = getattr(self.app, "ct_panel", None)
         ct_img = getattr(ct, "image", None) if ct is not None else None
         if ct_img is not None:
             content, clamped_notes = clamp_show_specific_slices(
@@ -2087,19 +2134,14 @@ class MonteCarloPanel(BasePanel):
             for note in clamped_notes:
                 log(f"  [CT slice clamp] {note}\n")
 
-        if not preview:
-            est_total = self._extract_total_histories(content)
-            content, scaled_step = apply_adaptive_history_interval(content, est_total)
-            if scaled_step is not None:
-                log(
-                    f"  [Progress] Ts/ShowHistoryCountAtInterval = {scaled_step:,}\n"
-                )
+        est_total = self._extract_total_histories(content)
+        content, scaled_step = apply_adaptive_history_interval(content, est_total)
+        if scaled_step is not None:
+            log(
+                f"  [Progress] Ts/ShowHistoryCountAtInterval = {scaled_step:,}\n"
+            )
 
-        return (
-            self._apply_preview_settings(content)
-            if preview
-            else self._apply_output_names(content, dry_run=dry_run)
-        )
+        return self._apply_output_names(content, dry_run=dry_run)
 
     def _write_generated(self, content: str, suffix: str) -> Path | None:
         source = Path(self._active_param_path())
@@ -2116,7 +2158,17 @@ class MonteCarloPanel(BasePanel):
         return out
 
     @classmethod
-    def _apply_preview_settings(cls, content: str) -> str:
+    def _apply_preview_settings(
+        cls,
+        content: str,
+        patient_hl_cm: Sequence[float] | None = None,
+        target_frame: dict | None = None,
+    ) -> str:
+        content = convert_dicom_patient_to_preview_box(
+            content,
+            patient_hl_cm=patient_hl_cm,
+            target_frame=target_frame,
+        )
         uncomment_re = re.compile(
             r"^[ \t]*#[ \t]?(.*?(?:Gr/|Ts/UseQt|Ts/PauseBeforeQuit).*)$",
             re.MULTILINE,
@@ -2158,6 +2210,7 @@ class MonteCarloPanel(BasePanel):
             content,
             flags=re.MULTILINE,
         )
+        content = inject_companion_uncertainty_scorer(content, ts)
         if not dry_run:
             self._last_output_ts = ts
             self._console_sig.emit(f"  [Output] tagged {ts}\n")
@@ -2286,7 +2339,11 @@ class MonteCarloPanel(BasePanel):
         extra_dirs: Sequence[str | os.PathLike[str]] | None = None,
     ) -> dict[str, str]:
         env = os.environ.copy()
-        env.setdefault("TOPAS_G4_DATA_DIR", "/Applications/GEANT4/G4DATA")
+        if "TOPAS_G4_DATA_DIR" not in env:
+            home_g4 = str(Path.home() / "G4Data")
+            env["TOPAS_G4_DATA_DIR"] = (
+                home_g4 if os.path.isdir(home_g4) else "/Applications/GEANT4/G4DATA"
+            )
         default_fw = (
             "/Applications/TOPAS/OpenTOPAS-install/Frameworks"
             if os.path.isdir("/Applications/TOPAS/OpenTOPAS-install/Frameworks")
@@ -2613,6 +2670,9 @@ class MonteCarloPanel(BasePanel):
         content = self._compose_topas_text(preview=False)
         if content is None:
             return
+        self._last_composed_run_text = content
+        self._last_wall_s = None
+        self._last_rate_hps = None
         stamp = getattr(self, "_last_output_ts", None) or datetime.now().strftime(
             "%Y%m%d_%H%M%S"
         )
@@ -2819,6 +2879,8 @@ class MonteCarloPanel(BasePanel):
             )
             hist_sfx = f" · {hist_done:,} histories{rate_sfx}" if hist_done > 0 else ""
             self._lbl_progress_meta.setText(f"Completed in {el_txt}{hist_sfx}")
+            self._last_wall_s = elapsed_s
+            self._last_rate_hps = eff_rate
             self._console_sig.emit("\n--- Simulation Completed Successfully ---\n")
             self._offer_dose_feedback()
         elif rc in (-9, -15):
@@ -2837,13 +2899,51 @@ class MonteCarloPanel(BasePanel):
             self._lbl_progress_meta.setText(f"Failed (exit {rc}) · {el_txt}")
             self._console_sig.emit(f"\n--- Simulation Failed (exit {rc}) ---\n")
 
-    # ── Dose output inspection & TPS handoff ─────────────────────────────
+    # ── Dose output inspection, RECORDS sidecar & TPS handoff ────────────
+
+    def _resolve_records_for_dose(self, dose_path: str) -> dict | None:
+        """Return cached or sidecar ``_records.json`` metadata matching ``dose_path``."""
+        fname = Path(dose_path).name
+        if isinstance(self.last_records, dict) and self.last_records.get("dose_file") == fname:
+            return self.last_records
+
+        stem_path = os.path.splitext(str(dose_path))[0]
+        cand_unc = f"{stem_path}_uncertainty.dcm"
+        if os.path.isfile(cand_unc):
+            self.last_uncertainty_output = cand_unc
+
+        loaded = load_mc_records_for_dose(dose_path)
+        if loaded is not None:
+            self.last_records = loaded
+            self.last_records_output = records_json_path_for_dose(dose_path)
+            return loaded
+
+        if os.path.isfile(cand_unc):
+            built = build_mc_records(
+                dose_dcm_path=dose_path,
+                unc_dcm_path=cand_unc,
+                composed_text=self._last_composed_run_text,
+                console_text=self.console_output.toPlainText(),
+                topas_executable=self.topas_path,
+                beam_source_mode=self.beam_source_mode,
+                phsp_file=self.phsp_file if self.beam_source_mode == "phsp" else None,
+                aperture_file=self.aperture_file or None,
+                app=self.app,
+            )
+            self.last_records = built
+            return built
+        return None
 
     def _update_last_dose_banner(self, dose_path: str) -> dict | None:
         """Inspect ``dose_path``, populate ``_result_bar``, and show it."""
         self.last_dose_output = str(dose_path)
         summary = inspect_dicom_dose(dose_path)
         self.last_dose_summary = summary
+        records = self._resolve_records_for_dose(dose_path)
+        sc = (records or {}).get("scoring") or {}
+        infield_unc = sc.get("mean_infield_unc_pct")
+        med_unc = sc.get("median_infield_unc_pct")
+        ptv_unc = sc.get("ptv_mean_unc_pct")
 
         if not hasattr(self, "_result_bar"):
             return summary
@@ -2859,18 +2959,36 @@ class MonteCarloPanel(BasePanel):
                 "statusReady" if nz_vox > 0 else "statusEmpty",
                 warn=(nz_vox == 0),
             )
+            unc_sfx = (
+                f" · ±{infield_unc:.1f}% 1σ (≥50% Dmax)"
+                if infield_unc is not None and nz_vox > 0
+                else ""
+            )
             label_txt = (
-                f"✓ {fname} · {nx}×{ny}×{nz} · {nz_vox:,} scored voxels · Peak {max_str} Gy"
+                f"✓ {fname} · {nx}×{ny}×{nz} · {nz_vox:,} scored voxels · Peak {max_str} Gy{unc_sfx}"
                 if nz_vox > 0
                 else f"⚠ {fname} · {nx}×{ny}×{nz} · 0 non-zero voxels"
             )
-            tip_txt = (
-                f"Dose file: {dose_path}\n"
-                f"Grid: {nx} × {ny} × {nz} ({summary['total_voxels']:,} voxels)\n"
-                f"Non-zero voxels: {nz_vox:,}\n"
-                f"Peak raw dose: {max_str} Gy · Mean non-zero: {mean_str} Gy"
+            tip_lines = [
+                f"Dose file: {dose_path}",
+                f"Grid: {nx} × {ny} × {nz} ({summary['total_voxels']:,} voxels)",
+                f"Non-zero voxels: {nz_vox:,}",
+                f"Peak raw dose: {max_str} Gy · Mean non-zero: {mean_str} Gy",
+            ]
+            if infield_unc is not None:
+                med_part = f" (median ±{med_unc:.1f}%)" if med_unc is not None else ""
+                tip_lines.append(
+                    f"In-field uncertainty (≥50% Dmax): ±{infield_unc:.1f}% 1σ{med_part}"
+                )
+            if ptv_unc is not None:
+                tip_lines.append(f"Target (PTV) mean uncertainty: ±{ptv_unc:.1f}% 1σ")
+            if self.last_uncertainty_output and os.path.isfile(self.last_uncertainty_output):
+                tip_lines.append(
+                    f"Uncertainty file: {Path(self.last_uncertainty_output).name}"
+                )
+            self._lbl_result_summary.set_full_text(
+                label_txt, tooltip="\n".join(tip_lines)
             )
-            self._lbl_result_summary.set_full_text(label_txt, tooltip=tip_txt)
         else:
             _set_label_state(self._lbl_result_summary, "statusReady")
             self._lbl_result_summary.set_full_text(
@@ -2880,6 +2998,72 @@ class MonteCarloPanel(BasePanel):
 
         self._result_bar.setVisible(True)
         return summary
+
+    def _on_export_report(self, out_path: str | None = None) -> str | None:
+        """Export AAPM TG-268 RECORDS report as Markdown (``.md``) or CSV (``.csv``)."""
+        if isinstance(out_path, bool):
+            out_path = None
+
+        records = self.last_records
+        if records is None and self.last_dose_output and os.path.isfile(self.last_dose_output):
+            records = self._resolve_records_for_dose(self.last_dose_output)
+            if records is None:
+                records = build_mc_records(
+                    dose_dcm_path=self.last_dose_output,
+                    unc_dcm_path=self.last_uncertainty_output,
+                    composed_text=self._last_composed_run_text,
+                    console_text=self.console_output.toPlainText(),
+                    topas_executable=self.topas_path,
+                    beam_source_mode=self.beam_source_mode,
+                    phsp_file=self.phsp_file if self.beam_source_mode == "phsp" else None,
+                    aperture_file=self.aperture_file or None,
+                    app=self.app,
+                )
+                self.last_records = records
+
+        if records is None:
+            QMessageBox.warning(
+                self,
+                "No Simulation Report",
+                "Run a simulation or load a simulated dose output first.",
+            )
+            return None
+
+        if out_path is None:
+            base_dir = (
+                os.path.dirname(self.last_dose_output)
+                if self.last_dose_output
+                else (self.output_dir or os.getcwd())
+            )
+            stem = (
+                Path(self.last_dose_output).stem
+                if self.last_dose_output
+                else "mc_simulation"
+            )
+            default_target = os.path.join(base_dir, f"{stem}_report.md")
+            chosen, selected_filter = QFileDialog.getSaveFileName(
+                self,
+                "Export Monte Carlo Report",
+                default_target,
+                "Markdown Report (*.md);;CSV Report (*.csv)",
+            )
+            if not chosen:
+                return None
+            if Path(chosen).suffix.lower() not in (".md", ".csv"):
+                chosen += ".csv" if "CSV" in selected_filter else ".md"
+            out_path = chosen
+
+        try:
+            written = export_records_report(records, out_path)
+        except OSError as exc:
+            QMessageBox.critical(
+                self, "Export Failed", f"Could not write report:\n{exc}"
+            )
+            return None
+
+        self._console_sig.emit(f"[RECORDS] Exported report: {written}\n")
+        self._show_status(f"Saved Monte Carlo report: {Path(written).name}", 6000)
+        return written
 
     def _on_load_last_dose(self):
         if not self.last_dose_output or not os.path.exists(self.last_dose_output):
@@ -3010,6 +3194,64 @@ class MonteCarloPanel(BasePanel):
             return
 
         dose_path = candidates[0]
+        bin_pattern = (
+            os.path.join(run_dir, "**", f"dose_unc_*{ts}*.bin")
+            if ts
+            else os.path.join(run_dir, "**", "dose_unc_*.bin")
+        )
+        bin_candidates = sorted(
+            glob.glob(bin_pattern, recursive=True),
+            key=os.path.getmtime,
+            reverse=True,
+        )
+        hist_done = (
+            self._current_history
+            or self._target_histories
+            or self._extract_total_histories(self._last_composed_run_text)
+            or 1
+        )
+        unc_path: str | None = None
+        if bin_candidates:
+            try:
+                unc_path = build_companion_uncertainty_dcm(
+                    dose_path,
+                    bin_candidates[0],
+                    int(hist_done),
+                    cleanup_binary=True,
+                )
+            except Exception as exc:
+                self._console_sig.emit(
+                    f"  [Uncertainty warning] Could not build companion DICOM: {exc}\n"
+                )
+            for extra_bin in bin_candidates:
+                cleanup_binary_scorer_files(extra_bin)
+
+        self.last_uncertainty_output = unc_path
+
+        try:
+            records = build_mc_records(
+                dose_dcm_path=dose_path,
+                unc_dcm_path=unc_path,
+                composed_text=self._last_composed_run_text,
+                console_text=self.console_output.toPlainText(),
+                topas_executable=self.topas_path,
+                beam_source_mode=self.beam_source_mode,
+                phsp_file=self.phsp_file if self.beam_source_mode == "phsp" else None,
+                aperture_file=self.aperture_file or None,
+                histories_simulated=int(hist_done) if hist_done else None,
+                wall_s=self._last_wall_s,
+                rate_hps=self._last_rate_hps,
+                app=self.app,
+            )
+            rec_path = save_mc_records(records, dose_path)
+            self.last_records = records
+            self.last_records_output = rec_path
+            self._console_sig.emit(f"  [RECORDS] Saved {Path(rec_path).name}\n")
+        except Exception as exc:
+            self._console_sig.emit(
+                f"  [RECORDS warning] Could not write metadata sidecar: {exc}\n"
+            )
+
         self._update_last_dose_banner(dose_path)
 
         if self.auto_load_dose:

@@ -27,6 +27,7 @@ Covers:
 from __future__ import annotations
 
 import io
+import json
 import os
 from pathlib import Path
 import re
@@ -49,12 +50,24 @@ from panels.mc_helpers import (
     adaptive_history_count_interval,
     apply_adaptive_history_interval,
     clamp_show_specific_slices,
+    compute_ct_half_lengths_cm,
+    compute_ptv_preview_frame_cm,
+    fast_dicom_box_half_lengths_cm,
     format_display_rate,
     format_throughput_eta,
+    inject_companion_uncertainty_scorer,
     inspect_ap_file,
     inspect_aperture_rmax_mm,
     inspect_dicom_dose,
     resolve_template_relative_paths,
+)
+from panels.mc_records import (
+    build_companion_uncertainty_dcm,
+    build_mc_records,
+    export_records_report,
+    format_records_csv,
+    format_records_markdown,
+    load_mc_records_for_dose,
 )
 from panels.monte_carlo import (
     MonteCarloPanel,
@@ -409,7 +422,9 @@ def test_compose_param_mode_slice_clamping_histories_threads_and_preview(win, tm
     assert "i:So/FLASHBeam/NumberOfHistoriesInRun = 20" in prev_txt
     assert "Ts/NumberOfHistoriesInRun" not in prev_txt
     assert "i:Ts/NumberOfThreads = 1" in prev_txt
-    assert "iv:Ge/Patient/ShowSpecificSlicesZ = 1 10" in prev_txt
+    assert 's:Ge/Patient/Type = "TsBox"' in prev_txt
+    assert "ShowSpecificSlicesZ" not in prev_txt
+    assert "TsDicomPatient" not in prev_txt
 
     minimal = 's:Ge/World/Material = "Air"\n'
     prev_fallback = MonteCarloPanel._apply_preview_settings(minimal)
@@ -945,6 +960,22 @@ def test_real_opentopas_phsp_bev_end_to_end(win, tmp_path):
     assert mc.last_dose_summary["max_gy"] > 0.0
     assert mc._result_bar.isVisibleTo(mc)
 
+    # 5b. Verify companion 1-sigma uncertainty DICOM, binary cleanup, and TG-268 RECORDS sidecar
+    assert mc.last_uncertainty_output is not None
+    assert os.path.isfile(mc.last_uncertainty_output)
+    assert mc.last_uncertainty_output.endswith("_uncertainty.dcm")
+    assert list(run_out_dir.rglob("*.bin")) == []
+    assert list(run_out_dir.rglob("*.binheader")) == []
+    assert mc.last_records_output is not None and os.path.isfile(mc.last_records_output)
+    assert mc.last_records is not None
+    assert mc.last_records["schema_version"] == 1
+    assert mc.last_records["uncertainty_file"] == Path(mc.last_uncertainty_output).name
+    assert mc.last_records["scoring"]["mean_infield_unc_pct"] is not None
+    assert mc.last_records["scoring"]["mean_infield_unc_pct"] > 0.0
+    assert mc.last_records["scoring"]["ptv_mean_unc_pct"] is not None
+    assert "±" in mc._lbl_result_summary.full_text()
+    assert "1σ (≥50% Dmax)" in mc._lbl_result_summary.full_text()
+
     # 6. Verify auto-load populated CT dose_image and DVH curves
     assert ct.dose_image is not None
     assert ct._max_dose is not None and ct._max_dose > 0.0
@@ -1079,3 +1110,418 @@ def test_progress_1hz_throttle_startup_delay_eta_stability_and_adaptive_interval
     assert mc._lbl_state_badge.text() == "Completed"
     assert "Completed in " in mc._lbl_progress_meta.text()
     assert "1,000,000 histories" in mc._lbl_progress_meta.text()
+
+
+def _make_dummy_mask(dims, spacing, origin, x_slice, y_slice, z_slice):
+    arr = np.zeros((dims[2], dims[1], dims[0]), dtype=np.uint8)
+    arr[z_slice, y_slice, x_slice] = 1
+    mask = vtk.vtkImageData()
+    mask.SetDimensions(*dims)
+    mask.SetSpacing(*spacing)
+    mask.SetOrigin(*origin)
+    mask.GetPointData().SetScalars(
+        numpy_support.numpy_to_vtk(arr.ravel(), deep=True, array_type=vtk.VTK_UNSIGNED_CHAR)
+    )
+    return mask
+
+
+def _write_synth_rtdose(path: Path, dose_zyx: np.ndarray, spacing_xyz=(0.5, 0.5, 1.0), origin_xyz=(0.0, 0.0, 0.0)) -> Path:
+    import pydicom
+    from pydicom.dataset import FileDataset, FileMetaDataset
+    from pydicom.uid import ExplicitVRLittleEndian, RTDoseStorage, generate_uid
+
+    nz, ny, nx = dose_zyx.shape
+    meta = FileMetaDataset()
+    meta.MediaStorageSOPClassUID = RTDoseStorage
+    meta.MediaStorageSOPInstanceUID = generate_uid()
+    meta.TransferSyntaxUID = ExplicitVRLittleEndian
+
+    ds = FileDataset(str(path), {}, file_meta=meta, preamble=b"\0" * 128)
+    ds.is_little_endian = True
+    ds.is_implicit_VR = False
+    ds.SOPClassUID = RTDoseStorage
+    ds.SOPInstanceUID = meta.MediaStorageSOPInstanceUID
+    ds.SeriesInstanceUID = generate_uid()
+    ds.StudyInstanceUID = generate_uid()
+    ds.Modality = "RTDOSE"
+    ds.SamplesPerPixel = 1
+    ds.PhotometricInterpretation = "MONOCHROME2"
+    ds.Rows = int(ny)
+    ds.Columns = int(nx)
+    ds.NumberOfFrames = int(nz)
+    ds.PixelSpacing = [float(spacing_xyz[1]), float(spacing_xyz[0])]
+    ds.SliceThickness = float(spacing_xyz[2])
+    ds.ImageOrientationPatient = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    ds.ImagePositionPatient = [float(origin_xyz[0]), float(origin_xyz[1]), float(origin_xyz[2])]
+    ds.FrameIncrementPointer = (0x3004, 0x000C)
+    ds.GridFrameOffsetVector = [float(i * spacing_xyz[2]) for i in range(nz)]
+    ds.DoseUnits = "GY"
+    ds.DoseType = "PHYSICAL"
+    ds.DoseSummationType = "PLAN"
+    ds.BitsAllocated = 32
+    ds.BitsStored = 32
+    ds.HighBit = 31
+    ds.PixelRepresentation = 0
+
+    peak = float(np.max(dose_zyx)) if dose_zyx.size else 0.0
+    max_uint = float((1 << 31) - 1)
+    scale = (peak / max_uint) if peak > 0.0 else 1e-12
+    scale_str = f"{scale:.8e}"
+    eff_scale = float(scale_str)
+    ds.DoseGridScaling = scale_str
+    quant = np.rint(np.maximum(0.0, dose_zyx) / eff_scale).clip(0.0, max_uint).astype(np.uint32)
+    ds.PixelData = np.ascontiguousarray(quant).tobytes()
+    pydicom.dcmwrite(str(path), ds)
+    return path
+
+
+def test_instant_tsbox_preview_composition_and_subsecond_topas_startup(
+    win, tmp_path, monkeypatch
+):
+    w, _app_inst = win
+    mc = w.mc_panel
+    ct = w.ct_panel
+
+    # Guard against slow save_dicom export during preview=True even when CT is NIfTI/reoriented
+    save_dicom_calls: list[str] = []
+    monkeypatch.setattr(
+        "utils.save_dicom",
+        lambda *args, **kwargs: save_dicom_calls.append("called"),
+    )
+
+    ct_dims = (40, 30, 20)
+    ct_sp = (0.5, 0.5, 1.0)  # -> 20 x 15 x 20 mm -> HL = (1.0, 0.75, 1.0) cm
+    ct.image = _make_dummy_ct(dims=ct_dims, spacing=ct_sp, origin=(0.0, 0.0, 0.0))
+    ct.dicom_series_path = None  # NIfTI-like (would trigger save_dicom in run mode!)
+    ct.F, ct.G, ct.N = [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]
+    ptv_mask = _make_dummy_mask(
+        ct_dims, ct_sp, (0.0, 0.0, 0.0), slice(24, 34), slice(10, 20), slice(6, 14)
+    )
+    ct.structures = {"PTV_Tumor": {"vtk_mask": ptv_mask}}
+    ct._ptv_name = "PTV_Tumor"
+
+    phsp_src = REAL_PHSP_100 if REAL_PHSP_100.is_file() else _write_sample_phsp(tmp_path, stem="prev_phsp", orig_hist=100)
+    ap_file = _write_sample_ap(tmp_path / "prev_portal.ap")
+    preview_out_dir = tmp_path / "preview_runs"
+
+    mc._rb_phsp_mode.setChecked(True)
+    mc.set_template_file(str(PHSP_TEMPLATE), save=False)
+    mc.set_phsp_file(str(phsp_src), save=False)
+    mc.set_aperture_file(str(ap_file), silent=True, save=False)
+    mc.set_output_dir(str(preview_out_dir), save=False)
+    mc._apply_pos_cb.setChecked(True)
+    mc._trans_x_spin.setValue(0.150)
+    mc._trans_y_spin.setValue(-0.200)
+
+    t0 = time.perf_counter()
+    prev_txt = mc._compose_topas_text(preview=True, dry_run=False)
+    compose_ms = (time.perf_counter() - t0) * 1000.0
+    assert prev_txt is not None
+    assert compose_ms < 100.0
+    assert save_dicom_calls == []
+
+    # TsDicomPatient, Schneider lookup, and 58M-voxel scorers are completely stripped
+    assert "TsDicomPatient" not in prev_txt
+    assert "Ge/Patient/DicomDirectory" not in prev_txt
+    assert "ShowSpecificSlices" not in prev_txt
+    assert "HUtoMaterialSchneider" not in prev_txt
+    assert "Sc/DoseOnCTGrid" not in prev_txt
+    assert "Sc/DoseOnCTGridUnc" not in prev_txt
+
+    # Lightweight skyblue CT wireframe TsBox + preserved pose + red PTV TargetFrame
+    assert 's:Ge/Patient/Type = "TsBox"' in prev_txt
+    assert 's:Ge/Patient/Material = "G4_AIR"' in prev_txt
+    assert "d:Ge/Patient/HLX = 1.0000 cm" in prev_txt
+    assert "d:Ge/Patient/HLY = 0.7500 cm" in prev_txt
+    assert "d:Ge/Patient/HLZ = 1.0000 cm" in prev_txt
+    assert 's:Ge/Patient/DrawingStyle = "WireFrame"' in prev_txt
+    assert 's:Ge/Patient/Color = "skyblue"' in prev_txt
+    assert "d:Ge/Patient/TransX = 0.1500 cm" in prev_txt
+    assert "d:Ge/Patient/TransY = -0.2000 cm" in prev_txt
+    assert re.search(r"Ge/Patient/RotX\s*=\s*90\.", prev_txt)
+    assert re.search(r"Ge/Patient/RotZ\s*=\s*180\.", prev_txt)
+    assert 's:Ge/TargetFrame/Type = "TsBox"' in prev_txt
+    assert 's:Ge/TargetFrame/Parent = "Patient"' in prev_txt
+    assert 's:Ge/TargetFrame/DrawingStyle = "WireFrame"' in prev_txt
+    assert 's:Ge/TargetFrame/Color = "red"' in prev_txt
+
+    # Fast (< 50 ms) header-only fallback when ct.image is None and MousePhantomCT is on disk
+    if MOUSE_CT_DIR.is_dir():
+        t_hdr = time.perf_counter()
+        hl_dcm = fast_dicom_box_half_lengths_cm(MOUSE_CT_DIR)
+        hdr_ms = (time.perf_counter() - t_hdr) * 1000.0
+        assert hl_dcm is not None
+        assert hdr_ms < 50.0
+        assert hl_dcm[0] == pytest.approx(512 * 0.129 / 20.0, rel=1e-3)
+        assert hl_dcm[1] == pytest.approx(512 * 0.129 / 20.0, rel=1e-3)
+        assert hl_dcm[2] == pytest.approx(222 * 0.600 / 20.0, rel=1e-2)
+
+    # Template / default fallback when neither ct.image nor DicomDirectory exists
+    hl_fallback = compute_ct_half_lengths_cm(None, 's:Ge/Patient/Type = "TsDicomPatient"\n')
+    assert hl_fallback == pytest.approx((3.3, 3.3, 6.66))
+
+    # Empirical real OpenTOPAS batch execution of composed TsBox + TargetFrame preview (< 1.5 s!)
+    if REAL_TOPAS_BIN.is_file() and REAL_PHSP_100.is_file():
+        ct._load_path(str(MOUSE_CT_DIR))
+        if MOUSE_SEG_PATH.is_file():
+            ct._on_load_nifti_seg_path(str(MOUSE_SEG_PATH))
+            for idx in range(ct.ptv_combo.count()):
+                if not ct.ptv_combo.itemText(idx).startswith("("):
+                    ct.ptv_combo.setCurrentIndex(idx)
+                    break
+        real_prev = mc._compose_topas_text(preview=True, dry_run=True)
+        assert real_prev is not None
+        batch_prev = _set_topas(real_prev, "b:Ts/UseQt", '"False"')
+        batch_prev = _set_topas(batch_prev, "b:Ts/PauseBeforeQuit", '"False"')
+        batch_prev = re.sub(r"^[ \t]*[sbidu]v?c?:[ \t]*Gr/[^\n]*\n?", "", batch_prev, flags=re.MULTILINE)
+        prev_file = preview_out_dir / "fast_preview_batch.txt"
+        preview_out_dir.mkdir(parents=True, exist_ok=True)
+        prev_file.write_text(batch_prev, encoding="utf-8")
+
+        env = mc._topas_env(preview=False, extra_dirs=[str(preview_out_dir)])
+        t_run = time.perf_counter()
+        res = subprocess.run(
+            [str(REAL_TOPAS_BIN), str(prev_file)],
+            cwd=str(preview_out_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        run_s = time.perf_counter() - t_run
+        combined_out = (res.stdout + res.stderr).lower()
+        assert res.returncode == 0, f"Preview batch failed:\n{res.stdout}\n{res.stderr}"
+        assert "overlap is detected" not in combined_out
+        assert "geomvol1002" not in combined_out
+        assert run_s < 1.5, f"Expected instant (< 1.5 s) TsBox preview, took {run_s:.3f} s"
+
+
+def test_companion_uncertainty_dcm_exact_sqrt_n_scaling_alignment_and_cleanup(tmp_path):
+    import pydicom
+
+    # 1. Companion scorer injected in run mode (preview=False) and absent in preview=True
+    tpl_text = PHSP_TEMPLATE.read_text(encoding="utf-8")
+    injected = inject_companion_uncertainty_scorer(tpl_text, "20261114_120000")
+    assert 's:Sc/DoseOnCTGridUnc/OutputType = "binary"' in injected
+    assert 's:Sc/DoseOnCTGridUnc/OutputFile = "dose_unc_20261114_120000"' in injected
+    assert 'sv:Sc/DoseOnCTGridUnc/Report = 2 "Sum" "Standard_Deviation"' in injected
+    # Idempotent if called twice
+    assert inject_companion_uncertainty_scorer(injected, "20261114_120000") == injected
+
+    # 2. Asymmetric 3D grid (nz=5, ny=6, nx=7) with exact sqrt(N) * s_per_history check
+    rng = np.random.default_rng(42)
+    nz, ny, nx = 5, 6, 7
+    dose_zyx = rng.uniform(0.05, 4.5, size=(nz, ny, nx)).astype(np.float64)
+    dose_zyx[0, 0, :] = 0.0  # include zero-dose margin voxels
+    std_per_hist_zyx = (0.012 * dose_zyx + 1e-5 * (dose_zyx > 0)).astype(np.float64)
+    n_histories = 400  # sqrt(400) == 20.0 exactly
+
+    dose_dcm = _write_synth_rtdose(
+        tmp_path / "dose_20261114_120000_Run_0000.dcm",
+        dose_zyx,
+        spacing_xyz=(0.25, 0.30, 0.60),
+        origin_xyz=(-5.0, -6.0, 10.0),
+    )
+    ds_ref = pydicom.dcmread(str(dose_dcm))
+    quant_dose_zyx = ds_ref.pixel_array.astype(np.float64) * float(ds_ref.DoseGridScaling)
+
+    # Write transposed + Z/X-flipped binary scorer to prove _align_binary_to_dicom recovers exact orientation
+    sum_flipped_xyz = quant_dose_zyx[::-1, :, ::-1].transpose(2, 1, 0)
+    std_flipped_xyz = std_per_hist_zyx[::-1, :, ::-1].transpose(2, 1, 0)
+    interleaved = np.column_stack((sum_flipped_xyz.ravel(), std_flipped_xyz.ravel()))
+
+    bin_path = tmp_path / "dose_unc_20261114_120000_Run_0000.bin"
+    hdr_path = tmp_path / "dose_unc_20261114_120000_Run_0000.binheader"
+    interleaved.astype(np.float64).tofile(str(bin_path))
+    hdr_path.write_text("# synthetic TOPAS binary header\n", encoding="utf-8")
+
+    unc_path = build_companion_uncertainty_dcm(dose_dcm, bin_path, n_histories=n_histories)
+    assert unc_path is not None
+    assert Path(unc_path) == tmp_path / "dose_20261114_120000_Run_0000_uncertainty.dcm"
+    assert Path(unc_path).is_file()
+    # Temporary .bin and .binheader cleaned up automatically
+    assert not bin_path.exists()
+    assert not hdr_path.exists()
+
+    unc_ds = pydicom.dcmread(unc_path)
+    assert unc_ds.SeriesDescription == "TOPAS 1-Sigma Statistical Uncertainty (Gy)"
+    assert unc_ds.SOPInstanceUID != ds_ref.SOPInstanceUID
+    assert unc_ds.SeriesInstanceUID != ds_ref.SeriesInstanceUID
+    assert int(unc_ds.BitsAllocated) == 32
+    assert int(unc_ds.BitsStored) == 32
+    assert int(unc_ds.HighBit) == 31
+    assert int(unc_ds.PixelRepresentation) == 0
+    assert list(unc_ds.ImagePositionPatient) == list(ds_ref.ImagePositionPatient)
+    assert list(unc_ds.PixelSpacing) == list(ds_ref.PixelSpacing)
+    assert list(unc_ds.GridFrameOffsetVector) == list(ds_ref.GridFrameOffsetVector)
+
+    sigma_rec = unc_ds.pixel_array.astype(np.float64) * float(unc_ds.DoseGridScaling)
+    expected_sigma = 20.0 * std_per_hist_zyx
+    assert np.allclose(sigma_rec, expected_sigma, rtol=1e-6, atol=1e-11)
+
+    # 3. Zero-dose / zero-uncertainty edge case does not divide by zero
+    zero_dcm = _write_synth_rtdose(tmp_path / "zero_dose.dcm", np.zeros((3, 4, 4), dtype=np.float64))
+    zero_bin = tmp_path / "zero_unc.bin"
+    np.zeros((3 * 4 * 4, 2), dtype=np.float64).tofile(str(zero_bin))
+    zero_unc_dcm = build_companion_uncertainty_dcm(zero_dcm, zero_bin, n_histories=100)
+    assert zero_unc_dcm is not None and os.path.isfile(zero_unc_dcm)
+    z_ds = pydicom.dcmread(zero_unc_dcm)
+    assert float(z_ds.DoseGridScaling) == pytest.approx(1e-12)
+    assert int(np.max(z_ds.pixel_array)) == 0
+
+
+def test_tg268_records_sidecar_uncertainty_banner_and_report_export(
+    win, tmp_path, monkeypatch
+):
+    w, app = win
+    mc = w.mc_panel
+    ct = w.ct_panel
+    dvh = w.dvh_panel
+
+    # Configure CT + PTV mask + UHDR prescription parameters
+    dims = (8, 8, 6)
+    spacing = (0.5, 0.5, 1.0)
+    origin = (0.0, 0.0, 0.0)
+    ct.image = _make_dummy_ct(dims=dims, spacing=spacing, origin=origin)
+    ct.F, ct.G, ct.N = [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]
+    ptv_mask = _make_dummy_mask(dims, spacing, origin, slice(2, 6), slice(2, 6), slice(1, 5))
+    ct.structures = {"PTV": {"vtk_mask": ptv_mask}}
+    ct._ptv_name = "PTV"
+    ct.prescription_dose_spin.setValue(12.0)
+    dvh._prf_spin.setValue(180.0)
+    dvh._pulse_us_spin.setValue(3.2)
+    dvh._n_pulses_spin.setValue(4)
+    dvh._uhdr_spin.setValue(40.0)
+
+    run_dir = tmp_path / "records_run"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    phsp_file = _write_sample_phsp(tmp_path, stem="tg268_phsp", orig_hist=100)
+    ap_file = _write_sample_ap(tmp_path / "tg268_portal.ap")
+
+    mc._rb_phsp_mode.setChecked(True)
+    mc.set_template_file(str(PHSP_TEMPLATE), save=False)
+    mc.set_phsp_file(str(phsp_file), save=False)
+    mc.set_aperture_file(str(ap_file), silent=True, save=False)
+    mc.set_num_histories(2500, save=False)
+    mc.set_output_dir(str(run_dir), save=False)
+    mc.set_auto_load_dose(False, save=False)
+
+    composed = mc._compose_topas_text(preview=False, dry_run=False)
+    assert composed is not None
+    ts = mc._last_output_ts
+    assert ts is not None
+
+    # Create synthetic scored DICOM + companion binary output matching N = 2500 (sqrt(N) = 50)
+    nz, ny, nx = dims[2], dims[1], dims[0]
+    zz, yy, xx = np.meshgrid(np.arange(nz), np.arange(ny), np.arange(nx), indexing="ij")
+    dose_zyx = np.exp(-((xx - 3.5) ** 2 + (yy - 3.5) ** 2) / 6.0) * (1.0 + 0.1 * zz)
+    # Set 2.5% relative 1-sigma uncertainty -> std_per_history = 0.025 * dose / sqrt(2500)
+    std_per_hist = (0.025 * dose_zyx) / 50.0
+    dose_path = _write_synth_rtdose(
+        run_dir / f"dose_{ts}_Run_0000.dcm",
+        dose_zyx,
+        spacing_xyz=spacing,
+        origin_xyz=origin,
+    )
+    import pydicom
+
+    ds_written = pydicom.dcmread(str(dose_path))
+    quant_zyx = ds_written.pixel_array.astype(np.float64) * float(ds_written.DoseGridScaling)
+    bin_path = run_dir / f"dose_unc_{ts}_Run_0000.bin"
+    np.column_stack((quant_zyx.ravel(), std_per_hist.ravel())).astype(np.float64).tofile(
+        str(bin_path)
+    )
+    (run_dir / f"dose_unc_{ts}_Run_0000.binheader").write_text("# header\n", encoding="utf-8")
+
+    mc.console_output.setPlainText(
+        "Welcome to TOPAS, Tool for Particle Simulation (Version 4.2.p3)\n"
+        "Geant4 version Name: geant4-11-03-patch-02 [MT] (25-April-2025)\n"
+        "TOPAS is setting number of threads to: 8\n"
+        "Initialization: User=1.20s Real=0.45s Sys=0.10s\n"
+        "Execution: User=9.60s Real=1.25s Sys=0.05s\n"
+        "Total: User=10.80s Real=1.70s Sys=0.15s\n"
+    )
+    mc._last_composed_run_text = composed
+    mc._run_dir = str(run_dir)
+    mc._current_history = 2500
+    mc._target_histories = 2500
+    mc._last_wall_s = 1.72
+    mc._last_rate_hps = 2000.0
+
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.No)
+    mc._offer_dose_feedback()
+    _settle(app, 4)
+
+    # Verify uncertainty DICOM + RECORDS JSON sidecar schema
+    assert mc.last_uncertainty_output is not None and os.path.isfile(mc.last_uncertainty_output)
+    assert not bin_path.exists()
+    assert mc.last_records_output is not None and os.path.isfile(mc.last_records_output)
+    rec = load_mc_records_for_dose(dose_path)
+    assert rec is not None
+    for top_key in (
+        "schema_version",
+        "dose_file",
+        "uncertainty_file",
+        "timestamp",
+        "code",
+        "physics",
+        "source",
+        "beamline",
+        "scoring",
+        "runtime",
+        "uhdr",
+    ):
+        assert top_key in rec
+
+    assert rec["schema_version"] == 1
+    assert rec["code"]["name"] == "OpenTOPAS"
+    assert rec["code"]["topas_version"] == "4.2.p3"
+    assert "geant4-11-03-patch-02" in rec["code"]["geant4_version"]
+    assert rec["physics"]["modules"] == ["g4em-standard_opt3"]
+    assert "Schneider" in rec["physics"]["hu_to_material"]
+    assert rec["source"]["mode"] == "phsp"
+    assert rec["source"]["histories_simulated"] == 2500
+    assert rec["source"]["multiple_use"] == 25
+    assert rec["beamline"]["aperture_file"] == "tg268_portal.ap"
+    assert rec["beamline"]["aperture_vertices"] == 4
+    assert len(rec["beamline"]["aperture_layers"]) == 3
+    assert rec["scoring"]["grid_dims"] == [8, 8, 6]
+    assert rec["scoring"]["dicom_32bit"] is True
+    assert rec["scoring"]["mean_infield_unc_pct"] == pytest.approx(2.5, abs=0.05)
+    assert rec["scoring"]["ptv_mean_unc_pct"] == pytest.approx(2.5, abs=0.05)
+    assert rec["runtime"]["threads"] == 8
+    assert rec["runtime"]["init_s"] == pytest.approx(0.45)
+    assert rec["runtime"]["transport_s"] == pytest.approx(1.25)
+    assert rec["uhdr"]["rx_gy"] == pytest.approx(12.0)
+    assert rec["uhdr"]["prf_hz"] == pytest.approx(180.0)
+    assert rec["uhdr"]["n_pulses"] == 4
+
+    # Verify Last Simulation Output banner shows ±2.5% 1σ (≥50% Dmax) & Export Report… fits 300 px
+    w.navigate_to("mc")
+    _settle(app, 4)
+    assert "±2.5% 1σ (≥50% Dmax)" in mc._lbl_result_summary.full_text()
+    assert "Target (PTV) mean uncertainty: ±2.5% 1σ" in mc._lbl_result_summary.toolTip()
+    assert mc._btn_export_report.text() == "Export Report…"
+    assert mc._btn_export_report.width() <= 300
+    assert mc._btn_export_report.sizeHint().width() <= mc._btn_export_report.width() + 2
+
+    # Export both Markdown (.md) and CSV (.csv) reports and verify TG-268 content + zero forbidden strings
+    md_out = tmp_path / "tg268_report.md"
+    csv_out = tmp_path / "tg268_report.csv"
+    assert mc._on_export_report(str(md_out)) == str(md_out)
+    assert mc._on_export_report(str(csv_out)) == str(csv_out)
+
+    md_text = md_out.read_text(encoding="utf-8")
+    csv_text = csv_out.read_text(encoding="utf-8")
+    assert "AAPM TG-268 RECORDS" in md_text
+    assert "## Draft Manuscript Methods Paragraph" in md_text
+    assert r"\begin{tabular}" in md_text
+    assert "OpenTOPAS 4.2.p3" in md_text
+    assert "±2.50%" in md_text
+    assert "tg268_summary,Code and Version" in csv_text
+
+    for payload in (md_text, csv_text, json.dumps(rec)):
+        for forbidden in ("→", "->", "..."):
+            assert forbidden not in payload, f"Forbidden {forbidden!r} found in report output"
+        assert not re.search(r"\bcc\b", payload)
+
