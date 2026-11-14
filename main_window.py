@@ -1,25 +1,22 @@
-"""FLASH TPS — main window shell.
+"""FLASH TPS — main window shell."""
 
-Hosts the tab strip, menu bar, status bar, and the shared
-:class:`utils.RecentFilesManager`. Holds references to the six panels
-(``home_panel``, ``ct_panel``, ``cc_panel``, ``mc_panel``, ``dvh_panel``,
-``ai_panel``) so panels can talk to each other through ``self.app.<panel>``.
-
-Tab navigation flows through :meth:`MainWindow.navigate_to` so panels never
-need to know tab indices.
-"""
-
+from pathlib import Path
 import sys
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtGui import QAction, QColor, QKeySequence
 from PySide6.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QInputDialog,
     QMainWindow,
+    QMessageBox,
     QTabWidget,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
+import yaml
 
 from panels import (
     CollimatorPanel,
@@ -29,12 +26,10 @@ from panels import (
     MonteCarloPanel,
 )
 from panels.ct_viewer import PRESET_KEYS, WINDOWING_PRESETS
+import session as _session
+import theme
 from utils import RecentFilesManager
 
-
-# ---------------------------------------------------------------------------
-# Qt message filter — suppresses noisy macOS Qt warnings
-# ---------------------------------------------------------------------------
 
 _PREVIOUS_QT_MESSAGE_HANDLER = None
 _SUPPRESSED_QT_WARNINGS = (
@@ -58,9 +53,8 @@ def install_qt_message_filter(handler):
     _PREVIOUS_QT_MESSAGE_HANDLER = handler
 
 
-
 def activate_macos_app():
-    """Force the Qt app to the foreground on macOS."""
+    """Bring the Qt application to the foreground on macOS."""
     try:
         import ctypes
         import ctypes.util
@@ -70,29 +64,19 @@ def activate_macos_app():
         objc.sel_registerName.restype = ctypes.c_void_p
         objc.objc_msgSend.restype = ctypes.c_void_p
         objc.objc_msgSend.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        NSApp = objc.objc_msgSend(
+        ns_app = objc.objc_msgSend(
             objc.objc_getClass(b"NSApplication"),
             objc.sel_registerName(b"sharedApplication"),
         )
         objc.objc_msgSend(
-            NSApp, objc.sel_registerName(b"activateIgnoringOtherApps:"), True
+            ns_app, objc.sel_registerName(b"activateIgnoringOtherApps:"), True
         )
     except Exception:
         pass
 
 
-# ---------------------------------------------------------------------------
-# Centered tab widget — native QTabWidget look with the bar manually centered
-# ---------------------------------------------------------------------------
-
-
 class CenteredTabs(QTabWidget):
-    """Native-styled :class:`QTabWidget` with the tab bar centered.
-
-    Centering comes from ``QTabWidget::tab-bar { alignment: center; }`` in
-    theme.py, so Qt keeps it centered through every re-layout (tab switch,
-    relabel, show). Moving the bar by hand got undone by those re-layouts.
-    """
+    """QTabWidget with centered tab strip styled via ``theme._qss``."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -101,15 +85,9 @@ class CenteredTabs(QTabWidget):
         self.tabBar().setUsesScrollButtons(False)
 
 
-# ---------------------------------------------------------------------------
-# Main window
-# ---------------------------------------------------------------------------
-
-
 class MainWindow(QMainWindow):
     """Top-level FLASH TPS window."""
 
-    # Tab order mirrors the FLASH TPS reference UI.
     _TAB_ORDER = ("home", "ct", "cc", "mc", "dvh")
 
     _NAV_LABELS = {
@@ -126,21 +104,15 @@ class MainWindow(QMainWindow):
         self.resize(1400, 900)
 
         self.recents = RecentFilesManager(max_items=10)
-        self._current_study_path = None   # set after save or load; enables quick re-save
+        self._current_study_path = None
 
         self._build_ui()
         self._build_menubar()
         self.update_workflow_status()
 
-    # ------------------------------------------------------------------
-    # UI
-    # ------------------------------------------------------------------
-
     def _build_ui(self):
         self.tabs = CenteredTabs()
 
-        # Light / night toggle — lives in the tab strip's top-right corner, so
-        # it is visible and clickable from every tab.
         self.theme_button = QToolButton()
         self.theme_button.setObjectName("themeToggle")
         self.theme_button.setAutoRaise(True)
@@ -152,12 +124,12 @@ class MainWindow(QMainWindow):
 
         central = QWidget()
         outer = QVBoxLayout(central)
-        outer.setContentsMargins(0, 14, 0, 0)
+        outer.setContentsMargins(0, 6, 0, 0)
         outer.setSpacing(0)
         outer.addWidget(self.tabs)
         self.setCentralWidget(central)
 
-        # CT panel must exist before HomePanel — HomePanel.refresh_status reads ct_panel state.
+        # CT panel must exist before HomePanel because refresh_status reads ct_panel.
         self.ct_panel = CTViewerPanel(self)
         self.home_panel = HomePanel(self)
         self.cc_panel = CollimatorPanel(self)
@@ -175,166 +147,95 @@ class MainWindow(QMainWindow):
         self._tab_index = {}
         for key in self._TAB_ORDER:
             panel = panels[key]
-            label = panel.title if hasattr(panel, "title") and panel.title else key.upper()
+            label = getattr(panel, "title", None) or key.upper()
             self._tab_index[key] = self.tabs.addTab(panel, label)
+
+    def _add_action(self, menu, label, slot, shortcut=None):
+        act = QAction(label, self)
+        if shortcut:
+            act.setShortcut(QKeySequence(shortcut))
+        act.triggered.connect(slot)
+        menu.addAction(act)
+        return act
 
     def _build_menubar(self):
         mb = self.menuBar()
         ct = self.ct_panel
 
         file_menu = mb.addMenu("File")
-
-        act = QAction("Open CT…", self)
-        act.setShortcut(QKeySequence("Ctrl+L"))
-        act.triggered.connect(ct._on_load)
-        file_menu.addAction(act)
-
+        a_open_ct = self._add_action(file_menu, "Open CT…", ct._on_load, "Ctrl+L")
         file_menu.addSeparator()
-
-        act = QAction("Load NIfTI Seg…", self)
-        act.setShortcut(QKeySequence("Ctrl+Shift+N"))
-        act.triggered.connect(ct._on_load_nifti_seg)
-        file_menu.addAction(act)
-
-        act = QAction("Load RTStruct…", self)
-        act.setShortcut(QKeySequence("Ctrl+Shift+R"))
-        act.triggered.connect(ct._on_load_rtstruct)
-        file_menu.addAction(act)
-
-        act = QAction("Load RTDose…", self)
-        act.setShortcut(QKeySequence("Ctrl+Shift+D"))
-        act.triggered.connect(ct._on_load_rtdose)
-        file_menu.addAction(act)
-
+        a_seg = self._add_action(file_menu, "Load NIfTI Seg…", ct._on_load_nifti_seg, "Ctrl+Shift+N")
+        a_rt = self._add_action(file_menu, "Load RTStruct…", ct._on_load_rtstruct, "Ctrl+Shift+R")
+        a_dose = self._add_action(file_menu, "Load RTDose…", ct._on_load_rtdose, "Ctrl+Shift+D")
         file_menu.addSeparator()
-
-        act = QAction("Save NIfTI", self)
-        act.setShortcut(QKeySequence("Ctrl+S"))
-        act.triggered.connect(ct._on_save_nifti)
-        file_menu.addAction(act)
-
-        act = QAction("Save DICOM", self)
-        act.setShortcut(QKeySequence("Ctrl+Shift+S"))
-        act.triggered.connect(ct._on_save_dicom)
-        file_menu.addAction(act)
-
+        self._add_action(file_menu, "Save NIfTI", ct._on_save_nifti, "Ctrl+S")
+        self._add_action(file_menu, "Save DICOM", ct._on_save_dicom, "Ctrl+Shift+S")
         file_menu.addSeparator()
-
-        act = QAction("Save Study", self)
-        act.setShortcut(QKeySequence("Ctrl+Shift+W"))
-        act.triggered.connect(self._on_save_study)
-        file_menu.addAction(act)
-
-        act = QAction("Save Study As…", self)
-        act.triggered.connect(self._on_save_study_as)
-        file_menu.addAction(act)
-
-        act = QAction("Open Study…", self)
-        act.setShortcut(QKeySequence("Ctrl+Shift+O"))
-        act.triggered.connect(self._on_open_study)
-        file_menu.addAction(act)
-
-        act = QAction("Set Studies Folder…", self)
-        act.triggered.connect(self._on_set_studies_folder)
-        file_menu.addAction(act)
-
+        a_save_study = self._add_action(file_menu, "Save Study", self._on_save_study, "Ctrl+Shift+W")
+        a_save_study_as = self._add_action(file_menu, "Save Study As…", self._on_save_study_as)
+        a_study = self._add_action(file_menu, "Open Study…", self._on_open_study, "Ctrl+Shift+O")
+        self._add_action(file_menu, "Set Studies Folder…", self._on_set_studies_folder)
         file_menu.addSeparator()
+        self._add_action(file_menu, "Quit", self.close, "Ctrl+Q")
 
-        act = QAction("Quit", self)
-        act.setShortcut(QKeySequence("Ctrl+Q"))
-        act.triggered.connect(self.close)
-        file_menu.addAction(act)
-        self._load_actions = [a for a in file_menu.actions() if a.text() in (
-            "Open CT…", "Load NIfTI Seg…", "Load RTStruct…", "Load RTDose…",
-            "Open Study…")]
-        ct.busy_changed.connect(
-            lambda busy: [a.setEnabled(not busy) for a in self._load_actions])
+        self._load_actions = [
+            a_open_ct, a_seg, a_rt, a_dose, a_save_study, a_save_study_as, a_study,
+        ]
+        if hasattr(ct, "busy_changed"):
+            ct.busy_changed.connect(
+                lambda busy: [a.setEnabled(not busy) for a in self._load_actions]
+            )
 
         view_menu = mb.addMenu("View")
         for key, name in PRESET_KEYS.items():
             wl, ww = WINDOWING_PRESETS[name]
-            act = QAction(name, self)
-            act.setShortcut(QKeySequence(key))
-            act.triggered.connect(
-                lambda _checked=False, lvl=wl, w=ww: ct._apply_preset(lvl, w)
+            self._add_action(
+                view_menu,
+                name,
+                lambda _checked=False, lvl=wl, w=ww: ct._apply_preset(lvl, w),
+                key,
             )
-            view_menu.addAction(act)
-
         view_menu.addSeparator()
-        act = QAction("Toggle Light / Dark Mode", self)
-        act.setShortcut(QKeySequence("Ctrl+D"))
-        act.triggered.connect(self._on_toggle_theme)
-        view_menu.addAction(act)
-
+        self._add_action(view_menu, "Toggle Light / Dark Mode", self._on_toggle_theme, "Ctrl+D")
         view_menu.addSeparator()
-        act = QAction("Reset Windowing", self)
-        act.setShortcut(QKeySequence("R"))
-        act.triggered.connect(ct._on_reset_windowing)
-        view_menu.addAction(act)
-
-        act = QAction("Toggle Rulers", self)
-        act.setShortcut(QKeySequence("T"))
-        act.triggered.connect(ct._on_toggle_rulers)
-        view_menu.addAction(act)
+        self._add_action(view_menu, "Reset Windowing", ct._on_reset_windowing, "R")
+        self._add_action(view_menu, "Toggle Rulers", ct._on_toggle_rulers, "T")
 
         nav_menu = mb.addMenu("Navigate")
-        for shortcut_idx, key in enumerate(self._TAB_ORDER):
-            act = QAction(self._NAV_LABELS[key], self)
-            act.setShortcut(QKeySequence(f"Ctrl+{shortcut_idx + 1}"))
-            act.triggered.connect(
-                lambda _checked=False, k=key: self.navigate_to(k)
+        for idx, key in enumerate(self._TAB_ORDER):
+            self._add_action(
+                nav_menu,
+                self._NAV_LABELS[key],
+                lambda _checked=False, k=key: self.navigate_to(k),
+                f"Ctrl+{idx + 1}",
             )
-            nav_menu.addAction(act)
-
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
 
     def _refresh_theme_button(self):
-        """Label the corner toggle with the mode it will switch *to*."""
+        """Label the corner toggle with the mode it will switch to."""
         btn = getattr(self, "theme_button", None)
         if btn is None:
             return
-        import theme
-
         going_light = theme.current_mode() == "dark"
-        btn.setText("☀  Light" if going_light else "☾  Dark")
-        btn.setToolTip(
-            f"Switch to {'light' if going_light else 'dark'} mode  (Ctrl+D)"
-        )
+        btn.setText("Light" if going_light else "Dark")
+        btn.setToolTip(f"Switch to {'light' if going_light else 'dark'} mode (Ctrl+D)")
 
     def _on_toggle_theme(self):
-        from PySide6.QtWidgets import QApplication
-        import theme
-
         mode = theme.toggle_theme(QApplication.instance())
         self._refresh_theme_button()
-        # Repaint state-dependent inline styles (home status, tab colors).
         self.home_panel.refresh_status()
         self.update_workflow_status()
-        self.statusBar().showMessage(
-            f"{'Light' if mode == 'light' else 'Dark'} mode"
-        )
+        for attr in ("home_panel", "ct_panel", "cc_panel", "mc_panel", "dvh_panel", "ai_panel"):
+            panel = getattr(self, attr, None)
+            if panel is not None and hasattr(panel, "on_theme_changed"):
+                panel.on_theme_changed()
+        self.statusBar().showMessage(f"{'Light' if mode == 'light' else 'Dark'} mode")
 
     def update_workflow_status(self):
-        """Turn tab labels green (with a check mark) once each step has the
-        data it needs, so the user can see they may proceed.
-
-        Readiness rules (mirrors the planning workflow):
-          - CT: a CT volume is loaded
-          - Collimator: contours are loaded AND a PTV was chosen in the CT tab
-          - Monte Carlo: a BEV aperture has been extracted in the Collimator tab
-          - DVH: dose grid and at least one structure are loaded
-        """
+        """Update tab readiness indicators and sync the Home workflow stepper."""
         if not hasattr(self, "_tab_index"):
             return
-        from PySide6.QtGui import QColor
-
-        try:
-            import theme
-            ready_color = QColor(theme.current_colors()["ready"])
-        except Exception:
-            ready_color = QColor("#4ade80")
+        ready_color = QColor(theme.current_colors()["ready"])
 
         ct = self.ct_panel
         cc = getattr(self, "cc_panel", None)
@@ -345,43 +246,41 @@ class MainWindow(QMainWindow):
         has_struct = bool(getattr(ct, "structures", {}))
         ptv = getattr(ct, "ptv_name", None)
         has_ptv = bool(ptv) and ptv in getattr(ct, "structures", {})
-        has_bev = bool(getattr(cc, "bev_points", None)) and \
-            len(cc.bev_points) >= 3
-        # The MC step only counts as reached once the aperture was actually
-        # pushed across with "Send to Monte Carlo →" in the Collimator tab.
+        has_bev = bool(getattr(cc, "bev_points", None)) and len(cc.bev_points) >= 3
         aperture_sent = bool(getattr(mc, "aperture_sent", False))
         normalized = getattr(ct, "ref_point_anchor_value", None) is not None
 
-        # Central workflow state — Home stepper and panels read this.
         self.workflow_state = {
-            "ct":    has_ct,
-            "ptv":   has_struct and has_ptv,
-            "bev":   has_bev,
-            "dose":  has_dose,
-            "norm":  has_dose and normalized,
-            "dvh":   has_dose and has_struct,
+            "ct":   has_ct,
+            "ptv":  has_struct and has_ptv,
+            "bev":  has_bev,
+            "dose": has_dose,
+            "norm": has_dose and normalized,
+            "dvh":  has_dose and has_struct,
         }
 
         if not has_struct:
             cc_hint = "Load contours (RTStruct / NIfTI seg) in the CT tab"
         elif not has_ptv:
-            cc_hint = "Select a PTV in the CT tab (Contours section)"
+            cc_hint = "Select a PTV in the CT tab (Structures section)"
         else:
             cc_hint = ""
 
         readiness = {
             "ct":  (has_ct, "Load a CT volume to complete this step"),
             "cc":  (has_struct and has_ptv, cc_hint),
-            "mc":  (aperture_sent,
-                    "Send the aperture to Monte Carlo from the Collimator tab"
-                    if has_bev else
-                    "Extract a BEV aperture in the Collimator tab, then "
-                    "click 'Send to Monte Carlo →'"),
-            "dvh": (has_dose and has_struct,
-                    "Requires dose + structures"
-                    if not (has_dose or has_struct) else
-                    ("Requires structures" if has_dose else
-                     "Requires a dose grid (run Monte Carlo or load RTDose)")),
+            "mc":  (
+                aperture_sent,
+                "Send the aperture to Monte Carlo from the Collimator tab"
+                if has_bev
+                else "Extract a BEV aperture in the Collimator tab, then send to Monte Carlo",
+            ),
+            "dvh": (
+                has_dose and has_struct,
+                "Requires dose + structures"
+                if not (has_dose or has_struct)
+                else ("Requires structures" if has_dose else "Requires a dose grid"),
+            ),
         }
 
         bar = self.tabs.tabBar()
@@ -396,55 +295,32 @@ class MainWindow(QMainWindow):
                 self.tabs.setTabToolTip(idx, "Ready")
             else:
                 self.tabs.setTabText(idx, label)
-                bar.setTabTextColor(idx, QColor())   # default text color
+                bar.setTabTextColor(idx, QColor())
                 self.tabs.setTabToolTip(idx, hint)
 
-        # Keep the Home stepper in sync (guard: home may not exist yet).
         home = getattr(self, "home_panel", None)
         if home is not None and hasattr(home, "update_stepper"):
             home.update_stepper(self.workflow_state)
 
     def navigate_to(self, key):
-        """Switch to a tab by key (``home`` / ``ct`` / ``cc`` / ``mc`` / ``dvh`` / ``ai``).
-
-        Forces the pending Qt layout / show events to drain before returning
-        so callers (e.g. the CT panel's _load_path) can rely on the target
-        widget having its final geometry — this avoids the transient
-        mis-sized initial render.
-        """
-        from PySide6.QtWidgets import QApplication
-
+        """Switch to a tab by key and settle pending layout events."""
         if key in self._tab_index:
             self.tabs.setCurrentIndex(self._tab_index[key])
             QApplication.processEvents()
 
-    # ------------------------------------------------------------------
-    # Study save / open
-    # ------------------------------------------------------------------
-
     def _on_save_study(self):
-        """Quick save — overwrites the current study file if one is open,
-        otherwise falls through to Save As to pick a title first."""
-        from PySide6.QtWidgets import QMessageBox
-        import session as _session
-
         if getattr(self.ct_panel, "image", None) is None:
             QMessageBox.information(self, "Save Study", "Load a CT scan first.")
             return
-
         if not self._current_study_path:
             self._on_save_study_as()
             return
 
-        from pathlib import Path
-        import yaml
-
+        study_file = Path(self._current_study_path)
         try:
-            title = (yaml.safe_load(Path(self._current_study_path).read_text()) or {}).get(
-                "title", Path(self._current_study_path).stem
-            )
+            title = (yaml.safe_load(study_file.read_text()) or {}).get("title", study_file.stem)
         except Exception:
-            title = Path(self._current_study_path).stem
+            title = study_file.stem
         try:
             out = _session.save_study(title, self)
         except Exception as exc:
@@ -454,11 +330,6 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Study saved: {out}")
 
     def _on_save_study_as(self):
-        """Save study with a new title — always prompts."""
-        from pathlib import Path
-        from PySide6.QtWidgets import QInputDialog, QMessageBox
-        import session as _session
-
         ct = self.ct_panel
         if getattr(ct, "image", None) is None:
             QMessageBox.information(self, "Save Study", "Load a CT scan first.")
@@ -479,9 +350,6 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Save Study", f"Could not save study:\n{exc}")
 
     def _on_open_study(self):
-        from PySide6.QtWidgets import QFileDialog
-        import session as _session
-
         studies_dir = str(_session.get_studies_dir())
         path, _ = QFileDialog.getOpenFileName(
             self, "Open Study", studies_dir, "Study files (*.yaml);;All files (*)"
@@ -492,13 +360,9 @@ class MainWindow(QMainWindow):
             _session.load_study(path, self)
             self._current_study_path = path
         except Exception as exc:
-            from PySide6.QtWidgets import QMessageBox
             QMessageBox.critical(self, "Open Study", f"Could not load study:\n{exc}")
 
     def _on_set_studies_folder(self):
-        from PySide6.QtWidgets import QFileDialog
-        import session as _session
-
         current = str(_session.get_studies_dir())
         chosen = QFileDialog.getExistingDirectory(self, "Set Studies Folder", current)
         if not chosen:
@@ -506,12 +370,8 @@ class MainWindow(QMainWindow):
         _session.set_studies_dir(chosen)
         self.statusBar().showMessage(f"Studies folder: {chosen}")
 
-    # ------------------------------------------------------------------
-    # Lifecycle
-    # ------------------------------------------------------------------
-
     def closeEvent(self, event):
-        if self.ct_panel.busy:   # a load's worker thread is still running
+        if getattr(self.ct_panel, "busy", False):
             event.ignore()
             return
         try:

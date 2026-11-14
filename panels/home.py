@@ -1,8 +1,9 @@
-"""Home panel — FLASH TPS landing page (workspace status, recent files, quick actions)."""
+"""Home panel — FLASH TPS landing page (workflow, workspace status, recents, actions)."""
 
 from pathlib import Path
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QFileDialog,
     QGridLayout,
@@ -11,26 +12,43 @@ from PySide6.QtWidgets import (
     QLabel,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
+    QWidget,
 )
 
 from panels.base import BasePanel
+from panels.figures import format_dose_stat
+
+
+def _set_state_object_name(widget, name):
+    if widget.objectName() != name:
+        widget.setObjectName(name)
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
 
 
 class HomePanel(BasePanel):
     title = "Home"
 
     def _build(self):
-        root = QVBoxLayout(self)
-        root.setContentsMargins(24, 16, 24, 16)
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(24, 20, 24, 20)
+        outer.addStretch(1)
+
+        container = QWidget()
+        container.setMaximumWidth(940)
+        container.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        root = QVBoxLayout(container)
+        root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(12)
 
         title = QLabel("FLASH TPS")
         title.setObjectName("appTitle")
         title.setAlignment(Qt.AlignCenter)
         f = title.font()
-        f.setPointSize(28)
-        f.setBold(True)
+        f.setPointSize(20)
+        f.setWeight(QFont.DemiBold)
         title.setFont(f)
         root.addWidget(title)
 
@@ -39,49 +57,50 @@ class HomePanel(BasePanel):
         subtitle.setAlignment(Qt.AlignCenter)
         root.addWidget(subtitle)
 
-        # ── Workflow stepper — mirrors MainWindow.workflow_state ────────────
         stepper = QHBoxLayout()
         stepper.setSpacing(6)
         stepper.addStretch()
         self._step_chips = []
         steps = (
-            ("1", "Load CT",         "ct"),
-            ("2", "Contours + PTV",  "ptv"),
-            ("3", "Collimator BEV",  "bev"),
-            ("4", "Monte Carlo",     "dose"),
-            ("5", "Normalize",       "norm"),
-            ("6", "DVH Review",      "dvh"),
+            ("1", "Load CT",        "ct"),
+            ("2", "Contours + PTV", "ptv"),
+            ("3", "Collimator BEV", "bev"),
+            ("4", "Monte Carlo",    "dose"),
+            ("5", "Normalize",      "norm"),
+            ("6", "DVH Review",     "dvh"),
         )
         for i, (num, label, key) in enumerate(steps):
             if i:
-                arrow = QLabel("→")
+                arrow = QLabel("›")
                 arrow.setObjectName("mutedLabel")
                 stepper.addWidget(arrow)
-            chip = QLabel(f"{num} · {label}")
+            text = f"{num} · {label}"
+            chip = QLabel(text)
+            chip.setObjectName("stepPending")
             chip.setAlignment(Qt.AlignCenter)
-            self._step_chips.append((key, f"{num} · {label}", chip))
+            self._step_chips.append((key, text, chip))
             stepper.addWidget(chip)
         stepper.addStretch()
         root.addLayout(stepper)
 
         status_box = QGroupBox("Workspace Status")
+        status_box.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
         sg = QGridLayout(status_box)
-        sg.setHorizontalSpacing(12)
-        sg.setVerticalSpacing(8)
+        sg.setHorizontalSpacing(16)
+        sg.setVerticalSpacing(6)
 
         rows = (
-            ("CT Volume:",  "_ct_status",     "Not loaded"),
-            ("Structures:", "_struct_status", "Not loaded"),
-            ("PTV:",        "_ptv_status",    "Not selected"),
-            ("Dose:",       "_dose_status",   "Not loaded"),
+            ("CT Volume",  "_ct_status",     "Not loaded"),
+            ("Structures", "_struct_status", "Not loaded"),
+            ("PTV",        "_ptv_status",    "Not selected"),
+            ("Dose",       "_dose_status",   "Not loaded"),
         )
         for r, (caption, attr, default_text) in enumerate(rows):
             cap = QLabel(caption)
-            cf = cap.font()
-            cf.setBold(True)
-            cap.setFont(cf)
+            cap.setObjectName("fieldLabel")
             sg.addWidget(cap, r, 0)
             value = QLabel(default_text)
+            value.setObjectName("statusEmpty")
             setattr(self, attr, value)
             sg.addWidget(value, r, 1)
         sg.setColumnStretch(1, 1)
@@ -89,10 +108,12 @@ class HomePanel(BasePanel):
         self._status_box = status_box
 
         recent_box = QGroupBox("Recent Files")
+        recent_box.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
         rh = QHBoxLayout(recent_box)
-        rh.setSpacing(16)
+        rh.setSpacing(20)
 
         self._recent_btn_lists = {}
+        self._recent_empty_labels = {}
         recent_columns = (
             ("ct",       "CT Data"),
             ("dose",     "Dose Files"),
@@ -102,18 +123,20 @@ class HomePanel(BasePanel):
             col = QVBoxLayout()
             col.setSpacing(2)
             hdr = QLabel(label)
-            hf = hdr.font()
-            hf.setBold(True)
-            hdr.setFont(hf)
+            hdr.setObjectName("columnHeader")
             col.addWidget(hdr)
+
+            empty = QLabel("No recent files")
+            empty.setObjectName("mutedLabel")
+            empty.setContentsMargins(6, 0, 6, 0)
+            col.addWidget(empty)
+            self._recent_empty_labels[category] = empty
+
             btns = []
             for _ in range(self.app.recents.max_items):
                 b = QPushButton()
-                b.setFlat(True)
-                b.setStyleSheet(
-                    "QPushButton { text-align: left; color: palette(link); }"
-                    "QPushButton:hover { text-decoration: underline; }"
-                )
+                b.setObjectName("recentItem")
+                b.setCursor(Qt.PointingHandCursor)
                 b.setVisible(False)
                 b.clicked.connect(self._make_recent_handler(category, b))
                 col.addWidget(b)
@@ -129,10 +152,10 @@ class HomePanel(BasePanel):
         actions.setSpacing(8)
         self._action_btns = []
         for text, slot in (
-            ("Save Study…",  self._save_study),
-            ("Open Study…",  self._open_study),
-            ("Load CT…",     self._load_ct),
-            ("Load Dose…",   self._load_dose),
+            ("Save Study…",    self._save_study),
+            ("Open Study…",    self._open_study),
+            ("Load CT…",       self._load_ct),
+            ("Load Dose…",     self._load_dose),
             ("Load RTSTRUCT…", self._load_rtstruct),
         ):
             b = QPushButton(text)
@@ -142,120 +165,99 @@ class HomePanel(BasePanel):
             actions.addWidget(b, 1)
             self._action_btns.append(b)
         root.addLayout(actions)
-        # No second load while one runs: grey out recents + actions.
-        self.app.ct_panel.busy_changed.connect(
-            lambda busy: [w.setEnabled(not busy)
-                          for w in [recent_box, *self._action_btns]])
+
+        outer.addWidget(container, 1)
+        outer.addStretch(1)
+
+        if hasattr(self.app.ct_panel, "busy_changed"):
+            self.app.ct_panel.busy_changed.connect(
+                lambda busy: [
+                    w.setEnabled(not busy)
+                    for w in (recent_box, *self._action_btns)
+                ]
+            )
 
         self.refresh_status()
 
-    # ── Status / recents ────────────────────────────────────────────────
-
     def refresh_status(self):
-        """Re-read state from the CT panel and recents store, repaint labels."""
-        import theme
-
+        """Re-read state from the CT panel and recents store."""
         ct = self.app.ct_panel
-        c = theme.current_colors()
-        loaded_style = f"color: {c['ready']}; font-weight: 600;"
-        empty_style = f"color: {c['muted']};"
 
-        # Tab readiness indicators track the same state — keep them in sync.
         if hasattr(self.app, "update_workflow_status"):
             self.app.update_workflow_status()
 
         ptv = getattr(ct, "ptv_name", None)
         if ptv and ptv in getattr(ct, "structures", {}):
             self._ptv_status.setText(ptv)
-            self._ptv_status.setStyleSheet(loaded_style)
+            _set_state_object_name(self._ptv_status, "statusReady")
         else:
             self._ptv_status.setText("Not selected")
-            self._ptv_status.setStyleSheet(empty_style)
+            _set_state_object_name(self._ptv_status, "statusEmpty")
 
         if ct.image:
             d = ct.image.GetDimensions()
             sp = ct.image.GetSpacing()
-            self._ct_status.setText(
-                f"{d[0]}×{d[1]}×{d[2]} vox  |  {sp[0]:.3f} mm"
-            )
-            self._ct_status.setStyleSheet(loaded_style)
+            self._ct_status.setText(f"{d[0]}×{d[1]}×{d[2]} vox  ·  {sp[0]:.3f} mm")
+            _set_state_object_name(self._ct_status, "statusReady")
         else:
             self._ct_status.setText("Not loaded")
-            self._ct_status.setStyleSheet(empty_style)
+            _set_state_object_name(self._ct_status, "statusEmpty")
 
         if ct.dose_image:
-            self._dose_status.setText(f"loaded (max {ct._max_dose:.2f} Gy)")
-            self._dose_status.setStyleSheet(loaded_style)
+            self._dose_status.setText(f"Loaded (max {format_dose_stat(ct._max_dose, 2)} Gy)")
+            _set_state_object_name(self._dose_status, "statusReady")
         else:
             self._dose_status.setText("Not loaded")
-            self._dose_status.setStyleSheet(empty_style)
+            _set_state_object_name(self._dose_status, "statusEmpty")
 
         n = len(ct.structures)
         if n:
-            self._struct_status.setText(
-                f"{n} structure{'s' if n != 1 else ''} loaded"
-            )
-            self._struct_status.setStyleSheet(loaded_style)
+            self._struct_status.setText(f"{n} structure{'s' if n != 1 else ''} loaded")
+            _set_state_object_name(self._struct_status, "statusReady")
         else:
             self._struct_status.setText("Not loaded")
-            self._struct_status.setStyleSheet(empty_style)
+            _set_state_object_name(self._struct_status, "statusEmpty")
 
         for category, btns in self._recent_btn_lists.items():
             entries = self.app.recents.get(category)
+            self._recent_empty_labels[category].setVisible(not entries)
             for i, btn in enumerate(btns):
                 if i < len(entries):
                     path = entries[i]
-                    label = Path(path).name or path
-                    btn.setText(label)
+                    btn.setText(Path(path).name or path)
                     btn.setToolTip(path)
                     btn.setVisible(True)
                 else:
                     btn.setVisible(False)
 
     def update_stepper(self, state):
-        """Repaint the workflow chips: green = done, blue = current step,
-        muted = upcoming. Called by MainWindow.update_workflow_status."""
+        """Update workflow stepper chips via QSS object names."""
         if not hasattr(self, "_step_chips"):
             return
-        import theme
-
-        c = theme.current_colors()
-        base = (
-            "padding: 3px 10px; border-radius: 10px; font-size: 12px;"
-            " font-weight: 600; border: 1px solid"
-        )
         current_marked = False
         for key, label, chip in self._step_chips:
-            done = bool(state.get(key))
-            if done:
+            if state.get(key):
                 chip.setText(f"✓ {label}")
-                chip.setStyleSheet(
-                    f"{base} {c['ready']}; color: {c['ready']};"
-                    " background: transparent;"
-                )
+                _set_state_object_name(chip, "stepDone")
             elif not current_marked:
                 current_marked = True
                 chip.setText(label)
-                chip.setStyleSheet(
-                    f"{base} {c['accent_hi']}; color: white;"
-                    f" background: {c['accent']};"
-                )
+                _set_state_object_name(chip, "stepActive")
             else:
                 chip.setText(label)
-                chip.setStyleSheet(
-                    f"{base} {c['border']}; color: {c['muted']};"
-                    " background: transparent;"
-                )
+                _set_state_object_name(chip, "stepPending")
+
+    def on_theme_changed(self):
+        """Re-sync status and stepper badges when the theme toggles."""
+        self.refresh_status()
 
     def _make_recent_handler(self, category, btn):
         def _handler():
             path = btn.toolTip()
-            if not path:
-                return
             ct = self.app.ct_panel
+            if not path or getattr(ct, "busy", False):
+                return
             if category == "ct":
-                # Navigate first so the CT panel is laid out before the
-                # initial Render — avoids the brief mis-sized viewport.
                 self.app.navigate_to("ct")
                 ct._load_path(path)
                 return
@@ -272,15 +274,19 @@ class HomePanel(BasePanel):
                 ct._on_load_rtdose_path(path)
         return _handler
 
-    # ── Quick action slots ──────────────────────────────────────────────
-
     def _save_study(self):
-        self.app._on_save_study()   # quick-save if study is open, else prompts
+        if getattr(self.app.ct_panel, "busy", False):
+            return
+        self.app._on_save_study()
 
     def _open_study(self):
+        if getattr(self.app.ct_panel, "busy", False):
+            return
         self.app._on_open_study()
 
     def _load_ct(self):
+        if getattr(self.app.ct_panel, "busy", False):
+            return
         self.app.activateWindow()
         msg = QMessageBox(self)
         msg.setWindowTitle("Load CT")
@@ -298,16 +304,21 @@ class HomePanel(BasePanel):
             )
         if path:
             self.app.recents.add("ct", path)
-            # Navigate first so the CT panel is laid out at its final size
-            # before _load_path's initial Render runs.
             self.app.navigate_to("ct")
             self.app.ct_panel._load_path(path)
 
     def _load_dose(self):
-        self.app.navigate_to("ct")   # so the busy strip is in view
+        if getattr(self.app.ct_panel, "busy", False):
+            return
+        if not self.app.ct_panel.image:
+            QMessageBox.warning(self, "No CT", "Load a CT scan first.")
+            return
+        self.app.navigate_to("ct")
         self.app.ct_panel._on_load_rtdose()
 
     def _load_rtstruct(self):
+        if getattr(self.app.ct_panel, "busy", False):
+            return
         self.app.activateWindow()
         if not self.app.ct_panel.image:
             QMessageBox.warning(self, "No CT", "Load a CT scan first.")

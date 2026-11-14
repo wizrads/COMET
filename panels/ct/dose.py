@@ -13,6 +13,65 @@ from PySide6.QtWidgets import (
 from vtkmodules.util.numpy_support import numpy_to_vtk
 
 from panels.base import NoScrollDoubleSpinBox
+from panels.ct.structures import _render_panel
+from panels.figures import format_dose_stat
+
+
+def _fmt_dose(val):
+    v = float(val)
+    if v == 0.0:
+        return "0"
+    av = abs(v)
+    if av >= 10.0:
+        return f"{v:.1f}"
+    if av >= 0.01:
+        return f"{v:.2f}"
+    return f"{v:.2e}"
+
+
+def _overlay_text(text, nx, ny, size=10, color=(0.88, 0.90, 0.94)):
+    actor = vtk.vtkTextActor()
+    actor.SetInput(str(text))
+    p = actor.GetTextProperty()
+    p.SetFontFamilyToArial()
+    p.SetFontSize(int(size))
+    p.SetColor(*(float(c) for c in color))
+    p.BoldOff()
+    p.ItalicOff()
+    p.ShadowOff()
+    p.SetJustificationToRight()
+    p.SetVerticalJustificationToTop()
+    actor.GetPositionCoordinate().SetCoordinateSystemToNormalizedViewport()
+    actor.SetPosition(float(nx), float(ny))
+    actor.PickableOff()
+    return actor
+
+
+def _style_scalar_bar(sb, lut, is_rate=False):
+    hi = float(lut.GetRange()[1])
+    sb.SetLookupTable(lut)
+    sb.SetTitle("Gy/s" if is_rate else "Gy")
+    sb.SetNumberOfLabels(5)
+    sb.SetLabelFormat("%.1f" if hi >= 10.0 else ("%.2f" if hi >= 0.05 else "%.2g"))
+    sb.UnconstrainedFontSizeOn()
+    sb.SetPosition(0.88, 0.58)
+    sb.SetWidth(0.09)
+    sb.SetHeight(0.35)
+    sb.SetMaximumWidthInPixels(54)
+    sb.SetBarRatio(0.26)
+    sb.SetVerticalTitleSeparation(6)
+    sb.SetTextPad(4)
+    sb.DrawBackgroundOff()
+    sb.DrawFrameOff()
+    sb.PickableOff()
+    for tp, sz in ((sb.GetTitleTextProperty(), 11), (sb.GetLabelTextProperty(), 10)):
+        tp.SetFontFamilyToArial()
+        tp.SetFontSize(sz)
+        tp.BoldOff()
+        tp.ItalicOff()
+        tp.ShadowOff()
+        tp.SetColor(0.88, 0.90, 0.94)
+    return sb
 
 
 class DoseMixin:
@@ -24,18 +83,15 @@ class DoseMixin:
         (0.50, (0.0, 1.0, 1.0)),
         (0.20, (0.0, 0.0, 1.0)),
     ]
-    # Absolute Gy/s contour levels for dose-rate iso mode.
-    # 40 Gy/s = FLASH threshold; colors match the two-zone LUT.
     _ISODOSE_DR_DEFAULTS = [
-        (10,  (0.10, 0.10, 0.80)),   # deep blue  (sub-FLASH)
-        (40,  (0.00, 0.80, 0.20)),   # green      (FLASH threshold)
-        (100, (1.00, 1.00, 0.00)),   # yellow
-        (200, (1.00, 0.40, 0.00)),   # orange
-        (400, (1.00, 0.00, 0.50)),   # magenta
+        (10,  (0.10, 0.10, 0.80)),
+        (40,  (0.00, 0.80, 0.20)),
+        (100, (1.00, 1.00, 0.00)),
+        (200, (1.00, 0.40, 0.00)),
+        (400, (1.00, 0.00, 0.50)),
     ]
 
     def _build_dose_section(self, dv):
-        # Mutually-exclusive dose display: off, colour wash, or isodose lines.
         dv.addWidget(QLabel("Dose display"))
         self.dose_display_combo = QComboBox()
         self.dose_display_combo.addItems([
@@ -67,8 +123,7 @@ class DoseMixin:
         dv.addWidget(self._isodose_label)
         self.isodose_levels_edit = QLineEdit("20, 50, 80, 95, 100, 110")
         self.isodose_levels_edit.setToolTip(
-            "Comma-separated list of isodose levels as percentages of the "
-            "maximum dose, e.g. '20, 50, 80, 95, 100, 110'."
+            "Comma-separated isodose levels as percentages, e.g. '20, 50, 80, 95, 100, 110'."
         )
         self.isodose_levels_edit.editingFinished.connect(
             self._on_isodose_levels_changed
@@ -79,7 +134,7 @@ class DoseMixin:
         self.isodose_body_combo = QComboBox()
         self.isodose_body_combo.addItem("(none)")
         self.isodose_body_combo.setToolTip(
-            "Limit isodose contours to inside the selected structure (e.g. body)."
+            "Limit isodose contours to inside the selected structure."
         )
         self.isodose_body_combo.currentIndexChanged.connect(
             self._on_isodose_body_changed
@@ -92,30 +147,24 @@ class DoseMixin:
 
         self.isodose_smooth_slider = self._make_slider(0, 50, 10)
         self.isodose_smooth_slider.setToolTip(
-            "Gaussian smoothing applied to the dose slab before contouring "
-            "(higher = smoother but contours pull toward each other)."
+            "Gaussian smoothing applied to the dose slab before contouring."
         )
         self.isodose_smooth_slider.valueChanged.connect(
             self._on_isodose_smooth_changed
         )
         dv.addLayout(self._labeled_slider("Smoothness:", self.isodose_smooth_slider))
 
-        # ── 3D dose rendering (bottom-right viewport) ───────────────────────
         dv.addWidget(self._separator())
         self.dose_3d_cb = QCheckBox("Show dose in 3D view")
         self.dose_3d_cb.setChecked(True)
         self.dose_3d_cb.setToolTip(
-            "Volume-render the dose cloud on top of the CT in the 3D "
-            "(bottom-right) viewport. Appears automatically once a dose "
-            "distribution is loaded."
+            "Volume-render the dose cloud on top of the CT in the 3D viewport."
         )
         self.dose_3d_cb.toggled.connect(self._on_dose_3d_toggled)
         dv.addWidget(self.dose_3d_cb)
 
         self.dose_3d_opacity_slider = self._make_slider(0, 100, 45)
-        self.dose_3d_opacity_slider.setToolTip(
-            "Overall opacity of the 3D dose cloud."
-        )
+        self.dose_3d_opacity_slider.setToolTip("Overall opacity of the 3D dose cloud.")
         self.dose_3d_opacity_slider.valueChanged.connect(
             self._on_dose_3d_opacity_changed
         )
@@ -125,9 +174,7 @@ class DoseMixin:
 
         self.dose_3d_floor_slider = self._make_slider(1, 90, 20)
         self.dose_3d_floor_slider.setToolTip(
-            "Lower display threshold as a % of the dose maximum — voxels "
-            "below it are fully transparent, which keeps low-dose haze from "
-            "hiding the anatomy."
+            "Lower display threshold as a % of the dose maximum."
         )
         self.dose_3d_floor_slider.valueChanged.connect(
             self._on_dose_3d_floor_changed
@@ -137,14 +184,7 @@ class DoseMixin:
         )
 
     def _sync_dvh_panel(self, force=False):
-        """Recompute the DVH tab from the current dose + structures and
-        re-run tab readiness. Returns the number of DVHs computed.
-
-        Called whenever either DVH input changes (dose load — including the
-        Monte-Carlo auto-load — and contour load), so the DVH tab never needs
-        a visit or a manual Refresh to catch up. The recompute is skipped
-        unless a dose grid exists, since it is the expensive half.
-        """
+        """Recompute the DVH tab from the current dose + structures."""
         count = 0
         dvh = getattr(self.app, "dvh_panel", None)
         has_dose = getattr(self, "_dose_raw", None) is not None
@@ -152,44 +192,74 @@ class DoseMixin:
             try:
                 dvh.load_from_ct()
                 count = len(getattr(dvh, "_dvhs", {}) or {})
-            except Exception as exc:   # never let DVH math block dose display
+            except Exception as exc:
                 print(f"DVH auto-refresh failed: {exc}", file=sys.stderr)
         if hasattr(self.app, "update_workflow_status"):
             self.app.update_workflow_status()
         return count
 
-    def _rebuild_dose_vtk(self):
-        """Build self.dose_image by scaling _dose_raw.
+    # ------------------------------------------------------------------
+    # Dose VTK volume & LUT
+    # ------------------------------------------------------------------
 
-        In "dose_rate" mode the effective scale is divided by T_total so
-        each voxel shows MDR (Gy/s).  In-place scalar update lets the already-
-        connected VTK reslice/actor pipeline see the new values without
-        needing to reconnect anything.
-        """
-        scale = self.dose_scale_spin.value() if hasattr(self, "dose_scale_spin") else 1.0
-        scale *= getattr(self, "ref_dose_scale_factor", 1.0)
+    def _effective_dose_scale(self):
+        scale = float(self.dose_scale_spin.value()) if hasattr(self, "dose_scale_spin") else 1.0
+        scale *= float(getattr(self, "ref_dose_scale_factor", 1.0))
         if (self._dose_display_mode() in ("dose_rate_wash", "dose_rate_iso")
                 and self._dose_rate_Ttotal and self._dose_rate_Ttotal > 0):
-            scale /= self._dose_rate_Ttotal
+            scale /= float(self._dose_rate_Ttotal)
+        return scale
+
+    def _rebuild_dose_vtk(self):
+        """Build or update self.dose_image in place by scaling _dose_raw."""
+        if getattr(self, "_dose_raw", None) is None:
+            return
+        scale = self._effective_dose_scale()
         scaled = self._dose_raw * scale
-        self._max_dose = float(scaled.max()) if scaled.max() > 0 else 1.0
-        arr = np.ascontiguousarray(scaled)
-        vtk_arr = numpy_to_vtk(arr.ravel(), deep=True, array_type=vtk.VTK_FLOAT)
-        if self.dose_image is not None:
-            # Update scalars in-place — existing reslicers stay connected and
-            # pick up the new values automatically on the next Render().
-            self.dose_image.GetPointData().SetScalars(vtk_arr)
+        max_val = float(scaled.max())
+        self._max_dose = max_val if max_val > 0 else 1.0
+
+        dims = tuple(int(d) for d in self._dose_dims)
+        spacing = tuple(float(s) for s in self._dose_spacing)
+        origin = tuple(float(o) for o in self._dose_origin_lps)
+
+        same_grid = (
+            self.dose_image is not None
+            and self.dose_image.GetDimensions() == dims
+            and self.dose_image.GetSpacing() == spacing
+            and self.dose_image.GetOrigin() == origin
+        )
+        if same_grid:
+            scalars = self.dose_image.GetPointData().GetScalars()
+            if (
+                scalars is not None
+                and scalars.GetDataType() == vtk.VTK_FLOAT
+                and scalars.GetNumberOfTuples() == scaled.size
+            ):
+                dst = np.asarray(memoryview(scalars)).reshape(scaled.shape)
+                np.copyto(dst, scaled, casting="unsafe")
+                scalars.Modified()
+            else:
+                arr = np.ascontiguousarray(scaled, dtype=np.float32)
+                vtk_arr = numpy_to_vtk(arr.ravel(), deep=True, array_type=vtk.VTK_FLOAT)
+                self.dose_image.GetPointData().SetScalars(vtk_arr)
             self.dose_image.Modified()
         else:
+            arr = np.ascontiguousarray(scaled, dtype=np.float32)
+            vtk_arr = numpy_to_vtk(arr.ravel(), deep=True, array_type=vtk.VTK_FLOAT)
             dose_vtk = vtk.vtkImageData()
-            dose_vtk.SetDimensions(*self._dose_dims)
-            dose_vtk.SetSpacing(*self._dose_spacing)
-            dose_vtk.SetOrigin(*self._dose_origin_lps)
+            dose_vtk.SetDimensions(*dims)
+            dose_vtk.SetSpacing(*spacing)
+            dose_vtk.SetOrigin(*origin)
             dose_vtk.GetPointData().SetScalars(vtk_arr)
             self.dose_image = dose_vtk
+            self._isodose_pipelines = {}
+
+        self._applied_dose_raw_id = id(self._dose_raw)
+        self._applied_dose_scale = scale
 
     def _on_dose_scale_changed(self, _value):
-        if not hasattr(self, "_dose_raw"):
+        if getattr(self, "_dose_raw", None) is None:
             return
         self._rebuild_dose_vtk()
         self._setup_dose_overlays()
@@ -197,115 +267,78 @@ class DoseMixin:
             for view_name in self.isodose_actors:
                 self._update_isodose_overlay(view_name)
         self._update_dose_3d()
-        self.render_window.Render()
-        self.app.statusBar().showMessage(f"Dose scale ×{_value:.3f} — max {self._max_dose:.3f} Gy")
+        _render_panel(self)
+        self._sync_dvh_panel()
+        if hasattr(self.app, "home_panel"):
+            self.app.home_panel.refresh_status()
+        self.app.statusBar().showMessage(
+            f"Dose scale ×{float(_value):.3f} — max {format_dose_stat(self._max_dose, 3)} Gy"
+        )
 
     def _make_dose_lut(self):
+        def _lerp(stops, t):
+            seg = t * (len(stops) - 1)
+            lo = int(seg)
+            hi_idx = min(lo + 1, len(stops) - 1)
+            f = seg - lo
+            return tuple(stops[lo][c] * (1.0 - f) + stops[hi_idx][c] * f for c in range(3))
+
         lut = vtk.vtkLookupTable()
         lut.SetNumberOfTableValues(256)
-        is_rate_mode = self._dose_display_mode() == "dose_rate_wash"
-
-        if is_rate_mode:
-            # Two-zone FLASH colormap:
-            #   sub-FLASH (below threshold): dark blue → purple
-            #   FLASH zone (above threshold): green → yellow → red
+        if self._dose_display_mode() == "dose_rate_wash":
             dvh = getattr(self.app, "dvh_panel", None)
-            threshold = (float(dvh._uhdr_spin.value())
-                         if dvh and hasattr(dvh, "_uhdr_spin") else 40.0)
-            max_val = max(self._max_dose, threshold * 1.001)
-            lut.SetRange(0, max_val)
-            lut.SetTableValue(0, 0, 0, 0, 0)   # transparent at zero
-            sub_colors = [
-                (0.05, 0.05, 0.50),   # dark blue
-                (0.20, 0.00, 0.60),   # purple
-                (0.40, 0.00, 0.70),   # violet
-            ]
+            threshold = (
+                float(dvh._uhdr_spin.value())
+                if dvh and hasattr(dvh, "_uhdr_spin") else 40.0
+            )
+            max_val = float(max(self._max_dose, threshold * 1.001))
+            lut.SetRange(0.0, max_val)
+            lut.SetTableValue(0, 0.0, 0.0, 0.0, 0.0)
+            sub_colors = [(0.05, 0.05, 0.50), (0.20, 0.00, 0.60), (0.40, 0.00, 0.70)]
             flash_colors = [
-                (0.00, 0.80, 0.20),   # green    (FLASH boundary)
-                (1.00, 1.00, 0.00),   # yellow
-                (1.00, 0.40, 0.00),   # orange
-                (1.00, 0.00, 0.00),   # red
+                (0.00, 0.80, 0.20), (1.00, 1.00, 0.00),
+                (1.00, 0.40, 0.00), (1.00, 0.00, 0.00),
             ]
-            t_thresh = threshold / max_val          # 0–1 position of threshold
-            n_sub = max(1, int(t_thresh * 255))     # table entries below threshold
-            n_flash = 255 - n_sub                   # entries in FLASH zone
-
-            def _lerp(colors, t):
-                seg = t * (len(colors) - 1)
-                lo = int(seg)
-                hi = min(lo + 1, len(colors) - 1)
-                f = seg - lo
-                return tuple(colors[lo][c] * (1 - f) + colors[hi][c] * f for c in range(3))
-
+            n_sub = max(1, int((threshold / max_val) * 255))
+            n_flash = 255 - n_sub
             for i in range(1, n_sub + 1):
-                t = (i - 1) / max(n_sub - 1, 1)
-                r, g, b = _lerp(sub_colors, t)
-                lut.SetTableValue(i, r, g, b, 0.8)
+                lut.SetTableValue(i, *_lerp(sub_colors, (i - 1) / max(n_sub - 1, 1)), 0.8)
             for i in range(n_sub + 1, 256):
-                t = (i - n_sub - 1) / max(n_flash - 1, 1)
-                r, g, b = _lerp(flash_colors, t)
-                lut.SetTableValue(i, r, g, b, 0.8)
+                lut.SetTableValue(
+                    i, *_lerp(flash_colors, (i - n_sub - 1) / max(n_flash - 1, 1)), 0.8
+                )
         else:
-            # Standard rainbow dose colormap (absolute dose wash / iso).
-            if self._is_dose_normalized():
-                lut.SetRange(0, self.prescription_dose * 1.2)
-            else:
-                lut.SetRange(0, self._max_dose)
-            lut.SetTableValue(0, 0, 0, 0, 0)
+            hi = float(self.prescription_dose * 1.2) if self._is_dose_normalized() else float(self._max_dose)
+            lut.SetRange(0.0, max(hi, 1e-12))
+            lut.SetTableValue(0, 0.0, 0.0, 0.0, 0.0)
             colors = [
                 (0.0, 0.0, 0.5), (0.0, 0.0, 1.0), (0.0, 0.5, 1.0),
                 (0.0, 1.0, 1.0), (0.5, 1.0, 0.5), (1.0, 1.0, 0.0),
                 (1.0, 0.5, 0.0), (1.0, 0.0, 0.0),
             ]
-            n = 255
             for i in range(1, 256):
-                t = (i - 1) / (n - 1)
-                seg = t * (len(colors) - 1)
-                lo = int(seg)
-                hi = min(lo + 1, len(colors) - 1)
-                f = seg - lo
-                r = colors[lo][0] * (1 - f) + colors[hi][0] * f
-                g = colors[lo][1] * (1 - f) + colors[hi][1] * f
-                b = colors[lo][2] * (1 - f) + colors[hi][2] * f
-                lut.SetTableValue(i, r, g, b, 0.8)
+                lut.SetTableValue(i, *_lerp(colors, (i - 1) / 254.0), 0.8)
         lut.Build()
         return lut
 
-    # ── 3D dose cloud (bottom-right viewport) ─────────────────────────────
+    # ------------------------------------------------------------------
+    # 3D dose cloud (bottom-right viewport)
+    # ------------------------------------------------------------------
 
     def _dose_3d_reference_max(self):
-        """Upper end of the 3D dose colour/opacity ramp.
-
-        Mirrors ``_make_dose_lut``: once normalized, the ramp is pinned to the
-        prescription so the 3D view means the same thing as the MPR wash.
-        """
         if self._dose_display_mode() in ("dose_rate_wash", "dose_rate_iso"):
-            return max(self._max_dose, 1e-6)
+            return float(max(self._max_dose, 1e-6))
         if self._is_dose_normalized():
-            return max(self.prescription_dose * 1.2, 1e-6)
-        return max(self._max_dose, 1e-6)
+            return float(max(self.prescription_dose * 1.2, 1e-6))
+        return float(max(self._max_dose, 1e-6))
 
-    def _update_dose_3d(self):
-        """Create / refresh the volume-rendered dose in the 3D viewport.
-
-        Called on dose load, dose-scale change, display-mode change and after
-        normalization, so the bottom-right view always shows the same dose the
-        MPR views do. No-op (and hides any existing actor) without a dose.
-        """
-        if not hasattr(self, "ren_3d") or not hasattr(self, "dose_3d_cb"):
-            return
-        if self.dose_image is None:
-            if self.dose_volume_actor is not None:
-                self.dose_volume_actor.SetVisibility(False)
-            return
-
-        ref_max = self._dose_3d_reference_max()
-        floor_frac = self.dose_3d_floor_slider.value() / 100.0
-        peak_alpha = self.dose_3d_opacity_slider.value() / 100.0
+    def _update_dose_3d_opacity_tf(self, ref_max=None):
+        if ref_max is None:
+            ref_max = self._dose_3d_reference_max()
+        floor_frac = float(self.dose_3d_floor_slider.value()) / 100.0
+        peak_alpha = float(self.dose_3d_opacity_slider.value()) / 100.0
         floor = ref_max * floor_frac
 
-        # Opacity: fully transparent below the threshold, then a smooth ramp
-        # up to peak_alpha at the reference maximum.
         opacity = self._dose_3d_opacity_tf or vtk.vtkPiecewiseFunction()
         opacity.RemoveAllPoints()
         opacity.AddPoint(0.0, 0.0)
@@ -314,33 +347,42 @@ class DoseMixin:
         opacity.AddPoint(floor + (ref_max - floor) * 0.35, peak_alpha * 0.35)
         opacity.AddPoint(floor + (ref_max - floor) * 0.70, peak_alpha * 0.70)
         opacity.AddPoint(ref_max, peak_alpha)
-        opacity.AddPoint(ref_max * 4.0, peak_alpha)   # clamp hot spots
-
-        # Colour: the same blue → cyan → green → yellow → red dose ramp used
-        # by the 2D wash LUT.
-        color = self._dose_3d_color_tf or vtk.vtkColorTransferFunction()
-        color.RemoveAllPoints()
-        stops = [
-            (0.00, (0.00, 0.00, 0.55)),
-            (0.25, (0.00, 0.40, 1.00)),
-            (0.45, (0.00, 0.90, 0.90)),
-            (0.65, (0.30, 1.00, 0.30)),
-            (0.85, (1.00, 1.00, 0.00)),
-            (1.00, (1.00, 0.10, 0.00)),
-        ]
-        for frac, (r, g, b) in stops:
-            color.AddRGBPoint(ref_max * frac, r, g, b)
-        color.AddRGBPoint(ref_max * 4.0, 1.00, 0.10, 0.00)
-
+        opacity.AddPoint(ref_max * 4.0, peak_alpha)
         self._dose_3d_opacity_tf = opacity
-        self._dose_3d_color_tf = color
+        return opacity, peak_alpha
+
+    def _update_dose_3d(self):
+        if not hasattr(self, "ren_3d") or not hasattr(self, "dose_3d_cb"):
+            return
+        if self.dose_image is None:
+            if self.dose_volume_actor is not None:
+                self.dose_volume_actor.SetVisibility(False)
+            return
+
+        ref_max = self._dose_3d_reference_max()
+        opacity, peak_alpha = self._update_dose_3d_opacity_tf(ref_max)
+
+        if getattr(self, "_dose_3d_last_ref_max", None) != ref_max or self._dose_3d_color_tf is None:
+            color = self._dose_3d_color_tf or vtk.vtkColorTransferFunction()
+            color.RemoveAllPoints()
+            stops = [
+                (0.00, (0.00, 0.00, 0.55)),
+                (0.25, (0.00, 0.40, 1.00)),
+                (0.45, (0.00, 0.90, 0.90)),
+                (0.65, (0.30, 1.00, 0.30)),
+                (0.85, (1.00, 1.00, 0.00)),
+                (1.00, (1.00, 0.10, 0.00)),
+            ]
+            for frac, (r, g, b) in stops:
+                color.AddRGBPoint(ref_max * frac, r, g, b)
+            color.AddRGBPoint(ref_max * 4.0, 1.00, 0.10, 0.00)
+            self._dose_3d_color_tf = color
+            self._dose_3d_last_ref_max = ref_max
 
         if self.dose_volume_actor is None:
             prop = vtk.vtkVolumeProperty()
             prop.SetScalarOpacity(opacity)
-            prop.SetColor(color)
-            # No shading / gradient opacity: dose is a smooth field, so an
-            # emissive cloud reads better than a lit surface.
+            prop.SetColor(self._dose_3d_color_tf)
             prop.ShadeOff()
             prop.SetInterpolationTypeToLinear()
 
@@ -352,60 +394,96 @@ class DoseMixin:
             self.dose_volume_actor.SetMapper(mapper)
             self.dose_volume_actor.SetProperty(prop)
             self.dose_volume_actor.PickableOff()
-            # Added after the CT volume so the dose composites on top of it.
             self.ren_3d.AddVolume(self.dose_volume_actor)
+            self.ren_3d.ResetCameraClippingRange()
         else:
             mapper = self.dose_volume_actor.GetMapper()
             if mapper.GetInput() is not self.dose_image:
                 mapper.SetInputData(self.dose_image)
             self.dose_volume_actor.GetProperty().SetScalarOpacity(opacity)
-            self.dose_volume_actor.GetProperty().SetColor(color)
+            self.dose_volume_actor.GetProperty().SetColor(self._dose_3d_color_tf)
 
-        self.dose_volume_actor.SetVisibility(self.dose_3d_cb.isChecked())
+        vis = bool(self.dose_3d_cb.isChecked() and peak_alpha > 0.0)
+        self.dose_volume_actor.SetVisibility(vis)
         self.dose_volume_actor.Modified()
 
     def _on_dose_3d_toggled(self, checked):
         if self.dose_volume_actor is None:
             self._update_dose_3d()
         elif self.dose_image is not None:
-            self.dose_volume_actor.SetVisibility(checked)
-        if hasattr(self, "render_window"):
-            self.render_window.Render()
+            peak_alpha = float(self.dose_3d_opacity_slider.value()) / 100.0
+            self.dose_volume_actor.SetVisibility(bool(checked and peak_alpha > 0.0))
+        _render_panel(self)
 
     def _on_dose_3d_opacity_changed(self, _value):
-        self._update_dose_3d()
-        if hasattr(self, "render_window"):
-            self.render_window.Render()
+        if self.dose_volume_actor is None:
+            self._update_dose_3d()
+        elif self.dose_image is not None:
+            _, peak_alpha = self._update_dose_3d_opacity_tf()
+            self.dose_volume_actor.SetVisibility(
+                bool(self.dose_3d_cb.isChecked() and peak_alpha > 0.0)
+            )
+            self.dose_volume_actor.Modified()
+        _render_panel(self)
 
     def _on_dose_3d_floor_changed(self, _value):
-        self._update_dose_3d()
-        if hasattr(self, "render_window"):
-            self.render_window.Render()
+        if self.dose_volume_actor is None:
+            self._update_dose_3d()
+        elif self.dose_image is not None:
+            _, peak_alpha = self._update_dose_3d_opacity_tf()
+            self.dose_volume_actor.SetVisibility(
+                bool(self.dose_3d_cb.isChecked() and peak_alpha > 0.0)
+            )
+            self.dose_volume_actor.Modified()
+        _render_panel(self)
+
+    # ------------------------------------------------------------------
+    # 2D dose wash, scalar bar, and persistent isodose contour pipeline
+    # ------------------------------------------------------------------
 
     def _setup_dose_overlays(self):
         if not self.dose_image or not self.views:
             return
         lut = self._make_dose_lut()
-        opacity = self.dose_opacity_slider.value() / 100.0
-        show = self._dose_display_mode() in ("wash", "dose_rate_wash")
+        self._dose_lut = lut
+        self._dose_color_maps = getattr(self, "_dose_color_maps", {})
+        opacity = float(self.dose_opacity_slider.value()) / 100.0
+        show = bool(self._dose_display_mode() in ("wash", "dose_rate_wash"))
 
         ren_map = self._ren_map
         for view_name, d in self.views.items():
-            old = self.dose_actors.get(view_name)
-            if old:
-                ren_map[view_name].RemoveActor(old)
-
+            ren = ren_map[view_name]
             ct_reslice = d["reslice"]
+            sp = tuple(float(v) for v in ct_reslice.GetOutputSpacing())
+
+            existing_actor = self.dose_actors.get(view_name)
+            existing_reslice = self.dose_reslices.get(view_name)
+            existing_cm = self._dose_color_maps.get(view_name)
+            if (
+                existing_actor is not None
+                and existing_reslice is not None
+                and existing_cm is not None
+                and existing_reslice.GetInput() is self.dose_image
+                and ren.HasViewProp(existing_actor)
+            ):
+                existing_reslice.SetResliceAxes(ct_reslice.GetResliceAxes())
+                existing_reslice.SetOutputSpacing(*sp)
+                existing_cm.SetLookupTable(lut)
+                existing_actor.SetOpacity(opacity)
+                existing_actor.SetVisibility(show)
+                continue
+
+            if existing_actor is not None:
+                ren.RemoveViewProp(existing_actor)
 
             reslice = vtk.vtkImageReslice()
             reslice.SetInputData(self.dose_image)
             reslice.SetOutputDimensionality(2)
             reslice.SetInterpolationModeToLinear()
-            reslice.SetBackgroundLevel(0)
-            # Copy CT reslice axes directly — both images are in LPS world space.
+            reslice.SetAutoCropOutput(True)
+            reslice.SetBackgroundLevel(0.0)
             reslice.SetResliceAxes(ct_reslice.GetResliceAxes())
-            reslice.SetOutputSpacing(*ct_reslice.GetOutputSpacing())
-            reslice.Update()
+            reslice.SetOutputSpacing(*sp)
 
             color_map = vtk.vtkImageMapToColors()
             color_map.SetInputConnection(reslice.GetOutputPort())
@@ -415,177 +493,263 @@ class DoseMixin:
             actor = vtk.vtkImageActor()
             actor.GetMapper().SetInputConnection(color_map.GetOutputPort())
             actor.SetOpacity(opacity)
+            actor.SetPosition(0.0, 0.0, 0.04)
             actor.PickableOff()
             actor.SetVisibility(show)
-            ren_map[view_name].AddActor(actor)
+            ren.AddActor(actor)
+            ren.ResetCameraClippingRange()
 
             self.dose_reslices[view_name] = reslice
+            self._dose_color_maps[view_name] = color_map
             self.dose_actors[view_name] = actor
 
         self._setup_isodose_actors()
+
+    @staticmethod
+    def _sync_body_reslice_to_dose(ct_reslice, dose_reslice, body_reslice):
+        body_reslice.SetResliceAxes(ct_reslice.GetResliceAxes())
+        dose_reslice.Update()
+        dr_out = dose_reslice.GetOutput()
+        body_reslice.SetOutputOrigin(*(float(v) for v in dr_out.GetOrigin()))
+        body_reslice.SetOutputSpacing(*(float(v) for v in dr_out.GetSpacing()))
+        body_reslice.SetOutputExtent(*(int(v) for v in dr_out.GetExtent()))
+
+    @staticmethod
+    def _build_isodose_mapper(resample_port, level_gy):
+        contour = vtk.vtkContourFilter()
+        contour.SetInputConnection(resample_port)
+        contour.SetValue(0, float(level_gy))
+        contour.ComputeScalarsOff()
+        contour.ComputeNormalsOff()
+        contour.ComputeGradientsOff()
+        spline = vtk.vtkSplineFilter()
+        spline.SetInputConnection(contour.GetOutputPort())
+        spline.SetSubdivideToLength()
+        spline.SetLength(0.5)
+        mapper = vtk.vtkPolyDataMapper()
+        mapper.SetInputConnection(spline.GetOutputPort())
+        mapper.ScalarVisibilityOff()
+        return mapper
+
+    def _wire_isodose_input(self, view_name, pipe):
+        """Connect dose_reslice (optionally clipped by body mask) into smooth filter."""
+        dose_reslice = pipe["dose_reslice"]
+        body_reslice = self._isodose_body_reslices.get(view_name)
+        if body_reslice is not None:
+            self._sync_body_reslice_to_dose(
+                self.views[view_name]["reslice"], dose_reslice, body_reslice
+            )
+            stencil_src = vtk.vtkImageToImageStencil()
+            stencil_src.SetInputConnection(body_reslice.GetOutputPort())
+            stencil_src.ThresholdByUpper(0.5)
+
+            stencil = vtk.vtkImageStencil()
+            stencil.SetInputConnection(dose_reslice.GetOutputPort())
+            stencil.SetStencilConnection(stencil_src.GetOutputPort())
+            stencil.SetBackgroundValue(0.0)
+            stencil.ReverseStencilOff()
+
+            pipe["stencil_src"] = stencil_src
+            pipe["stencil"] = stencil
+            pipe["smooth"].SetInputConnection(stencil.GetOutputPort())
+        else:
+            pipe["stencil_src"] = None
+            pipe["stencil"] = None
+            pipe["smooth"].SetInputConnection(dose_reslice.GetOutputPort())
+
+    def _ensure_isodose_pipeline(self, view_name):
+        pipelines = getattr(self, "_isodose_pipelines", None)
+        if pipelines is None:
+            pipelines = {}
+            self._isodose_pipelines = pipelines
+        dose_reslice = self.dose_reslices.get(view_name)
+        if dose_reslice is None:
+            return None
+
+        sigma = float(self.isodose_smooth_slider.value()) * 0.1
+        rad = max(sigma * 2.0, 0.5)
+        pipe = pipelines.get(view_name)
+        if pipe is None or pipe.get("dose_reslice") is not dose_reslice:
+            smooth = vtk.vtkImageGaussianSmooth()
+            smooth.SetDimensionality(2)
+            smooth.SetStandardDeviations(sigma, sigma, 0.0)
+            smooth.SetRadiusFactors(rad, rad, 0.0)
+
+            resample = vtk.vtkImageResample()
+            resample.SetInputConnection(smooth.GetOutputPort())
+            resample.SetAxisMagnificationFactor(0, 3.0)
+            resample.SetAxisMagnificationFactor(1, 3.0)
+            resample.SetInterpolationModeToCubic()
+
+            pipe = {
+                "dose_reslice": dose_reslice,
+                "smooth": smooth,
+                "resample": resample,
+                "sigma": sigma,
+                "stencil_src": None,
+                "stencil": None,
+                "body_reslice": None,
+            }
+            pipelines[view_name] = pipe
+            self._wire_isodose_input(view_name, pipe)
+            pipe["body_reslice"] = self._isodose_body_reslices.get(view_name)
+        else:
+            if pipe.get("sigma") != sigma:
+                pipe["smooth"].SetStandardDeviations(sigma, sigma, 0.0)
+                pipe["smooth"].SetRadiusFactors(rad, rad, 0.0)
+                pipe["sigma"] = sigma
+            cur_body = self._isodose_body_reslices.get(view_name)
+            if pipe.get("body_reslice") is not cur_body:
+                self._wire_isodose_input(view_name, pipe)
+                pipe["body_reslice"] = cur_body
+            elif cur_body is not None:
+                self._sync_body_reslice_to_dose(
+                    self.views[view_name]["reslice"], dose_reslice, cur_body
+                )
+        return pipe
 
     def _setup_isodose_actors(self):
         if not self.dose_image or not self.views:
             return
         ren_map = self._ren_map
         mode = self._dose_display_mode()
-        show = mode in ("iso", "dose_rate_iso")
-        is_dr = mode == "dose_rate_iso"
+        show_iso = bool(mode in ("iso", "dose_rate_iso"))
+        show_wash = bool(mode in ("wash", "dose_rate_wash"))
+        is_dr_iso = mode == "dose_rate_iso"
+        is_dr_wash = mode == "dose_rate_wash"
 
-        if is_dr:
-            # Dose-rate mode: contours at absolute Gy/s values.
-            # dose_image scalars are already in Gy/s (divided by T_irr in
-            # _rebuild_dose_vtk), so levels map directly to image values.
-            level_list = self._isodose_dr_levels   # (gy_s, color)
-            header_txt = "Dose Rate (Gy/s)"
+        if is_dr_iso:
+            level_list = self._isodose_dr_levels
+            header_txt = "Dose rate (Gy/s)"
+            basis = 1.0
         else:
-            # Absolute dose mode: contours are fractions of basis dose.
-            level_list = self._isodose_levels      # (fraction, color)
+            level_list = self._isodose_levels
             if self._is_dose_normalized():
-                basis = self.prescription_dose
+                basis = float(self.prescription_dose)
                 basis_label = "Rx"
             else:
-                basis = self._max_dose
+                basis = float(self._max_dose)
                 basis_label = "max"
-            header_txt = f"Isodose (% of {basis_label})"
+            header_txt = f"Isodose (% {basis_label})"
 
+        for view_name, actors in list(self.isodose_actors.items()):
+            ren = ren_map.get(view_name)
+            if ren is not None:
+                for a in actors:
+                    ren.RemoveViewProp(a)
+        self.isodose_actors = {}
+
+        for view_name, actors in list(self.isodose_legend_actors.items()):
+            ren = ren_map.get(view_name)
+            if ren is not None:
+                for a in actors:
+                    ren.RemoveViewProp(a)
+        self.isodose_legend_actors = {"Axial": [], "Coronal": [], "Sagittal": []}
+
+        # Minimal wash scalar bar + minimal isodose legend in primary Axial viewport
+        lut = getattr(self, "_dose_lut", None) or self._make_dose_lut()
+        self._dose_lut = lut
+        sb = _style_scalar_bar(vtk.vtkScalarBarActor(), lut, is_rate=is_dr_wash)
+        sb._legend_kind = "wash"
+        sb.SetVisibility(show_wash)
+        ren_map["Axial"].AddViewProp(sb)
+        self.isodose_legend_actors["Axial"].append(sb)
+        self._dose_scalar_bar = sb
+
+        header = _overlay_text(header_txt, 0.98, 0.96, size=10, color=(0.78, 0.82, 0.88))
+        header._legend_kind = "iso"
+        header.SetVisibility(show_iso)
+        ren_map["Axial"].AddViewProp(header)
+        self.isodose_legend_actors["Axial"].append(header)
+
+        line_w = float(self.isodose_width_slider.value())
         for view_name in ("Axial", "Coronal", "Sagittal"):
-            for a in self.isodose_actors.get(view_name, []):
-                ren_map[view_name].RemoveActor(a)
             self.isodose_actors[view_name] = []
-            for a in self.isodose_legend_actors.get(view_name, []):
-                ren_map[view_name].RemoveActor(a)
-            self.isodose_legend_actors[view_name] = []
-
-            header = self._text(
-                header_txt,
-                0.98, 0.97, size=11, color=(1, 1, 1),
-                h_align="right", v_align="top", bold=True,
-            )
-            header.SetVisibility(show)
-            ren_map[view_name].AddActor2D(header)
-            self.isodose_legend_actors[view_name].append(header)
-
+            pipe = self._ensure_isodose_pipeline(view_name)
             for i, (val, color) in enumerate(level_list):
-                if is_dr:
-                    level_gy = float(val)          # already Gy/s
-                else:
-                    level_gy = float(val) * basis  # fraction × basis Gy
+                level_gy = float(val) if is_dr_iso else float(val) * basis
+                rgb = tuple(float(c) for c in color)
 
                 actor = vtk.vtkActor()
-                actor.GetProperty().SetColor(*color)
-                actor.GetProperty().SetLineWidth(self.isodose_width_slider.value())
+                prop = actor.GetProperty()
+                prop.SetColor(*rgb)
+                prop.SetLineWidth(line_w)
+                prop.LightingOff()
+                actor.SetPosition(0.0, 0.0, 0.06)
                 actor.PickableOff()
-                actor.SetVisibility(show)
-                ren_map[view_name].AddActor(actor)
+                actor.SetVisibility(show_iso)
                 actor._isodose_level = level_gy
+
+                if pipe is not None:
+                    actor.SetMapper(
+                        self._build_isodose_mapper(pipe["resample"].GetOutputPort(), level_gy)
+                    )
+
+                ren_map[view_name].AddActor(actor)
                 self.isodose_actors[view_name].append(actor)
 
-                ny = 0.93 - i * 0.035
-                if ny < 0.05:
-                    continue
-                if is_dr:
-                    flash_tag = "  ← FLASH" if abs(val - 40.0) < 1.0 else ""
-                    legend_txt = f"{val:g} Gy/s{flash_tag}"
-                else:
-                    legend_txt = f"{val*100:g} %  —  {level_gy:.2f} Gy"
-                legend = self._text(
-                    legend_txt,
-                    0.98, ny, size=11, color=color,
-                    h_align="right", v_align="top", bold=True,
-                )
-                legend.SetVisibility(show)
-                ren_map[view_name].AddActor2D(legend)
-                self.isodose_legend_actors[view_name].append(legend)
+                if view_name == "Axial":
+                    ny = 0.915 - i * 0.042
+                    if ny < 0.56:
+                        continue
+                    if is_dr_iso:
+                        tag = " (FLASH)" if abs(float(val) - 40.0) < 1.0 else ""
+                        legend_txt = f"{float(val):g} Gy/s{tag}"
+                    else:
+                        legend_txt = f"{float(val) * 100.0:g}%  {_fmt_dose(level_gy)} Gy"
+                    legend = _overlay_text(legend_txt, 0.98, ny, size=10, color=rgb)
+                    legend._legend_kind = "iso"
+                    legend.SetVisibility(show_iso)
+                    ren_map["Axial"].AddViewProp(legend)
+                    self.isodose_legend_actors["Axial"].append(legend)
 
     def _update_dose_overlay(self, view_name):
         if view_name not in self.dose_reslices or view_name not in self.views:
             return
         ct_reslice = self.views[view_name]["reslice"]
         reslice = self.dose_reslices[view_name]
-        reslice.SetResliceAxes(ct_reslice.GetResliceAxes())
-        reslice.SetOutputSpacing(*ct_reslice.GetOutputSpacing())
-        reslice.Update()
+        axes = ct_reslice.GetResliceAxes()
+        if reslice.GetResliceAxes() is not axes:
+            reslice.SetResliceAxes(axes)
+        reslice.SetOutputSpacing(*(float(v) for v in ct_reslice.GetOutputSpacing()))
 
     def _update_isodose_overlay(self, view_name):
-        """Build smooth isodose contours on the current dose slab.
-
-        Standard TPS smoothness recipe:
-          1. Mask dose to inside body (optional; kills contours that would
-             trail off into air or table noise).
-          2. Light Gaussian smooth on the dose to kill voxel-scale noise
-             that would otherwise produce hairy contours.
-          3. Cubic upsample 3x so the marching-squares step has subpixel
-             detail to walk through — this is what actually makes the
-             contours look "drawn" rather than staircased.
-          4. vtkContourFilter at each isodose level.
-          5. vtkSplineFilter to interpolate a smooth curve through the
-             contour points.
-        """
-        if view_name not in self.dose_reslices:
+        """Sync the persistent isodose pipeline for ``view_name`` without recreating actors."""
+        if self.dose_image is None or view_name not in self.dose_reslices:
             return
-        dose_reslice = self.dose_reslices[view_name]
-
-        # Step 1: optional body-mask stencil.
-        contour_input_port = dose_reslice.GetOutputPort()
-        body_reslice = self._isodose_body_reslices.get(view_name)
-        if body_reslice is not None:
-            ct_reslice = self.views[view_name]["reslice"]
-            body_reslice.SetResliceAxes(ct_reslice.GetResliceAxes())
-            body_reslice.SetOutputSpacing(*ct_reslice.GetOutputSpacing())
-            body_reslice.Update()
-            stencil_src = vtk.vtkImageToImageStencil()
-            stencil_src.SetInputData(body_reslice.GetOutput())
-            stencil_src.ThresholdByUpper(0.5)
-            stencil_src.Update()
-            stencil = vtk.vtkImageStencil()
-            stencil.SetInputConnection(dose_reslice.GetOutputPort())
-            stencil.SetStencilData(stencil_src.GetOutput())
-            stencil.SetBackgroundValue(0.0)
-            stencil.ReverseStencilOff()
-            stencil.Update()
-            contour_input_port = stencil.GetOutputPort()
-
-        # Step 2: Gaussian smooth on the 2D dose slab. Sigma is set from the
-        # smoothness slider (0 → no smoothing, ~5 → very soft contours).
-        sigma = self.isodose_smooth_slider.value() * 0.1
-        smooth = vtk.vtkImageGaussianSmooth()
-        smooth.SetInputConnection(contour_input_port)
-        smooth.SetDimensionality(2)
-        smooth.SetStandardDeviations(sigma, sigma, 0.0)
-        smooth.SetRadiusFactors(max(sigma * 2.0, 0.5), max(sigma * 2.0, 0.5), 0.0)
-
-        # Step 3: cubic upsample 3x in-plane.
-        resample = vtk.vtkImageResample()
-        resample.SetInputConnection(smooth.GetOutputPort())
-        resample.SetAxisMagnificationFactor(0, 3.0)
-        resample.SetAxisMagnificationFactor(1, 3.0)
-        resample.SetInterpolationModeToCubic()
-        resample.Update()
-
-        # Step 4 + 5: per-level contour + spline smoothing.
+        if self._dose_display_mode() not in ("iso", "dose_rate_iso"):
+            return
+        pipe = self._ensure_isodose_pipeline(view_name)
+        if pipe is None:
+            return
         for actor in self.isodose_actors.get(view_name, []):
-            level_gy = actor._isodose_level
-            contour = vtk.vtkContourFilter()
-            contour.SetInputConnection(resample.GetOutputPort())
-            contour.SetValue(0, level_gy)
-
-            spline = vtk.vtkSplineFilter()
-            spline.SetInputConnection(contour.GetOutputPort())
-            spline.SetSubdivideToLength()
-            spline.SetLength(0.5)  # mm; smaller → smoother but more verts
-
-            mapper = vtk.vtkPolyDataMapper()
-            mapper.SetInputConnection(spline.GetOutputPort())
-            mapper.ScalarVisibilityOff()
-            actor.SetMapper(mapper)
+            if actor.GetMapper() is None:
+                actor.SetMapper(
+                    self._build_isodose_mapper(
+                        pipe["resample"].GetOutputPort(), actor._isodose_level
+                    )
+                )
 
     def _update_rt_overlays(self, view_name):
-        self._update_dose_overlay(view_name)
-        self._update_isodose_overlay(view_name)
+        if view_name not in self.views:
+            return
+        d = self.views[view_name]
+        ct_reslice = d["reslice"]
+        axes = ct_reslice.GetResliceAxes()
+        for s in self.structures.values():
+            ov = s.get("overlays", {}).get(view_name)
+            if ov and ov["reslice"].GetResliceAxes() is not axes:
+                ov["reslice"].SetResliceAxes(axes)
+        if self.dose_image is not None and self._dose_display_mode() != "off":
+            self._update_dose_overlay(view_name)
+            self._update_isodose_overlay(view_name)
+        d["renderer"].ResetCameraClippingRange()
+
+    # ------------------------------------------------------------------
+    # Sidebar handlers
+    # ------------------------------------------------------------------
 
     def _dose_display_mode(self):
-        """One of "off", "wash", "iso", "dose_rate_wash", "dose_rate_iso"."""
         idx = self.dose_display_combo.currentIndex() if hasattr(self, "dose_display_combo") else 0
         modes = ("off", "wash", "iso", "dose_rate_wash", "dose_rate_iso")
         return modes[idx] if 0 <= idx < len(modes) else "off"
@@ -593,25 +757,36 @@ class DoseMixin:
     def _on_dose_display_changed(self, _idx):
         mode = self._dose_display_mode()
         is_dose_rate = mode in ("dose_rate_wash", "dose_rate_iso")
-        if is_dose_rate and hasattr(self, "_dose_raw"):
+        has_raw = getattr(self, "_dose_raw", None) is not None
+        prev_scale = getattr(self, "_applied_dose_scale", None)
+
+        if is_dose_rate and has_raw:
             dvh = getattr(self.app, "dvh_panel", None)
             if dvh and hasattr(dvh, "_prf_spin"):
-                prf = dvh._prf_spin.value()
-                pulse_s = dvh._pulse_us_spin.value() / 1_000_000.0   # µs → s
-                n_p = dvh._n_pulses_spin.value()
+                prf = float(dvh._prf_spin.value())
+                pulse_s = float(dvh._pulse_us_spin.value()) / 1_000_000.0
+                n_p = int(dvh._n_pulses_spin.value())
                 self._dose_rate_Ttotal = max((n_p - 1) / prf + pulse_s, 1e-12)
             elif not self._dose_rate_Ttotal:
                 self._dose_rate_Ttotal = 0.001
-            self._rebuild_dose_vtk()
-        elif hasattr(self, "_dose_raw") and not is_dose_rate:
+        elif has_raw:
             self._dose_rate_Ttotal = None
-            self._rebuild_dose_vtk()
-        # Update sidebar label to reflect current units.
+
+        if has_raw:
+            want_scale = self._effective_dose_scale()
+            if (
+                self.dose_image is None
+                or getattr(self, "_applied_dose_raw_id", None) != id(self._dose_raw)
+                or prev_scale != want_scale
+            ):
+                self._rebuild_dose_vtk()
+
+        scale_changed = getattr(self, "_applied_dose_scale", None) != prev_scale
+
         if hasattr(self, "_dose_scale_lbl"):
             self._dose_scale_lbl.setText(
-                "Dose Scale (×)  →  DR (Gy/s)" if is_dose_rate else "Dose Scale (×)"
+                "Dose Scale (×) -> DR (Gy/s)" if is_dose_rate else "Dose Scale (×)"
             )
-        # Update isodose levels label + text field for the active mode.
         if hasattr(self, "_isodose_label"):
             if mode == "dose_rate_iso":
                 self._isodose_label.setText("DR Isodose Levels (Gy/s)")
@@ -619,70 +794,83 @@ class DoseMixin:
                     ", ".join(f"{v:g}" for v, _ in self._isodose_dr_levels)
                 )
                 self.isodose_levels_edit.setToolTip(
-                    "Absolute dose rate levels in Gy/s (e.g. '10, 40, 100, 200, 400'). "
-                    "40 Gy/s = FLASH threshold."
+                    "Absolute dose rate levels in Gy/s (40 Gy/s = FLASH threshold)."
                 )
             else:
                 self._isodose_label.setText("Isodose Levels (% of max)")
                 self.isodose_levels_edit.setText(
-                    ", ".join(f"{v*100:g}" for v, _ in self._isodose_levels)
+                    ", ".join(f"{v * 100:g}" for v, _ in self._isodose_levels)
                 )
                 self.isodose_levels_edit.setToolTip(
-                    "Comma-separated list of isodose levels as percentages of the "
-                    "maximum dose, e.g. '20, 50, 80, 95, 100, 110'."
+                    "Comma-separated isodose levels as percentages, e.g. '20, 50, 80, 95, 100, 110'."
                 )
-        if is_dose_rate and hasattr(self, "dose_image") and self.dose_image:
-            self._setup_dose_overlays()
-        wash = mode in ("wash", "dose_rate_wash")
-        iso = mode in ("iso", "dose_rate_iso")
+
+        wash = bool(mode in ("wash", "dose_rate_wash"))
+        iso = bool(mode in ("iso", "dose_rate_iso"))
+
+        if self.dose_image is not None and (wash or scale_changed):
+            lut = self._make_dose_lut()
+            self._dose_lut = lut
+            for cm in getattr(self, "_dose_color_maps", {}).values():
+                cm.SetLookupTable(lut)
+            if getattr(self, "_dose_scalar_bar", None) is not None:
+                _style_scalar_bar(
+                    self._dose_scalar_bar, lut, is_rate=(mode == "dose_rate_wash")
+                )
+
         for actor in self.dose_actors.values():
             actor.SetVisibility(wash)
-        # Rebuild isodose actors + legend (basis and unit may have changed between
-        # Gy and Gy/s), then fill in contour geometry for each view.
-        if iso:
+
+        if iso and self.dose_image is not None:
             self._setup_isodose_actors()
             for view_name in self.isodose_actors:
                 self._update_isodose_overlay(view_name)
+
         for actors in self.isodose_actors.values():
             for a in actors:
                 a.SetVisibility(iso)
         for actors in self.isodose_legend_actors.values():
             for a in actors:
-                a.SetVisibility(iso)
-        # Dose ↔ dose-rate changes the scalar units, so re-range the 3D cloud.
-        self._update_dose_3d()
-        self.render_window.Render()
+                kind = getattr(a, "_legend_kind", "iso")
+                a.SetVisibility(wash if kind == "wash" else iso)
+
+        if scale_changed or self.dose_volume_actor is None:
+            self._update_dose_3d()
+        _render_panel(self)
 
     def _on_dose_opacity_changed(self, value):
-        opacity = value / 100.0
+        opacity = float(value) / 100.0
         for actor in self.dose_actors.values():
             actor.SetOpacity(opacity)
-        self.render_window.Render()
+        _render_panel(self)
 
     def _on_isodose_width_changed(self, value):
+        width = float(value)
         for actors in self.isodose_actors.values():
             for a in actors:
-                a.GetProperty().SetLineWidth(value)
-        self.render_window.Render()
+                a.GetProperty().SetLineWidth(width)
+        _render_panel(self)
 
     def _on_isodose_smooth_changed(self, _value):
+        sigma = float(_value) * 0.1
+        rad = max(sigma * 2.0, 0.5)
+        for pipe in getattr(self, "_isodose_pipelines", {}).values():
+            pipe["smooth"].SetStandardDeviations(sigma, sigma, 0.0)
+            pipe["smooth"].SetRadiusFactors(rad, rad, 0.0)
+            pipe["sigma"] = sigma
         if self._dose_display_mode() not in ("iso", "dose_rate_iso"):
             return
-        for view_name in self.isodose_actors:
-            self._update_isodose_overlay(view_name)
-        self.render_window.Render()
+        _render_panel(self)
 
     def _on_isodose_levels_changed(self):
-        """Re-parse the levels textbox and rebuild the isodose actors."""
         text = self.isodose_levels_edit.text().strip()
         is_dr = self._dose_display_mode() == "dose_rate_iso"
         try:
-            values = []
-            for part in text.replace(";", ",").split(","):
-                part = part.strip()
-                if not part:
-                    continue
-                values.append(float(part))
+            values = [
+                float(part.strip())
+                for part in text.replace(";", ",").split(",")
+                if part.strip()
+            ]
         except ValueError:
             self.app.statusBar().showMessage(
                 f"Invalid isodose levels: {text!r}. Use comma-separated numbers."
@@ -691,20 +879,17 @@ class DoseMixin:
         if not values:
             return
         if is_dr:
-            # Dose-rate mode: values are absolute Gy/s.
-            # Colour palette consistent with the two-zone FLASH LUT.
             dr_palette = [
-                (0.10, 0.10, 0.80),   # deep blue  (sub-FLASH)
-                (0.00, 0.80, 0.20),   # green      (FLASH threshold)
-                (1.00, 1.00, 0.00),   # yellow
-                (1.00, 0.40, 0.00),   # orange
-                (1.00, 0.00, 0.50),   # magenta
+                (0.10, 0.10, 0.80),
+                (0.00, 0.80, 0.20),
+                (1.00, 1.00, 0.00),
+                (1.00, 0.40, 0.00),
+                (1.00, 0.00, 0.50),
             ]
             self._isodose_dr_levels = [
                 (v, dr_palette[i % len(dr_palette)]) for i, v in enumerate(values)
             ]
         else:
-            # Absolute dose mode: values are percentages.
             palette = [
                 (1.0, 0.0, 0.5), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0),
                 (0.0, 1.0, 0.0), (0.0, 1.0, 1.0), (0.0, 0.0, 1.0),
@@ -718,37 +903,33 @@ class DoseMixin:
         if self._dose_display_mode() in ("iso", "dose_rate_iso"):
             for view_name in self.isodose_actors:
                 self._update_isodose_overlay(view_name)
-        self.render_window.Render()
+        _render_panel(self)
 
     def _on_isodose_body_changed(self, _idx):
-        """Set the structure used to clip the isodose contours."""
         name = self.isodose_body_combo.currentText()
-        if name == "(none)":
+        mask_vtk = None if name == "(none)" else self.structures.get(name, {}).get("vtk_mask")
+        if mask_vtk is None:
             self._isodose_body_name = None
             self._isodose_body_reslices = {}
         else:
-            mask_vtk = self.structures.get(name, {}).get("vtk_mask")
-            if mask_vtk is None:
-                self._isodose_body_name = None
-                self._isodose_body_reslices = {}
-            else:
-                self._isodose_body_name = name
-                self._isodose_body_reslices = {}
-                for view_name in ("Axial", "Coronal", "Sagittal"):
-                    r = vtk.vtkImageReslice()
-                    r.SetInputData(mask_vtk)
-                    r.SetOutputDimensionality(2)
-                    r.SetInterpolationModeToNearestNeighbor()
-                    r.SetAutoCropOutput(True)
-                    self._isodose_body_reslices[view_name] = r
+            self._isodose_body_name = name
+            self._isodose_body_reslices = {}
+            for view_name in ("Axial", "Coronal", "Sagittal"):
+                r = vtk.vtkImageReslice()
+                r.SetInputData(mask_vtk)
+                r.SetOutputDimensionality(2)
+                r.SetInterpolationModeToNearestNeighbor()
+                r.SetBackgroundLevel(0)
+                self._isodose_body_reslices[view_name] = r
+
+        for view_name in list(getattr(self, "_isodose_pipelines", {})):
+            self._ensure_isodose_pipeline(view_name)
         if self._dose_display_mode() in ("iso", "dose_rate_iso"):
             for view_name in self.isodose_actors:
                 self._update_isodose_overlay(view_name)
-            self.render_window.Render()
+            _render_panel(self)
 
     def _refresh_isodose_body_combo(self):
-        """Repopulate the body-clip dropdown from current structures, keeping
-        the current selection if still present."""
         if not hasattr(self, "isodose_body_combo"):
             return
         current = self.isodose_body_combo.currentText()
@@ -760,3 +941,6 @@ class DoseMixin:
         idx = self.isodose_body_combo.findText(current)
         self.isodose_body_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.isodose_body_combo.blockSignals(False)
+        if idx < 0 and getattr(self, "_isodose_body_name", None) is not None:
+            self._isodose_body_name = None
+            self._isodose_body_reslices = {}

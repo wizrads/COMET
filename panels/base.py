@@ -1,17 +1,7 @@
-"""Shared base class and UI helpers for app panels.
+"""Shared base class and UI helpers for application panels."""
 
-Every panel:
-- Subclasses ``BasePanel`` (a ``QWidget``).
-- Receives the main window as ``self.app`` so it can read shared state
-  (``app.recents``, ``app.ct_panel``, ``app.statusBar()``, ``app.navigate_to(i)``).
-- Implements ``_build()`` to construct its UI.
-
-The helper methods (``_collapsible_section``, ``_separator``, ``_make_slider``,
-``_labeled_slider``) give every panel a consistent look without forcing a
-specific layout.
-"""
-
-from PySide6.QtCore import QSettings, Qt, QTimer
+from PySide6.QtCore import QSettings, QSize, Qt, QTimer
+from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFrame,
@@ -26,26 +16,26 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-# ---------------------------------------------------------------------------
-# Shared sidebar width — every panel's options pane is the same width
-# ---------------------------------------------------------------------------
-#
-# Panels build their content/sidebar split through
-# :meth:`BasePanel._make_sidebar_splitter`, which registers the splitter here.
-# Dragging any handle writes the new width into ``_sidebar_state`` and pushes
-# it to every other registered splitter, so the sidebar stays the same width
-# on all tabs. The value persists across sessions via QSettings.
-
 SIDEBAR_MIN_WIDTH = 200
 SIDEBAR_MAX_WIDTH = 900
 SIDEBAR_DEFAULT_WIDTH = 300
-_CONTENT_MIN_WIDTH = 180          # never let a drag swallow the main view
+_CONTENT_MIN_WIDTH = 180
 
 _SETTINGS_ORG = "FLASH TPS"
 _SETTINGS_APP = "FLASH TPS"
 
 _sidebar_state = {"width": None}
-_sidebar_splitters = []           # list of (QSplitter, sidebar_index)
+_sidebar_splitters = []
+_empty_header_icon = None
+
+
+def _header_icon():
+    global _empty_header_icon
+    if _empty_header_icon is None:
+        px = QPixmap(1, 1)
+        px.fill(Qt.transparent)
+        _empty_header_icon = QIcon(px)
+    return _empty_header_icon
 
 
 def _clamp_sidebar(width):
@@ -70,7 +60,7 @@ def _apply_sidebar_width(splitter, index, width):
     """Resize one registered splitter so its sidebar is ``width`` px wide."""
     try:
         sizes = splitter.sizes()
-    except RuntimeError:          # underlying C++ object already deleted
+    except RuntimeError:
         return
     if len(sizes) != 2:
         return
@@ -111,16 +101,7 @@ def register_sidebar_splitter(splitter, sidebar_index):
 
 
 class NoScrollDoubleSpinBox(QDoubleSpinBox):
-    """QDoubleSpinBox that only responds to wheel events when it has focus.
-
-    The default focus policy for QDoubleSpinBox is Qt.WheelFocus, which means
-    a wheel event grants focus to the widget *before* wheelEvent fires — so
-    hasFocus() is always True by the time we check it.  Setting StrongFocus
-    prevents the wheel from granting focus, making the check reliable.
-
-    Result: scrolling the sidebar scrolls normally; only after clicking into a
-    spinbox does scrolling change its value.
-    """
+    """QDoubleSpinBox that only responds to wheel events when focused."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -134,7 +115,7 @@ class NoScrollDoubleSpinBox(QDoubleSpinBox):
 
 
 class NoScrollSpinBox(QSpinBox):
-    """QSpinBox equivalent of NoScrollDoubleSpinBox."""
+    """QSpinBox that only responds to wheel events when focused."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -158,24 +139,16 @@ class BasePanel(QWidget):
         self._build()
 
     def _build(self):
-        """Subclasses override this to build their UI."""
         raise NotImplementedError
 
-    # ── Shared content / sidebar split ───────────────────────────────────
-
     def _make_sidebar_splitter(self, content, sidebar, sidebar_side="right"):
-        """Return a draggable :class:`QSplitter` holding ``content`` + ``sidebar``.
-
-        The handle is draggable in every panel and all panels share one
-        sidebar width — dragging here resizes the options pane on every other
-        tab too (see the module-level sidebar-width group).
-        """
+        """Return a draggable horizontal splitter with synchronized sidebar width."""
         sidebar.setMinimumWidth(SIDEBAR_MIN_WIDTH)
         sidebar.setMaximumWidth(SIDEBAR_MAX_WIDTH)
 
         splitter = QSplitter(Qt.Horizontal)
         splitter.setObjectName("panelSplitter")
-        splitter.setHandleWidth(6)
+        splitter.setHandleWidth(5)
         splitter.setChildrenCollapsible(False)
 
         if sidebar_side == "left":
@@ -196,34 +169,18 @@ class BasePanel(QWidget):
         return splitter
 
     def showEvent(self, event):
-        """Re-apply the shared sidebar width — a hidden tab has no usable
-        geometry, so its splitter can only be sized once it is shown."""
         super().showEvent(event)
         splitter = getattr(self, "_sidebar_splitter", None)
         if splitter is not None:
             index = getattr(self, "_sidebar_index", 1)
             QTimer.singleShot(
                 0,
-                lambda s=splitter, i=index: _apply_sidebar_width(
-                    s, i, sidebar_width()
-                ),
+                lambda s=splitter, i=index: _apply_sidebar_width(s, i, sidebar_width()),
             )
-
-    # ── Common UI helpers ────────────────────────────────────────────────
 
     @staticmethod
     def _collapsible_section(title, parent_layout, expanded=False, group=None):
-        """Add a uniform card-style collapsible section to parent_layout.
-
-        Header (QToolButton, objectName ``sectionHeader``) and body
-        (QWidget, objectName ``sectionBody``) are styled by the global
-        theme stylesheet so every section looks identical.
-
-        Pass a caller-owned list as ``group`` to make sections sharing it an
-        accordion (opening one closes the others).
-
-        Returns ``(body_widget, body_layout)`` so the caller can populate it.
-        """
+        """Add a themed collapsible section (optional accordion ``group`` list)."""
         wrap = QWidget()
         wrap_layout = QVBoxLayout(wrap)
         wrap_layout.setContentsMargins(0, 0, 0, 0)
@@ -231,15 +188,19 @@ class BasePanel(QWidget):
 
         btn = QToolButton()
         btn.setObjectName("sectionHeader")
-        btn.setText(f"{'▼' if expanded else '▶'}  {title}")
+        btn.setIcon(_header_icon())
+        btn.setIconSize(QSize(1, 1))
+        btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        btn.setText(f"{'▾' if expanded else '▸'}  {title}")
         btn.setCheckable(True)
         btn.setChecked(expanded)
+        btn.setCursor(Qt.PointingHandCursor)
         btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         wrap_layout.addWidget(btn)
 
         body = QWidget()
         body.setObjectName("sectionBody")
-        body._section_btn = btn   # lets callers expand/collapse programmatically
+        body._section_btn = btn
         body.setVisible(expanded)
         body_layout = QVBoxLayout(body)
         body_layout.setContentsMargins(6, 4, 6, 6)
@@ -250,7 +211,7 @@ class BasePanel(QWidget):
 
         def _toggle(checked):
             body.setVisible(checked)
-            btn.setText(f"{'▼' if checked else '▶'}  {title}")
+            btn.setText(f"{'▾' if checked else '▸'}  {title}")
             if checked and group is not None:
                 for other in group:
                     if other is not btn:
@@ -264,8 +225,9 @@ class BasePanel(QWidget):
     @staticmethod
     def _separator():
         line = QFrame()
+        line.setObjectName("separator")
         line.setFrameShape(QFrame.HLine)
-        line.setFrameShadow(QFrame.Sunken)
+        line.setFrameShadow(QFrame.Plain)
         return line
 
     @staticmethod
@@ -273,7 +235,6 @@ class BasePanel(QWidget):
         s = QSlider(Qt.Horizontal)
         s.setRange(lo, hi)
         s.setValue(val)
-        s.setAutoFillBackground(True)
         return s
 
     @staticmethod

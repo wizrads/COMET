@@ -2,10 +2,13 @@
 
 ## What this is
 
-A PySide6 + VTK treatment-planning shell with a centered six-tab navigation
-(Home, CT, CC, MC, DVH, AI). The CT tab is a 2×2 MPR + 3D viewer with an
-interactive sidebar; the other tabs are placeholders or partial ports
-pending integration.
+A PySide6 + VTK treatment-planning shell for clinical and preclinical (UHDR /
+small-animal) FLASH radiotherapy with centered five-tab navigation (`Home`,
+`CT`, `CC`, `MC`, `DVH`) and a dark/light clinical theme (`Ctrl+D`). The CT tab
+is a 2×2 MPR + 3D viewer with a five-section accordion sidebar; `Collimator`
+extracts BEV apertures over a DRR, `Monte Carlo` composes and runs TOPAS
+simulations without modifying user templates, and `DVH` computes cached DVHs,
+DRVHs, and publication PDF exports.
 
 A minimal pure-VTK fallback (`archive/vtk_ct_view.py`) is invoked via the
 `--vtk` flag and bypasses Qt entirely.
@@ -44,35 +47,39 @@ The `flash_tps` conda env lacks PySide6; use
 ## File layout
 
 ```
-main.py                  Entry point — QApplication, MainWindow, optional CT preload
-main_window.py           MainWindow shell — tabs, menubar, recents, navigate_to,
-                         CenteredTabs, macOS helpers, Qt message filter
-utils.py                 Orientation helpers, save_nifti, save_dicom,
-                         RecentFilesManager, small VTK helpers (make_lut, dot,
-                         make_ruler_axis)
+main.py                  Entry point — QApplication, theme init, MainWindow, optional CT preload
+main_window.py           MainWindow shell — tabs, menubar, theme toggle, study actions,
+                         workflow status, CenteredTabs, macOS helpers, Qt message filter
+theme.py                 Dark/light clinical palette, QSS stylesheet, style_mpl(), persistence
+session.py               Save / Open Study (.yaml + drawn contours .npz sidecar)
+utils.py                 Pure-Python / SimpleITK array readers (read_dicom_arrays,
+                         read_nifti_arrays), canonical LPS orientation helpers, save_nifti,
+                         save_dicom, dose_grid_coverage, resample_mask_to_dose, VTK helpers
 panels/
-  base.py                BasePanel — _build(), _collapsible_section, _separator,
-                         _make_slider, _labeled_slider
-  home.py                HomePanel — FLASH TPS landing page
+  base.py                BasePanel — _build(), _collapsible_section, _make_sidebar_splitter,
+                         _separator, _make_slider, _labeled_slider, NoScrollSpinBox
+  home.py                HomePanel — workflow stepper, workspace status, recents, actions
   ct_viewer.py           Shim re-exporting panels/ct/panel.py
-  ct/                    CTViewerPanel, split into mixins by job:
-    panel.py               CTViewerPanel — state, sidebar, VTK layout
+  contouring.py          Pure-NumPy brush, polygon rasterization, slice interpolation, export
+  figures.py             format_dose_stat, format_volume_cc, Matplotlib theme + PDF export
+  profile_window.py      Interactive 1D dose / dose-rate / HU line profile window
+  ct/                    CTViewerPanel, split into mixins (each <= 1000 lines):
+    panel.py               CTViewerPanel — state, sidebar, VTK layout, _batch_render / _render
     loading.py             Data section: CT / RTSTRUCT / NIfTI seg / RTDose loaders, export
     views.py               View section: MPR, 3D, presets, crosshairs; Flip
-    interaction.py         Mouse / key handling
-    structures.py          Structures section; Trim Contours
-    contouring.py          Interactive contouring
-    dose.py                Dose section: wash, isodose
-    normalization.py       Dose normalization
+    interaction.py         Mouse / key handling, line profile tool
+    structures.py          Structures section; PTV selector; Trim Contours
+    contouring.py          Interactive contouring UI + VTK stroke preview
+    dose.py                Dose section: wash, UHDR dose-rate wash, cached isodose pipelines, 3D dose
+    normalization.py       Dose normalization (Click ROI, Centroid ROI, Structure DVH stat)
     film.py                RCF Film Overlay
-    background.py          run_off_ui + busy strip for off-thread reads
-  collimator.py          CollimatorPanel — placeholder
-  monte_carlo.py         MonteCarloPanel — TOPAS run controller + console
-  dvh.py                 DVHPanel — DVHs via dicompyler-core +
-                         matplotlib plot + per-structure metrics table
-  ai.py                  AIPanel — placeholder
-to_refactor/             Legacy wxPython source for the panels still to port
-archive/                 Old gui.py and pure-VTK reference implementations
+    background.py          run_off_ui (QThreadPool + local QEventLoop) + @busy guard
+  collimator.py          CollimatorPanel — BEV aperture + cached DRR + .ap export / MC handoff
+  monte_carlo.py         MonteCarloPanel — read-only template TOPAS runner + Qt preview + console
+  dvh.py                 DVHPanel — cached DVH & DRVH plots, metrics tables, CSV / PDF export
+  ai.py                  AIPanel — placeholder (not mounted in _TAB_ORDER)
+to_refactor/             Legacy wxPython source reference
+archive/                 Old gui.py and pure-VTK fallback implementations
 ```
 
 Panels register themselves at startup in `MainWindow._build_ui()`. To add a
@@ -82,34 +89,33 @@ import it in `panels/__init__.py` and add it to `MainWindow._TAB_ORDER` /
 
 ## Tab order
 
-Centered native tab bar above the content frame. `Ctrl+1`…`Ctrl+6` jump to
-the corresponding tab via `MainWindow.navigate_to(key)`.
+Centered tab bar above the content frame with a top-right `Light` / `Dark`
+theme toggle (`Ctrl+D`). `Ctrl+1`…`Ctrl+5` jump to the corresponding tab via
+`MainWindow.navigate_to(key)`.
 
-| Key   | Title         | Panel              |
-| ----- | ------------- | ------------------ |
-| home  | Home          | HomePanel          |
-| ct    | CT            | CTViewerPanel      |
-| cc    | CC            | CollimatorPanel    |
-| mc    | MC            | MonteCarloPanel    |
-| dvh   | DVH           | DVHPanel           |
-| ai    | AI            | AIPanel            |
+| Key   | Tab label | Menu label  | Panel           |
+| ----- | --------- | ----------- | --------------- |
+| home  | Home      | Home        | HomePanel       |
+| ct    | CT        | CT          | CTViewerPanel   |
+| cc    | CC        | Collimator  | CollimatorPanel |
+| mc    | MC        | Monte Carlo | MonteCarloPanel |
+| dvh   | DVH       | DVH         | DVHPanel        |
 
 ## Home panel layout
 
-Stacked top-to-bottom:
+Centered container (`max-width: 940 px`) stacked top-to-bottom:
 
-- Title: **FLASH TPS** (centered, 28pt bold)
-- **Workspace Status** group: 3 rows — CT Volume, Dose, Structures
-- **Recent Files** group (takes vertical stretch): 3 columns — CT Data, Dose
-  Files, RT Structs. Categories `ct`, `dose`, `rtstruct` in
-  `RecentFilesManager`. Up to **10** entries per column
-  (`RecentFilesManager(max_items=10)` in [main_window.py](main_window.py)).
-- **Action row**: Load Recent Session · Load CT… · Load Dose… · Load RTSTRUCT…
+- Title: **FLASH TPS** + subtitle *For research use only*
+- **Workflow stepper**: 6 compact chips (`Load CT` → `Contours + PTV` → `Collimator BEV` → `Monte Carlo` → `Normalize` → `DVH Review`)
+- **Workspace Status** group: 4 rows — CT Volume, Structures, PTV, Dose
+- **Recent Files** group: 3 columns — CT Data, Dose Files, RT Structs
+  (categories `ct`, `dose`, `rtstruct` in `RecentFilesManager(max_items=10)`)
+- **Action row**: `Save Study…` · `Open Study…` · `Load CT…` · `Load Dose…` · `Load RTSTRUCT…`
 
-Tab navigation (`Ctrl+1`…`Ctrl+6`) replaces the old "Open <tab>" quick-action
-buttons. Status labels and recent-file buttons refresh via
-`HomePanel.refresh_status()`. CT/RT/dose loaders call this after every state
-change so the home page stays in sync.
+Status labels, workflow badges, and recent-file buttons refresh via
+`HomePanel.refresh_status()`. While `ct_panel.busy` is active, load/study
+actions in the Home panel, CT sidebar, and `File` menu are disabled and window
+close is deferred.
 
 ## CT viewer layout
 
@@ -262,64 +268,36 @@ See the file layout; method names below live in the matching `panels/ct/` module
 - `_on_load_rtdose()` — opens file dialog (used by HomePanel "Load Dose…")
 - `cleanup()` — disables slice planes, finalizes VTK widget
 
-## Monte Carlo panel — beam source modes
+## Monte Carlo panel — read-only template composition
 
-The MC sidebar has a top-level **Beam Source** radio toggle:
+The MC sidebar treats user templates and parameter files as **read-only**:
+every simulation or preview composes a fresh file (`<stem>_run_<ts>.txt` or
+`<stem>_preview.txt`) next to the template so relative TOPAS `includeFile`
+paths resolve identically without mutating the source file.
 
-| Mode | Sidebar widgets | Run target |
+| Mode | Sidebar widgets | Source read by `_compose_topas_text()` |
 | --- | --- | --- |
-| Parameter File (default) | `_btn_param`, `_lbl_param`, `_btn_edit_param` | `self.parameter_file` (unchanged) |
-| Phase Space File | `_btn_phsp`/`_lbl_phsp`, `_cb_histories`/`_lbl_histories`, `_btn_template`/`_lbl_template` | rendered temp file `<template_stem>_phasespace_run.txt` next to the template |
+| Self-contained parameter file (`param`) | `_btn_param`, `_lbl_param`, `_btn_edit_param` | `self.parameter_file` |
+| Template + phase space source (`phsp`) | `_btn_template`/`_lbl_template`, `_btn_phsp`/`_lbl_phsp`, `_cb_histories`/`_lbl_histories` | `self.template_file` (default `data/topas_templates/phsp_template_default.txt`) |
 
-Both mode containers (`_param_mode_widget`, `_phsp_mode_widget`) are siblings;
-`_on_beam_source_changed` toggles their visibility. State (`beam_source_mode`,
-`phsp_file`, `template_file`, `num_histories`) is persisted in
-`~/.ct_viewer/mc_config.json`.
+State (`beam_source_mode`, `phsp_file`, `template_file`, `num_histories`,
+`apply_position`, `trans_x`, `trans_y`) is persisted in
+`~/.ct_viewer/mc_config.json`. Histories presets in `_cb_histories`:
+`Default (1e6)`, `Quick (100)`, `Fast (1e5)`, `Fine (1e7)`, and `Custom…`
+(`QInputDialog.getInt`, reverting combo via `blockSignals` on cancel).
 
-Histories presets in `_cb_histories`: Default 1e6, Quick 100, Fine 1e7,
-Custom… (opens `QInputDialog.getInt`, reverts combo on cancel via
-`blockSignals`).
+In `phsp` mode, `_compose_topas_text()` substitutes `# PHASESPACE_FILE_PLACEHOLDER`
+(with `PhaseSpaceFileName` stripped of `.phsp` per TOPAS convention) and
+`# HISTORIES_PLACEHOLDER` (falling back to `_set_topas` if placeholders are
+absent), injects any loaded `.ap` file into `TsAperture` components, optionally
+overrides `Ge/Patient/TransX,Y` (`0.001 cm` UI resolution), and sets
+`s:Ge/Patient/DicomDirectory` (auto-exporting canonical LPS DICOM when the CT
+was flipped/rotated or loaded from NIfTI, while preserving template
+`Ge/Patient/RotX,Y,Z` beamline rotations).
 
-### Phase space template rendering
-
-`_render_phsp_template()` reads the template, line-substitutes:
-
-- `# PHASESPACE_FILE_PLACEHOLDER` → 4-line block:
-  `s:So/PhaseSpaceSource/Component/Type` + `PhaseSpaceFileName` (absolute
-  path **without** `.phsp` extension per TOPAS convention) + uncertainty
-  scoring flag.
-- `# HISTORIES_PLACEHOLDER` → `i:So/PhaseSpaceSource/NumberOfHistoriesInRun = N`.
-
-Both placeholders are required. The temp file is written next to the
-template so TOPAS resolves relative includes (HU LUT, apertures) the way
-the template expects. It is deleted in `_on_sim_finished` (and on early
-failure paths in `_on_run_mc`).
-
-### Active-param routing for shared editors
-
-`_active_param_path()` returns the template in phsp mode, the parameter
-file otherwise. `_inject_aperture`, `_relative_to_param`, `_apply_aperture`,
-and `_ensure_param_copy` route through it so aperture injection in phsp
-mode persists into the **template** (and the next render picks it up).
-`_update_dicom_directory` and `_update_output_filenames` accept an optional
-`param_path` and operate on the run-time path passed by `_on_run_mc`.
-
-Example template lives at
-[data/topas_templates/phsp_template_default.txt](data/topas_templates/phsp_template_default.txt).
-
-### Preview Geometry (Qt)
-
-`_btn_preview` ("Preview Geometry (Qt)") sits directly above the Run
-button and launches TOPAS's built-in Qt visualizer with ~20 histories so
-users can eyeball geometry/beam/aperture before committing to a full
-simulation. `_on_preview_geometry` reads the active parameter file (or
-the rendered phsp run-file in PHSP mode), prepends `b:Ts/UseQt = "true"`
-+ `b:Ts/PauseBeforeQuit = "true"`, replaces (or appends)
-`i:Ts/NumberOfHistoriesInRun = 20`, and writes the result next to the
-source as `<stem>_qt_preview.txt`. The preview is a fire-and-forget
-`subprocess.Popen` stored on `self.preview_process`; the button is
-disabled while `self.topas_process` is active. Re-clicking while a
-preview is already running prompts to kill and relaunch.
+`_btn_preview` ("Preview Geometry (Qt)") writes `<stem>_preview.txt` with
+`Ts/UseQt = "True"`, `Ts/PauseBeforeQuit = "True"`, OpenGL viewer defaults, and
+20 histories, launching TOPAS in `self.preview_process`.
 
 ## MPR direction cosines
 
@@ -391,11 +369,15 @@ the coverage alongside it, so all three call sites (both DVH paths and
 `_compute_dvh_stat`) share one implementation.
 
 UI: matplotlib `FigureCanvasQTAgg` + `NavigationToolbar2QT` (pan /
-zoom / save), structure-list sidebar with checkboxes, side metrics
-table, hover annotation showing `Dose / Volume` at the cursor.
-Auto-refresh on `showEvent`; manual Refresh button. Sub-clinical
-noise is suppressed via a 0.01 Gy threshold (mirrors the older
-framework).
+zoom / save), structure-list sidebar with checkboxes, DVH and UHDR DRVH tabs
+(`T_total = (N_p - 1)/PRF + tau`), metrics tables, CSV export, and white-canvas
+publication PDF export (`panels/figures.py`). Resampled masks are cached per
+structure/dose grid so checkbox, axis, and theme switches do zero VTK reslices.
+`adaptive_dose_floor()` (`TPS-003`) keeps the `0.01 Gy` noise floor for
+clinical (`>= 1 Gy`) plans while scaling to `0.1%` of `max_dose` for raw
+sub-cGy Monte Carlo runs, and `format_dose_stat()` / `format_volume_cc()`
+(`TPS-004`) preserve significant digits for sub-cGy doses and sub-0.1 cm³
+small-animal structures.
 
 ## Dependencies
 

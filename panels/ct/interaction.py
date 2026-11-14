@@ -1,14 +1,21 @@
-"""Interaction: mouse and keyboard handlers, coordinate readout, zoom."""
+"""Interaction: mouse and keyboard handlers, coordinate readout, pan/zoom."""
 
-import vtk
+import math
+
+import numpy as np
 
 import utils
-from panels.ct.views import WINDOWING_PRESETS, PRESET_KEYS
+from panels.ct.views import PRESET_KEYS, WINDOWING_PRESETS
+
+_MIN_PARALLEL_SCALE = 0.5
+_MAX_PARALLEL_SCALE = 5000.0
+_MIN_3D_DISTANCE = 1.0
+_MAX_3D_DISTANCE = 20000.0
 
 
 class InteractionMixin:
     # ------------------------------------------------------------------
-    # VTK interaction callbacks
+    # Viewport & camera helpers
     # ------------------------------------------------------------------
 
     def _abort_event(self, event):
@@ -19,169 +26,302 @@ class InteractionMixin:
         if cmd is not None:
             cmd.AbortFlagOn()
 
-    def _on_button_press(self, obj, event):
-        x, y = self.iren.GetEventPosition()
-        self._drag_renderer = self.iren.FindPokedRenderer(x, y)
+    def _renderer_at(self, x_px, y_px):
+        """Return the renderer whose viewport contains physical pixel (x_px, y_px),
+        or None when the event lands in a slice-bar strip or outside the window."""
+        rw_w, rw_h = self.render_window.GetSize()
+        if rw_w > 0 and rw_h > 0:
+            if x_px < 0 or x_px >= rw_w or y_px < 0 or y_px >= rw_h:
+                return None
+            nx = x_px / rw_w
+            ny = y_px / rw_h
+            for ren in (self.ren_axial, self.ren_coronal, self.ren_sagittal, self.ren_3d):
+                xmin, ymin, xmax, ymax = ren.GetViewport()
+                if xmin <= nx <= xmax and ymin <= ny <= ymax:
+                    return ren
+            return None
+        return self.iren.FindPokedRenderer(int(x_px), int(y_px))
+
+    def _view_name_for_renderer(self, renderer):
+        return {
+            self.ren_axial: "Axial",
+            self.ren_coronal: "Coronal",
+            self.ren_sagittal: "Sagittal",
+        }.get(renderer)
+
+    def _pan_mpr_camera(self, renderer, dx_px, dy_px):
+        rw_w, rw_h = self.render_window.GetSize()
+        _xmin, ymin, _xmax, ymax = renderer.GetViewport()
+        vp_h_px = max(1.0, (ymax - ymin) * max(1, rw_h))
+
+        cam = renderer.GetActiveCamera()
+        mm_per_px = (2.0 * float(cam.GetParallelScale())) / vp_h_px
+
+        u = np.asarray(cam.GetViewUp(), dtype=float)
+        d_vec = np.asarray(cam.GetDirectionOfProjection(), dtype=float)
+        r = np.cross(d_vec, u)
+        r_norm = float(np.linalg.norm(r))
+        u_norm = float(np.linalg.norm(u))
+        if r_norm > 1e-9:
+            r /= r_norm
+        if u_norm > 1e-9:
+            u /= u_norm
+
+        shift = (-dx_px * mm_per_px) * r + (-dy_px * mm_per_px) * u
+        pos = np.asarray(cam.GetPosition(), dtype=float) + shift
+        fp = np.asarray(cam.GetFocalPoint(), dtype=float) + shift
+        cam.SetPosition(*(float(v) for v in pos))
+        cam.SetFocalPoint(*(float(v) for v in fp))
+        self._reset_mpr_clipping(renderer)
+
+    def _zoom_mpr_camera(self, renderer, factor):
+        if factor <= 0.0 or not math.isfinite(factor):
+            return
+        cam = renderer.GetActiveCamera()
+        scale = float(cam.GetParallelScale()) / float(factor)
+        scale = max(_MIN_PARALLEL_SCALE, min(_MAX_PARALLEL_SCALE, scale))
+        cam.SetParallelScale(float(scale))
+        self._reset_mpr_clipping(renderer)
+
+    def _dolly_3d_camera(self, factor):
+        if factor <= 0.0 or not math.isfinite(factor):
+            return
+        cam = self.ren_3d.GetActiveCamera()
+        fp = np.asarray(cam.GetFocalPoint(), dtype=float)
+        pos = np.asarray(cam.GetPosition(), dtype=float)
+        vec = pos - fp
+        dist = float(np.linalg.norm(vec))
+        if dist < 1e-6:
+            return
+        new_dist = max(_MIN_3D_DISTANCE, min(_MAX_3D_DISTANCE, dist / float(factor)))
+        new_pos = fp + vec * (new_dist / dist)
+        cam.SetPosition(*(float(v) for v in new_pos))
+        self.ren_3d.ResetCameraClippingRange()
+
+    def _pan_3d_camera(self, dx_px, dy_px):
+        _rw_w, rw_h = self.render_window.GetSize()
+        _xmin, ymin, _xmax, ymax = self.ren_3d.GetViewport()
+        vp_h_px = max(1.0, (ymax - ymin) * max(1, rw_h))
+
+        cam = self.ren_3d.GetActiveCamera()
+        dist = float(cam.GetDistance())
+        angle_rad = math.radians(max(1.0, float(cam.GetViewAngle())))
+        mm_per_px = (2.0 * dist * math.tan(0.5 * angle_rad)) / vp_h_px
+
+        u = np.asarray(cam.GetViewUp(), dtype=float)
+        d_vec = np.asarray(cam.GetDirectionOfProjection(), dtype=float)
+        r = np.cross(d_vec, u)
+        r_norm = float(np.linalg.norm(r))
+        u_norm = float(np.linalg.norm(u))
+        if r_norm > 1e-9:
+            r /= r_norm
+        if u_norm > 1e-9:
+            u /= u_norm
+
+        shift = (-dx_px * mm_per_px) * r + (-dy_px * mm_per_px) * u
+        pos = np.asarray(cam.GetPosition(), dtype=float) + shift
+        fp = np.asarray(cam.GetFocalPoint(), dtype=float) + shift
+        cam.SetPosition(*(float(v) for v in pos))
+        cam.SetFocalPoint(*(float(v) for v in fp))
+        self.ren_3d.ResetCameraClippingRange()
+
+    # ------------------------------------------------------------------
+    # VTK interaction callbacks
+    # ------------------------------------------------------------------
+
+    def _on_button_press(self, _obj, event):
+        x, y = (int(v) for v in self.iren.GetEventPosition())
+        ren = self._renderer_at(x, y)
+        self._drag_renderer = ren
         self._last_xy = (x, y)
-        # Defensive: a fresh press may follow a release that landed outside
-        # the window (Qt drops the release in that case). Clear both flags
-        # before setting the one for this event — otherwise a stale
-        # _drag_right from an MPR zoom can keep dollying the 3D camera on
-        # every hover until the user explicitly right-clicks there.
         self._drag_left = False
         self._drag_right = False
+        self._drag_middle = False
+
+        if ren is None:
+            self._abort_event(event)
+            return
+
         if "Left" in event:
-            self._drag_left = True
-            if (getattr(self, "contour_draw_btn", None) is not None
+            if ren is not self.ren_3d:
+                if (
+                    getattr(self, "contour_draw_btn", None) is not None
                     and self.contour_draw_btn.isChecked()
-                    and self._drag_renderer is not None
-                    and self._drag_renderer is not self.ren_3d):
-                if self._contour_begin_stroke(x, y, self._drag_renderer):
+                    and self._contour_begin_stroke(x, y, ren)
+                ):
+                    self._drag_left = True
                     self._abort_event(event)
                     return
-            if (getattr(self, "ref_point_btn", None) is not None
+                if (
+                    getattr(self, "ref_point_btn", None) is not None
                     and self.ref_point_btn.isChecked()
-                    and self._drag_renderer is not None
-                    and self._drag_renderer is not self.ren_3d):
-                self._capture_ref_point(x, y, self._drag_renderer)
-                self._abort_event(event)
-                return
+                ):
+                    self._capture_ref_point(x, y, ren)
+                    self._abort_event(event)
+                    return
+            self._drag_left = True
         elif "Right" in event:
             self._drag_right = True
-        if self._drag_renderer is self.ren_3d:
-            self._abort_event(event)
+        elif "Middle" in event:
+            self._drag_middle = True
 
-    def _on_button_release(self, obj, event):
+        if ren is self.ren_3d and (self._drag_left or self._drag_right or self._drag_middle):
+            self.render_window.SetDesiredUpdateRate(float(self.iren.GetDesiredUpdateRate()))
+
+        self._abort_event(event)
+
+    def _on_button_release(self, _obj, event):
+        was_3d = (
+            self._drag_renderer is self.ren_3d
+            and (self._drag_left or self._drag_right or self._drag_middle)
+        )
+
         if "Left" in event and self._contour_stroke is not None:
             self._contour_finish_stroke()
             self._drag_left = False
             self._drag_renderer = None
             self._abort_event(event)
             return
-        if self._drag_renderer is self.ren_3d:
-            self._abort_event(event)
+
         if "Left" in event:
             self._drag_left = False
         elif "Right" in event:
             self._drag_right = False
-        if not self._drag_left and not self._drag_right:
+        elif "Middle" in event:
+            self._drag_middle = False
+
+        if not (self._drag_left or self._drag_right or self._drag_middle):
             self._drag_renderer = None
+            if was_3d:
+                self.render_window.SetDesiredUpdateRate(
+                    float(self.iren.GetStillUpdateRate())
+                )
+                self._render()
 
-    def _on_mouse_move(self, obj, event):
-        x, y = self.iren.GetEventPosition()
-        ren = self.iren.FindPokedRenderer(x, y)
+        self._abort_event(event)
 
-        # Contour drawing takes precedence over pan / camera handling.
+    def _on_mouse_move(self, _obj, event):
+        x, y = (int(v) for v in self.iren.GetEventPosition())
+
         if self._contour_stroke is not None:
             if self._drag_left:
                 self._contour_extend_stroke(x, y)
                 self._abort_event(event)
                 return
-            # Button released outside the window — commit what we have.
             self._contour_finish_stroke()
 
-        # Update coordinate display for MPR views
-        if self.image and self.views:
-            mpr_map = {
-                self.ren_axial: "Axial",
-                self.ren_coronal: "Coronal",
-                self.ren_sagittal: "Sagittal",
-            }
-            view_name = mpr_map.get(ren)
-            if view_name and view_name in self.views:
-                self._update_coord_display(view_name, x, y, ren)
+        with self._batch_render():
+            if self._drag_renderer is not None and (
+                self._drag_left or self._drag_right or self._drag_middle
+            ):
+                lx, ly = self._last_xy
+                dx, dy = x - lx, y - ly
+                self._last_xy = (x, y)
+                if dx != 0 or dy != 0:
+                    if self._drag_renderer is self.ren_3d:
+                        cam = self.ren_3d.GetActiveCamera()
+                        if self._drag_left:
+                            cam.Azimuth(float(-dx * 0.3))
+                            cam.Elevation(float(-dy * 0.3))
+                            cam.OrthogonalizeViewUp()
+                            self.ren_3d.ResetCameraClippingRange()
+                        elif self._drag_middle:
+                            self._pan_3d_camera(dx, dy)
+                        elif self._drag_right:
+                            self._dolly_3d_camera(math.exp(dy * 0.005))
+                        self._render()
+                    elif self.image and self.views:
+                        if self._drag_left or self._drag_middle:
+                            self._pan_mpr_camera(self._drag_renderer, dx, dy)
+                            self._render()
+                        elif self._drag_right:
+                            self._zoom_mpr_camera(
+                                self._drag_renderer, math.exp(dy * 0.005)
+                            )
+                            self._render()
+                self._abort_event(event)
+                return
 
-        # 3D camera drag
-        if ren is self.ren_3d:
-            if not self._drag_left and not self._drag_right:
-                return
-            lx, ly = self._last_xy
-            dx, dy = x - lx, y - ly
             self._last_xy = (x, y)
-            if dx == 0 and dy == 0:
-                return
-            cam = self.ren_3d.GetActiveCamera()
-            if self._drag_left:
-                cam.Azimuth(-dx * 0.3)
-                cam.Elevation(dy * 0.3)
-                cam.OrthogonalizeViewUp()
-            elif self._drag_right:
-                factor = max(0.1, 1.0 + dy * 0.005)
-                cam.Dolly(factor)
-            self.ren_3d.ResetCameraClippingRange()
-            self.render_window.Render()
-            self._abort_event(event)
-            return
-        self._last_xy = (x, y)
+            if self.image and self.views:
+                ren = self._renderer_at(x, y)
+                active_view = self._view_name_for_renderer(ren)
+                for v_name, d in self.views.items():
+                    if v_name == active_view:
+                        continue
+                    ca = d.get("coord_actor")
+                    if ca is not None and ca.GetInput():
+                        ca.SetInput("")
+                        self._render()
+                if active_view and active_view in self.views:
+                    self._update_coord_display(active_view, x, y, ren)
 
     def _update_coord_display(self, view_name, x_px, y_px, renderer):
-        """Convert pixel coords to LPS world coords and update the view's coord actor."""
+        """Project physical pixel coords onto the MPR slice plane without GPU
+        Z-buffer stalls, bounds-check against the CT volume, and show LPS + HU."""
         d = self.views.get(view_name)
-        if d is None:
+        if d is None or not self.image:
             return
         coord_actor = d.get("coord_actor")
         if coord_actor is None:
             return
 
-        picker = vtk.vtkWorldPointPicker()
-        picker.Pick(x_px, y_px, 0, renderer)
-        out_pt = picker.GetPickPosition()
+        renderer.SetDisplayPoint(float(x_px), float(y_px), 0.0)
+        renderer.DisplayToWorld()
+        wp = renderer.GetWorldPoint()
+        w = wp[3] if wp[3] != 0.0 else 1.0
+        out_x, out_y = wp[0] / w, wp[1] / w
 
-        # Transform from reslice output frame → world LPS
         axes = d["reslice"].GetResliceAxes()
         if axes is not None:
-            in_h = [out_pt[0], out_pt[1], out_pt[2], 1.0]
             lps_h = [0.0, 0.0, 0.0, 1.0]
-            axes.MultiplyPoint(in_h, lps_h)
-            plane_origin = d["reslice"].GetResliceAxesOrigin()
-            axis = d.get("axis", 2)
-            lps = [lps_h[0], lps_h[1], lps_h[2]]
-            lps[axis] = plane_origin[axis]
+            axes.MultiplyPoint([out_x, out_y, 0.0, 1.0], lps_h)
+            lps = (lps_h[0], lps_h[1], lps_h[2])
         else:
-            lps = list(out_pt)
+            lps = (out_x, out_y, 0.0)
 
-        # Also look up HU value at that position
-        hu_str = ""
-        if self.image:
-            sp = self.image.GetSpacing()
-            ori = self.image.GetOrigin()
-            dims = self.image.GetDimensions()
-            ix = int(round((lps[0] - ori[0]) / sp[0])) if sp[0] else 0
-            iy = int(round((lps[1] - ori[1]) / sp[1])) if sp[1] else 0
-            iz = int(round((lps[2] - ori[2]) / sp[2])) if sp[2] else 0
-            if 0 <= ix < dims[0] and 0 <= iy < dims[1] and 0 <= iz < dims[2]:
-                hu = self.image.GetScalarComponentAsDouble(ix, iy, iz, 0)
-                hu_str = f"  HU:{hu:.0f}"
+        sp = self.image.GetSpacing()
+        ori = self.image.GetOrigin()
+        dims = self.image.GetDimensions()
+        ix = int(round((lps[0] - ori[0]) / sp[0])) if sp[0] else -1
+        iy = int(round((lps[1] - ori[1]) / sp[1])) if sp[1] else -1
+        iz = int(round((lps[2] - ori[2]) / sp[2])) if sp[2] else -1
 
-        coord_actor.SetInput(
-            f"L:{lps[0]:.1f}  P:{lps[1]:.1f}  S:{lps[2]:.1f} mm{hu_str}"
-        )
-        self.render_window.Render()
+        if 0 <= ix < dims[0] and 0 <= iy < dims[1] and 0 <= iz < dims[2]:
+            hu = self.image.GetScalarComponentAsDouble(ix, iy, iz, 0)
+            text = f"L:{lps[0]:.1f}  P:{lps[1]:.1f}  S:{lps[2]:.1f} mm  HU:{hu:.0f}"
+        else:
+            text = ""
 
-    def _on_interaction_end(self, obj, event):
+        if coord_actor.GetInput() != text:
+            coord_actor.SetInput(text)
+            self._render()
+
+    def _on_interaction_end(self, _obj, _event):
         pass
 
-    def _on_scroll_forward(self, obj, event):
+    def _on_scroll_forward(self, _obj, event):
         self._handle_scroll(event, +1, 1.15)
 
-    def _on_scroll_backward(self, obj, event):
+    def _on_scroll_backward(self, _obj, event):
         self._handle_scroll(event, -1, 1.0 / 1.15)
 
     def _handle_scroll(self, event, slice_delta, dolly_factor):
         if not self.image:
             return
-        ren = self.iren.FindPokedRenderer(*self.iren.GetEventPosition())
+        x, y = (int(v) for v in self.iren.GetEventPosition())
+        ren = self._renderer_at(x, y)
+        if ren is None:
+            self._abort_event(event)
+            return
         shift_held = bool(self.iren.GetShiftKey())
 
         if ren is self.ren_3d:
-            # 3D view: always zoom
-            self.ren_3d.GetActiveCamera().Dolly(dolly_factor)
-            self.ren_3d.ResetCameraClippingRange()
-            self.render_window.Render()
+            self._dolly_3d_camera(dolly_factor)
+            self._render()
         elif shift_held:
-            # Shift + scroll / two-finger drag on Mac → zoom the MPR view
-            ren.GetActiveCamera().Zoom(dolly_factor)
-            self.render_window.Render()
+            self._zoom_mpr_camera(ren, dolly_factor)
+            self._render()
         else:
             self._step_slice(ren, slice_delta)
         self._abort_event(event)
@@ -196,10 +336,11 @@ class InteractionMixin:
         elif key == "t":
             self._on_toggle_rulers()
         elif key == "s":
-            utils.save_nifti(
-                self.image, self.F, self.G, self.N, "reoriented_scan.nii.gz"
-            )
-            self.app.statusBar().showMessage("Saved: reoriented_scan.nii.gz")
+            if self.image:
+                utils.save_nifti(
+                    self.image, self.F, self.G, self.N, "reoriented_scan.nii.gz"
+                )
+                self.app.statusBar().showMessage("Saved: reoriented_scan.nii.gz")
         elif key == "d":
             if self.image:
                 utils.save_dicom(
@@ -209,12 +350,19 @@ class InteractionMixin:
                 self.app.statusBar().showMessage("Saved: dicom_export/")
         elif key == "Escape" and (
             self._contour_stroke is not None
-            or (getattr(self, "contour_draw_btn", None) is not None
-                and self.contour_draw_btn.isChecked())
+            or (
+                getattr(self, "contour_draw_btn", None) is not None
+                and self.contour_draw_btn.isChecked()
+            )
         ):
-            # Esc leaves drawing mode rather than quitting the app.
             self._contour_cancel_stroke()
             self.contour_draw_btn.setChecked(False)
+        elif (
+            key == "Escape"
+            and getattr(self, "ref_point_btn", None) is not None
+            and self.ref_point_btn.isChecked()
+        ):
+            self.ref_point_btn.setChecked(False)
         elif key in ("q", "Q", "Escape"):
             self.app.close()
 
@@ -225,31 +373,37 @@ class InteractionMixin:
     def _on_zoom_in(self):
         if not self.views:
             return
-        for d in self.views.values():
-            d["renderer"].GetActiveCamera().Zoom(1.2)
-        self.render_window.Render()
+        with self._batch_render():
+            for d in self.views.values():
+                self._zoom_mpr_camera(d["renderer"], 1.2)
+            self._render()
 
     def _on_zoom_out(self):
         if not self.views:
             return
-        for d in self.views.values():
-            d["renderer"].GetActiveCamera().Zoom(1.0 / 1.2)
-        self.render_window.Render()
+        with self._batch_render():
+            for d in self.views.values():
+                self._zoom_mpr_camera(d["renderer"], 1.0 / 1.2)
+            self._render()
 
     def _on_reset_camera_all(self):
         if not self.views:
             return
-        for d in self.views.values():
-            for which in ("h", "v"):
-                key = f"crosshair_{which}"
-                if key in d:
-                    d[key][1].VisibilityOff()
-            d["renderer"].ResetCamera()
-            d["renderer"].GetActiveCamera().Zoom(0.85)
-            for which in ("h", "v"):
-                key = f"crosshair_{which}"
-                if key in d:
-                    d[key][1].VisibilityOn()
-        self.ren_3d.ResetCamera()
-        self.ren_3d.ResetCameraClippingRange()
-        self.render_window.Render()
+        with self._batch_render():
+            for d in self.views.values():
+                for which in ("h", "v"):
+                    key = f"crosshair_{which}"
+                    if key in d:
+                        d[key][1].SetVisibility(False)
+                cam = d["renderer"].GetActiveCamera()
+                cam.SetViewUp(0.0, 1.0, 0.0)
+                d["renderer"].ResetCamera()
+                cam.Zoom(0.85)
+                for which in ("h", "v"):
+                    key = f"crosshair_{which}"
+                    if key in d:
+                        d[key][1].SetVisibility(True)
+                self._reset_mpr_clipping(d["renderer"])
+            self.ren_3d.ResetCamera()
+            self.ren_3d.ResetCameraClippingRange()
+            self._render()

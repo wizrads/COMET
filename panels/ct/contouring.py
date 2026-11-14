@@ -24,14 +24,14 @@ from vtkmodules.util.numpy_support import numpy_to_vtk
 import utils
 from panels import contouring
 from panels.base import NoScrollSpinBox
+from panels.ct.structures import _render_panel
 
 
 class ContouringMixin:
     def _build_contouring_section(self, cn):
         self._subheading(cn, "Contouring", (
-            "Draw a structure directly on the MPR views. Contours are shared\n"
-            "by all views and the 3D scene, and behave like any loaded ROI\n"
-            "(PTV selection, collimator, DVH)."
+            "Draw a structure directly on the MPR views. Contours sync across "
+            "all views, 3D, PTV selection, Collimator, and DVH."
         ))
 
         row = QHBoxLayout()
@@ -52,8 +52,8 @@ class ContouringMixin:
         self.contour_draw_btn.setObjectName("primaryButton")
         self.contour_draw_btn.setCheckable(True)
         self.contour_draw_btn.setToolTip(
-            "Toggle ON, then drag in any MPR view to trace the structure on "
-            "that slice. The loop closes automatically when you release."
+            "Toggle on, then drag in any MPR view to trace the structure on "
+            "that slice. The loop closes automatically on release."
         )
         self.contour_draw_btn.toggled.connect(self._on_contour_draw_toggled)
         cn.addWidget(self.contour_draw_btn)
@@ -95,8 +95,7 @@ class ContouringMixin:
         self.contour_gap_spin.setValue(30)
         self.contour_gap_spin.setSuffix(" slices")
         self.contour_gap_spin.setToolTip(
-            "Wider gaps between two drawn slices are left alone, so a stray "
-            "contour far from the rest can't generate a bogus volume."
+            "Wider gaps between two drawn slices are left untouched."
         )
         gap_row.addWidget(self.contour_gap_spin)
         gap_row.addStretch()
@@ -104,9 +103,7 @@ class ContouringMixin:
 
         self._btn_contour_interp = QPushButton("Interpolate Slices")
         self._btn_contour_interp.setToolTip(
-            "Shape-based (signed-distance) interpolation: fills every slice "
-            "between the ones you drew, morphing smoothly from one contour "
-            "to the next."
+            "Shape-based signed-distance interpolation between contoured slices."
         )
         self._btn_contour_interp.clicked.connect(self._on_contour_interpolate)
         cn.addWidget(self._btn_contour_interp)
@@ -121,8 +118,8 @@ class ContouringMixin:
         exp_row.addWidget(self._btn_contour_export_nifti)
         self._btn_contour_export_rt = QPushButton("Export RTSTRUCT…")
         self._btn_contour_export_rt.setToolTip(
-            "Write the drawn structures to a new RTSTRUCT DICOM "
-            "(requires the CT to have been loaded from a DICOM folder)."
+            "Write drawn structures to a new RTSTRUCT DICOM "
+            "(requires a DICOM CT folder)."
         )
         self._btn_contour_export_rt.clicked.connect(self._on_contour_export_rtstruct)
         exp_row.addWidget(self._btn_contour_export_rt)
@@ -134,53 +131,63 @@ class ContouringMixin:
         cn.addWidget(self.contour_status_lbl)
 
     # ------------------------------------------------------------------
-    # Interactive contouring (Structures section)
+    # Coordinate picking
     # ------------------------------------------------------------------
-    #
-    # Hand-drawn structures are ordinary entries in ``self.structures`` — the
-    # same dict RTSTRUCT / NIfTI segmentations land in — so they flow straight
-    # through to the PTV picker, the collimator, isodose clipping and the DVH
-    # tab. What makes them *editable* is the parallel uint8 volume kept in
-    # ``self.contour_volumes[name]``; strokes are painted there and pushed
-    # into the structure's vtkImageData scalars in place, which makes every
-    # MPR overlay and the 3D isosurface update together.
+
+    def _get_contour_picker(self):
+        picker = getattr(self, "_contour_picker", None)
+        if picker is None:
+            picker = vtk.vtkWorldPointPicker()
+            self._contour_picker = picker
+        return picker
 
     def _contour_view_axes(self, view_name):
         """(slice voxel axis, column voxel axis, row voxel axis) for a view."""
-        axis = self.views[view_name].get("axis", 2)
+        axis = int(self.views[view_name].get("axis", 2))
         col_axis, row_axis = contouring.PLANE_AXES[axis]
         return axis, col_axis, row_axis
 
-    def _contour_pick_voxel(self, x_pixel, y_pixel, view_name, renderer):
-        """Click pixel → continuous voxel coordinates (fx, fy, fz) on the CT grid.
-
-        Same transform chain as `_capture_ref_point`: the pick lands in the
-        reslicer's *output* frame, so it has to go back through the reslice
-        axes matrix and be snapped onto the current slice plane.
-        """
-        d = self.views[view_name]
-        picker = vtk.vtkWorldPointPicker()
-        picker.Pick(x_pixel, y_pixel, 0, renderer)
+    def _contour_pick_both(self, x_pixel, y_pixel, view_name, renderer):
+        """Single VTK pick returning both continuous CT voxel coords and 2D output point."""
+        picker = self._get_contour_picker()
+        picker.Pick(float(x_pixel), float(y_pixel), 0.0, renderer)
         out_pt = picker.GetPickPosition()
+        screen_pt = (float(out_pt[0]), float(out_pt[1]), 0.0)
 
+        d = self.views[view_name]
         axes = d["reslice"].GetResliceAxes()
         if axes is None:
-            world = list(out_pt)
+            world = [float(out_pt[0]), float(out_pt[1]), float(out_pt[2])]
         else:
             lps_h = [0.0, 0.0, 0.0, 1.0]
-            axes.MultiplyPoint([out_pt[0], out_pt[1], out_pt[2], 1.0], lps_h)
-            world = [lps_h[0], lps_h[1], lps_h[2]]
-        axis = d.get("axis", 2)
-        world[axis] = d["reslice"].GetResliceAxesOrigin()[axis]
+            axes.MultiplyPoint([float(out_pt[0]), float(out_pt[1]), float(out_pt[2]), 1.0], lps_h)
+            world = [float(lps_h[0]), float(lps_h[1]), float(lps_h[2])]
+        axis = int(d.get("axis", 2))
+        world[axis] = float(d["reslice"].GetResliceAxesOrigin()[axis])
 
         origin = self.image.GetOrigin()
         spacing = self.image.GetSpacing()
-        return tuple(
-            (world[i] - origin[i]) / spacing[i] if spacing[i] else 0.0
+        voxel = tuple(
+            (world[i] - float(origin[i])) / float(spacing[i]) if spacing[i] else 0.0
             for i in range(3)
         )
+        return voxel, screen_pt
 
-    # ── Stroke lifecycle ────────────────────────────────────────────────
+    def _contour_pick_voxel(self, x_pixel, y_pixel, view_name, renderer):
+        """Click pixel -> continuous voxel coordinates (fx, fy, fz) on the CT grid."""
+        voxel, _ = self._contour_pick_both(x_pixel, y_pixel, view_name, renderer)
+        return voxel
+
+    def _contour_output_point(self, x_pixel, y_pixel, renderer):
+        """Click pixel -> reslice-output frame, flattened onto the slice plane."""
+        picker = self._get_contour_picker()
+        picker.Pick(float(x_pixel), float(y_pixel), 0.0, renderer)
+        p = picker.GetPickPosition()
+        return (float(p[0]), float(p[1]), 0.0)
+
+    # ------------------------------------------------------------------
+    # Stroke lifecycle
+    # ------------------------------------------------------------------
 
     def _contour_begin_stroke(self, x, y, renderer):
         if not self.image:
@@ -188,7 +195,7 @@ class ContouringMixin:
         name = self._contour_active
         if not name or name not in self.contour_volumes:
             self.app.statusBar().showMessage(
-                "Create a structure first (Contouring → New…)"
+                "Create a structure first (Contouring -> New…)"
             )
             return False
         view_name = next(
@@ -198,28 +205,29 @@ class ContouringMixin:
         if view_name is None:
             return False
 
-        voxel = self._contour_pick_voxel(x, y, view_name, renderer)
+        self._contour_cancel_stroke(render=False)
+
+        voxel, screen_pt = self._contour_pick_both(x, y, view_name, renderer)
         axis, col_axis, row_axis = self._contour_view_axes(view_name)
 
-        # Live preview polyline lives in the view's reslice-output frame,
-        # which is the coordinate system its actors already use.
         points = vtk.vtkPoints()
         poly = vtk.vtkPolyData()
         poly.SetPoints(points)
         poly.SetLines(vtk.vtkCellArray())
         mapper = vtk.vtkPolyDataMapper()
         mapper.SetInputData(poly)
+
         actor = vtk.vtkActor()
         actor.SetMapper(mapper)
-        color = self.structures[name]["color"]
-        actor.GetProperty().SetColor(*color)
-        actor.GetProperty().SetLineWidth(2.5)
-        actor.GetProperty().SetRenderLinesAsTubes(True)
+        rgb = tuple(float(c) for c in self.structures[name]["color"])
+        prop = actor.GetProperty()
+        prop.SetColor(*rgb)
+        prop.SetLineWidth(2.0)
+        prop.LightingOff()
         actor.PickableOff()
-        # Nudge toward the camera so the trace isn't z-fighting the slice image
-        # (MPR actors sit at z = 0 in the reslice output frame).
-        actor.SetPosition(0.0, 0.0, 0.5)
+        actor.SetPosition(0.0, 0.0, 0.2)
         renderer.AddActor(actor)
+        renderer.ResetCameraClippingRange()
 
         self._contour_stroke = {
             "name": name,
@@ -230,7 +238,7 @@ class ContouringMixin:
             "row_axis": row_axis,
             "slice": int(round(voxel[axis])),
             "points": [(voxel[col_axis], voxel[row_axis])],
-            "screen": [self._contour_output_point(x, y, renderer)],
+            "screen": [screen_pt],
             "actor": actor,
             "poly": poly,
             "vtk_points": points,
@@ -238,24 +246,17 @@ class ContouringMixin:
         self._contour_update_preview()
         return True
 
-    def _contour_output_point(self, x_pixel, y_pixel, renderer):
-        """Click pixel → reslice-output frame, flattened onto the slice plane."""
-        picker = vtk.vtkWorldPointPicker()
-        picker.Pick(x_pixel, y_pixel, 0, renderer)
-        p = picker.GetPickPosition()
-        return (p[0], p[1], 0.0)
-
     def _contour_extend_stroke(self, x, y):
         st = self._contour_stroke
         if st is None:
             return
-        voxel = self._contour_pick_voxel(x, y, st["view"], st["renderer"])
+        voxel, screen_pt = self._contour_pick_both(x, y, st["view"], st["renderer"])
         pt = (voxel[st["col_axis"]], voxel[st["row_axis"]])
         last = st["points"][-1]
         if abs(pt[0] - last[0]) < 0.25 and abs(pt[1] - last[1]) < 0.25:
-            return                      # ignore sub-voxel jitter
+            return
         st["points"].append(pt)
-        st["screen"].append(self._contour_output_point(x, y, st["renderer"]))
+        st["screen"].append(screen_pt)
         self._contour_update_preview()
 
     def _contour_update_preview(self):
@@ -263,41 +264,64 @@ class ContouringMixin:
         if st is None:
             return
         pts, poly = st["vtk_points"], st["poly"]
-        pts.Reset()
-        for p in st["screen"]:
-            pts.InsertNextPoint(p[0], p[1], p[2])
+        screen = st["screen"]
+        n_have = pts.GetNumberOfPoints()
+        if n_have > len(screen):
+            pts.Reset()
+            n_have = 0
+        for p in screen[n_have:]:
+            pts.InsertNextPoint(float(p[0]), float(p[1]), float(p[2]))
+        n_pts = pts.GetNumberOfPoints()
         lines = vtk.vtkCellArray()
-        if pts.GetNumberOfPoints() > 1:
-            lines.InsertNextCell(pts.GetNumberOfPoints())
-            for i in range(pts.GetNumberOfPoints()):
+        if n_pts > 1:
+            lines.InsertNextCell(n_pts)
+            for i in range(n_pts):
                 lines.InsertCellPoint(i)
         poly.SetLines(lines)
+        pts.Modified()
         poly.Modified()
-        self.render_window.Render()
+        st["renderer"].ResetCameraClippingRange()
+        _render_panel(self)
 
-    def _contour_cancel_stroke(self):
+    def _contour_cancel_stroke(self, render=True):
         st = self._contour_stroke
         self._contour_stroke = None
-        if st is not None:
-            st["renderer"].RemoveActor(st["actor"])
-            self.render_window.Render()
+        if st is None:
+            return
+        actor = st.get("actor")
+        if actor is not None:
+            ren = st.get("renderer")
+            if ren is not None:
+                ren.RemoveViewProp(actor)
+            if hasattr(self, "ren_axial"):
+                for r in self._ren_map.values():
+                    if r is not None and r is not ren:
+                        r.RemoveViewProp(actor)
+            actor.SetMapper(None)
+        if getattr(self, "_drag_left", False):
+            self._drag_left = False
+        if render:
+            _render_panel(self)
 
     def _contour_finish_stroke(self):
         st = self._contour_stroke
         self._contour_stroke = None
         if st is None:
             return
-        st["renderer"].RemoveActor(st["actor"])
+        actor = st.get("actor")
+        if actor is not None:
+            st["renderer"].RemoveViewProp(actor)
+            actor.SetMapper(None)
 
         name = st["name"]
         vol = self.contour_volumes.get(name)
         if vol is None:
-            self.render_window.Render()
+            _render_panel(self)
             return
 
-        axis, index = st["axis"], st["slice"]
+        axis, index = int(st["axis"]), int(st["slice"])
         if not (0 <= index < contouring.n_slices(vol.shape, axis)):
-            self.render_window.Render()
+            _render_panel(self)
             return
 
         erase = self.contour_mode_combo.currentText() == "Erase"
@@ -307,33 +331,34 @@ class ContouringMixin:
             vol, axis, index, st["points"], erase=erase
         )
         if not changed:
-            self.render_window.Render()
+            _render_panel(self)
             self.app.statusBar().showMessage(
                 "Stroke too small — nothing changed on this slice."
             )
             return
 
         self._contour_undo.append((name, axis, index, previous))
-        del self._contour_undo[:-40]           # keep the last 40 strokes
+        del self._contour_undo[:-40]
         self._btn_contour_undo.setEnabled(True)
         self.contour_axis_hint[name] = axis
         self._contour_last_slice = (name, axis, index)
 
-        self._contour_push_volume(name)
+        self._contour_push_volume(name, sel=sel)
         self._refresh_contour_status()
         self.app.statusBar().showMessage(
             f"{'Erased' if erase else 'Added'} {changed} voxels on "
             f"{contouring.AXIS_NAMES[axis]} slice {index} of '{name}'"
         )
 
-    # ── Structure bookkeeping ───────────────────────────────────────────
+    # ------------------------------------------------------------------
+    # Structure bookkeeping
+    # ------------------------------------------------------------------
 
-    def _contour_push_volume(self, name):
-        """Copy the editable numpy volume into the rendered VTK mask.
+    def _contour_push_volume(self, name, sel=None):
+        """Sync the editable numpy volume into the rendered VTK mask in place.
 
-        Scalars are replaced in place so the per-view reslicers and the 3D
-        contour filter — which already hold this vtkImageData — refresh
-        without rebuilding any actors.
+        When ``sel`` is given, only that 2D slice is copied into the existing
+        VTK scalar buffer, avoiding full 3D volume allocations per stroke.
         """
         vol = self.contour_volumes.get(name)
         s = self.structures.get(name)
@@ -342,13 +367,24 @@ class ContouringMixin:
         mask_vtk = s.get("vtk_mask")
         if mask_vtk is None:
             return
-        arr = np.ascontiguousarray(vol.ravel())
-        vtk_arr = numpy_to_vtk(arr, deep=True, array_type=vtk.VTK_UNSIGNED_CHAR)
-        mask_vtk.GetPointData().SetScalars(vtk_arr)
+        scalars = mask_vtk.GetPointData().GetScalars()
+        if scalars is not None and scalars.GetNumberOfTuples() == vol.size:
+            dst = np.asarray(memoryview(scalars)).reshape(vol.shape)
+            if sel is not None:
+                dst[sel] = vol[sel]
+            else:
+                np.copyto(dst, vol)
+            scalars.Modified()
+        else:
+            arr = np.ascontiguousarray(vol, dtype=np.uint8).ravel()
+            vtk_arr = numpy_to_vtk(arr, deep=True, array_type=vtk.VTK_UNSIGNED_CHAR)
+            mask_vtk.GetPointData().SetScalars(vtk_arr)
         mask_vtk.Modified()
         for ov in s.get("overlays", {}).values():
             ov["reslice"].Modified()
-        self.render_window.Render()
+        if hasattr(self, "ren_3d") and self.ren_3d is not None:
+            self.ren_3d.ResetCameraClippingRange()
+        _render_panel(self)
 
     def _on_contour_new_structure(self):
         if not self.image:
@@ -372,10 +408,12 @@ class ContouringMixin:
         color = QColorDialog.getColor(
             QColor(255, 170, 0), self, "Structure colour"
         )
-        rgb = ((color.redF(), color.greenF(), color.blueF())
-               if color.isValid() else (1.0, 0.65, 0.0))
+        rgb = (
+            (float(color.redF()), float(color.greenF()), float(color.blueF()))
+            if color.isValid() else (1.0, 0.65, 0.0)
+        )
 
-        dims = self.image.GetDimensions()                  # (nx, ny, nz)
+        dims = self.image.GetDimensions()
         vol = np.zeros((dims[2], dims[1], dims[0]), dtype=np.uint8)
         self._contour_register_structure(name, vol, rgb)
 
@@ -392,27 +430,33 @@ class ContouringMixin:
         dims = self.image.GetDimensions()
         spacing = self.image.GetSpacing()
         origin = self.image.GetOrigin()
-        opacity = self.struct_opacity_slider.value() / 100.0
+        opacity = float(self.struct_opacity_slider.value()) / 100.0
+        rgb = tuple(float(c) for c in color)
 
+        vol = np.ascontiguousarray(vol, dtype=np.uint8)
         mask_vtk = self._build_mask_vtk_image(vol, dims, spacing, origin)
-        actor_3d = self._make_mask_3d_actor(mask_vtk, color, opacity)
+        actor_3d = self._make_mask_3d_actor(mask_vtk, rgb, opacity)
         self.ren_3d.AddActor(actor_3d)
-        overlays = self._make_mask_2d_overlays(mask_vtk, color, opacity)
+        self.ren_3d.ResetCameraClippingRange()
+        overlays = self._make_mask_2d_overlays(mask_vtk, rgb, opacity)
 
         self.contour_volumes[name] = vol
+        self._contour_active = name
         self._add_structures_to_list({
             name: {
-                "color": color, "vtk_mask": mask_vtk,
-                "actor_3d": actor_3d, "overlays": overlays, "visible": True,
-                "roi_number": None, "drawn": True,
-                "_orig_mask_origin": list(mask_vtk.GetOrigin()),
+                "color": rgb,
+                "vtk_mask": mask_vtk,
+                "actor_3d": actor_3d,
+                "overlays": overlays,
+                "visible": True,
+                "roi_number": None,
+                "drawn": True,
+                "_orig_mask_origin": [float(v) for v in mask_vtk.GetOrigin()],
             }
         })
-        # Set the active name *before* refreshing, so the combo lands on it.
-        self._contour_active = name
         self._refresh_contour_combo()
         self._refresh_contour_status()
-        self.render_window.Render()
+        _render_panel(self)
 
     def _refresh_contour_combo(self):
         if not hasattr(self, "contour_struct_combo"):
@@ -426,8 +470,11 @@ class ContouringMixin:
         idx = self.contour_struct_combo.findText(current) if current else -1
         self.contour_struct_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.contour_struct_combo.blockSignals(False)
+        if idx < 0:
+            self._contour_active = None
 
     def _on_contour_struct_changed(self, _idx):
+        self._contour_cancel_stroke()
         text = self.contour_struct_combo.currentText()
         self._contour_active = (
             text if text and not text.startswith("(") else None
@@ -449,7 +496,6 @@ class ContouringMixin:
         self.contour_draw_btn.setText(
             "Drawing — click to stop" if checked else "Draw Contour"
         )
-        # Placing a reference point and drawing are both left-drag gestures.
         if checked and getattr(self, "ref_point_btn", None) is not None:
             self.ref_point_btn.setChecked(False)
         self._refresh_contour_status()
@@ -462,32 +508,46 @@ class ContouringMixin:
             self.contour_status_lbl.setText("No structure being contoured.")
             return
         vol = self.contour_volumes[name]
-        axis = self.contour_axis_hint.get(name, 2)
+        axis = int(self.contour_axis_hint.get(name, 2))
         keys = contouring.contoured_slices(vol, axis)
-        total = int(vol.sum())
-        spacing = self.image.GetSpacing() if self.image else (1, 1, 1)
-        cc = total * spacing[0] * spacing[1] * spacing[2] / 1000.0
+        total = int(np.count_nonzero(vol))
+        spacing = self.image.GetSpacing() if self.image else (1.0, 1.0, 1.0)
+        cc = total * float(spacing[0]) * float(spacing[1]) * float(spacing[2]) / 1000.0
+        if total == 0:
+            vol_txt = "0 cm³"
+        elif cc >= 0.1:
+            vol_txt = f"{cc:.2f} cm³"
+        elif cc >= 0.01:
+            vol_txt = f"{cc:.3f} cm³"
+        elif cc >= 1e-4:
+            vol_txt = f"{cc:.4f} cm³"
+        else:
+            vol_txt = f"{cc:.2e} cm³"
         if keys:
             shown = ", ".join(str(k) for k in keys[:8])
             if len(keys) > 8:
                 shown += f" +{len(keys) - 8} more"
-            detail = (f"{contouring.AXIS_NAMES[axis]} slices: {shown}")
+            detail = f"{contouring.AXIS_NAMES[axis]} slices: {shown}"
         else:
             detail = "nothing drawn yet"
         self.contour_status_lbl.setText(
-            f"'{name}' — {total:,} voxels ({cc:.2f} cm³)\n{detail}"
+            f"'{name}' — {total:,} voxels ({vol_txt})\n{detail}"
         )
 
-    # ── Editing helpers ─────────────────────────────────────────────────
+    # ------------------------------------------------------------------
+    # Editing helpers
+    # ------------------------------------------------------------------
 
     def _on_contour_undo(self):
+        self._contour_cancel_stroke(render=False)
         if not self._contour_undo:
             return
         name, axis, index, previous = self._contour_undo.pop()
         vol = self.contour_volumes.get(name)
         if vol is not None:
-            vol[contouring.slice_selector(axis, index)] = previous
-            self._contour_push_volume(name)
+            sel = contouring.slice_selector(axis, index)
+            vol[sel] = previous
+            self._contour_push_volume(name, sel=sel)
         self._btn_contour_undo.setEnabled(bool(self._contour_undo))
         self._refresh_contour_status()
         self.app.statusBar().showMessage(
@@ -495,6 +555,7 @@ class ContouringMixin:
         )
 
     def _on_contour_clear_slice(self):
+        self._contour_cancel_stroke(render=False)
         target = self._contour_last_slice
         name = self._contour_active
         if not name or name not in self.contour_volumes:
@@ -502,23 +563,24 @@ class ContouringMixin:
         if target is None or target[0] != name:
             QMessageBox.information(
                 self, "Clear Slice",
-                "Draw on a slice first — this clears the slice you last "
-                "drew on."
+                "Draw on a slice first — this clears the slice you last drew on."
             )
             return
         _, axis, index = target
         vol = self.contour_volumes[name]
         sel = contouring.slice_selector(axis, index)
         self._contour_undo.append((name, axis, index, vol[sel].copy()))
+        del self._contour_undo[:-40]
         self._btn_contour_undo.setEnabled(True)
         vol[sel] = 0
-        self._contour_push_volume(name)
+        self._contour_push_volume(name, sel=sel)
         self._refresh_contour_status()
         self.app.statusBar().showMessage(
             f"Cleared {contouring.AXIS_NAMES[axis]} slice {index} of '{name}'"
         )
 
     def _on_contour_interpolate(self):
+        self._contour_cancel_stroke(render=False)
         name = self._contour_active
         if not name or name not in self.contour_volumes:
             QMessageBox.information(
@@ -527,15 +589,18 @@ class ContouringMixin:
             return
         vol = self.contour_volumes[name]
         choice = self.contour_interp_axis_combo.currentIndex()
-        axis = (self.contour_axis_hint.get(name, 2) if choice == 0
-                else {1: 2, 2: 1, 3: 0}[choice])
+        axis = (
+            int(self.contour_axis_hint.get(name, 2))
+            if choice == 0
+            else {1: 2, 2: 1, 3: 0}[choice]
+        )
 
         keys = contouring.contoured_slices(vol, axis)
         if len(keys) < 2:
             QMessageBox.information(
                 self, "Interpolate",
                 f"Draw the structure on at least two {contouring.AXIS_NAMES[axis]} "
-                "slices — interpolation fills the slices between them.",
+                "slices first.",
             )
             return
 
@@ -556,22 +621,27 @@ class ContouringMixin:
         finally:
             QApplication.restoreOverrideCursor()
 
-        self._contour_undo.clear()      # slice-level undo can't cover this
+        self._contour_undo.clear()
         self._btn_contour_undo.setEnabled(False)
         self._contour_push_volume(name)
         self._refresh_contour_status()
         self._sync_dvh_panel()
 
-        msg = (f"Interpolated {filled} {contouring.AXIS_NAMES[axis]} slice(s) "
-               f"of '{name}'.")
+        msg = (
+            f"Interpolated {filled} {contouring.AXIS_NAMES[axis]} slice(s) "
+            f"of '{name}'."
+        )
         if skipped:
-            msg += (f"\n\n{skipped} gap(s) exceeded the "
-                    f"{self.contour_gap_spin.value()}-slice limit and were "
-                    "left empty.")
+            msg += (
+                f"\n\n{skipped} gap(s) exceeded the "
+                f"{self.contour_gap_spin.value()}-slice limit and were left empty."
+            )
         self.app.statusBar().showMessage(msg.replace("\n\n", " "))
         QMessageBox.information(self, "Interpolation Complete", msg)
 
-    # ── Export ──────────────────────────────────────────────────────────
+    # ------------------------------------------------------------------
+    # Export
+    # ------------------------------------------------------------------
 
     def _contour_export_targets(self):
         """Drawn structures with at least one voxel."""
@@ -584,8 +654,11 @@ class ContouringMixin:
                 self, "Nothing To Export", "Draw a structure first."
             )
             return
-        name = self._contour_active if self._contour_active in targets else \
-            next(iter(targets))
+        name = (
+            self._contour_active
+            if self._contour_active in targets
+            else next(iter(targets))
+        )
 
         self.vtk_widget.clearFocus()
         self.app.activateWindow()
@@ -601,11 +674,11 @@ class ContouringMixin:
         except Exception as exc:
             QMessageBox.critical(self, "Export Failed", f"Could not write:\n{exc}")
             return
-        self.app.statusBar().showMessage(f"Exported '{name}' → {path}")
+        self.app.statusBar().showMessage(f"Exported '{name}' -> {path}")
         QMessageBox.information(
             self, "Export Complete",
             f"'{name}' written as a binary mask:\n{path}\n\n"
-            "It can be re-loaded here with 'Load NIfTI Seg'."
+            "It can be re-loaded with 'Load NIfTI Seg'."
         )
 
     def _on_contour_export_rtstruct(self):
@@ -619,8 +692,7 @@ class ContouringMixin:
             QMessageBox.warning(
                 self, "DICOM CT Required",
                 "RTSTRUCT export needs the CT to have been loaded from a "
-                "DICOM folder — the structure set references those slices.\n\n"
-                "Use 'Export NIfTI…' instead for a NIfTI-loaded CT."
+                "DICOM folder.\n\nUse 'Export NIfTI…' for a NIfTI CT."
             )
             return
         try:
@@ -646,12 +718,9 @@ class ContouringMixin:
             rt = RTStructBuilder.create_new(dicom_series_path=self.dicom_series_path)
             for name, vol in targets.items():
                 color = self.structures[name]["color"]
-                # rt-utils wants (rows, cols, slices) = (ny, nx, nz); our
-                # volumes are (nz, ny, nx) — the inverse of the transpose
-                # used when loading an RTSTRUCT mask.
                 rt.add_roi(
                     mask=np.ascontiguousarray(vol.transpose(1, 2, 0)).astype(bool),
-                    color=[int(round(c * 255)) for c in color],
+                    color=[int(round(float(c) * 255)) for c in color],
                     name=name,
                 )
             rt.save(path)
@@ -664,7 +733,7 @@ class ContouringMixin:
             QApplication.restoreOverrideCursor()
 
         self.app.statusBar().showMessage(
-            f"Exported {len(targets)} structure(s) → {path}"
+            f"Exported {len(targets)} structure(s) -> {path}"
         )
         QMessageBox.information(
             self, "Export Complete",

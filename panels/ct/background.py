@@ -1,51 +1,63 @@
-"""Run a pure read step on a worker thread while the UI keeps painting."""
+"""Run pure file/array work on Qt's thread pool while keeping the UI responsive."""
 
 import functools
 
-from PySide6.QtCore import QEventLoop, QObject, QRunnable, Qt, QThreadPool, Signal
+from PySide6.QtCore import (
+    QCoreApplication, QEventLoop, QObject, QRunnable, Qt, QThreadPool, Signal,
+)
 
 
-class _Done(QObject):
-    done = Signal()
+class _FinishedEmitter(QObject):
+    finished = Signal()
 
 
 def run_off_ui(fn, *args, **kwargs):
-    """Return fn(*args, **kwargs), run on the global thread pool. A local event
-    loop pumps UI events meanwhile; the worker's exception re-raises here.
-    fn must not touch VTK or Qt widgets."""
-    box, emitter, loop = {}, _Done(), QEventLoop()
-    emitter.done.connect(loop.quit, Qt.QueuedConnection)
+    """Execute ``fn(*args, **kwargs)`` on ``QThreadPool.globalInstance()``.
 
-    def work():
+    Pumps a local ``QEventLoop`` until the worker finishes, then returns the
+    result or re-raises any worker exception on the calling thread.
+    ``fn`` must not touch VTK objects or Qt widgets.
+    """
+    if QCoreApplication.instance() is None:
+        return fn(*args, **kwargs)
+
+    state = {"done": False}
+    emitter = _FinishedEmitter()
+    loop = QEventLoop()
+    emitter.finished.connect(loop.quit, Qt.QueuedConnection)
+
+    def _work():
         try:
-            box["result"] = fn(*args, **kwargs)
-        except BaseException as exc:  # noqa: BLE001 — handed to the caller
-            box["error"] = exc
-        emitter.done.emit()
-        box["done"] = True   # set last: the emitter must outlive the emit
+            state["result"] = fn(*args, **kwargs)
+        except BaseException as exc:  # noqa: BLE001 — re-raised on caller thread
+            state["error"] = exc
+        emitter.finished.emit()
+        state["done"] = True  # set after emit so emitter stays alive during emit
 
-    runnable = QRunnable.create(work)
+    runnable = QRunnable.create(_work)
     runnable.setAutoDelete(False)
     QThreadPool.globalInstance().start(runnable)
-    if "done" not in box:
+    if not state["done"]:
         loop.exec()
-    if "error" in box:
-        raise box["error"]
-    return box["result"]
+    if "error" in state:
+        raise state["error"]
+    return state["result"]
 
 
 def busy(text):
-    """Decorator for a loader: refuse it while another load runs, else show
-    the busy strip for its duration."""
-    def wrap(method):
+    """Bracket a loader with ``_set_busy(text)`` and refuse re-entrant loads."""
+    def _decorate(method):
         @functools.wraps(method)
-        def loader(self, *args, **kwargs):
-            if self.busy:
+        def _wrapped(self, *args, **kwargs):
+            if getattr(self, "busy", False):
                 return None
             self._set_busy(text)
             try:
                 return method(self, *args, **kwargs)
             finally:
                 self._set_busy(None)
-        return loader
-    return wrap
+
+        _wrapped._is_busy_wrapped = True
+        return _wrapped
+
+    return _decorate

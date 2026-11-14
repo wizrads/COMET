@@ -1,9 +1,8 @@
 """Study save / load for FLASH TPS.
 
-A study is a titled YAML file that captures enough state to restore a
-session exactly: file paths, CT view settings, dose normalization, and
-per-panel UI state. Every section is optional — save writes only what's
-present, load skips missing keys so partial restores still work.
+A study is a titled YAML file that captures session state: file paths, CT view
+settings, structures, RCF film registration, dose normalization, and per-panel
+UI controls. Every section is optional so partial restores still succeed.
 """
 
 import logging
@@ -13,23 +12,23 @@ from pathlib import Path
 
 import numpy as np
 import yaml
-
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 _CONFIG_FILE = Path.home() / ".ct_viewer" / "config.yaml"
 _PROJECT_STUDIES = Path(__file__).parent / "studies"
 _FALLBACK_STUDIES = Path.home() / ".ct_viewer" / "studies"
 log = logging.getLogger(__name__)
 
+_ANCHOR_LABELS = {
+    "click": "Click point",
+    "centroid": "Structure centroid",
+    "dvh_stat": "Structure DVH stat",
+}
+
 
 def _to_python(obj):
-    """Recursively convert numpy scalars / arrays to native Python types.
-
-    yaml.safe_dump rejects numpy.float64/int64/ndarray — this strips them
-    before serialisation so studies with VTK-derived world coordinates save
-    without error.
-    """
+    """Recursively convert numpy scalars and arrays to native Python types."""
     if isinstance(obj, dict):
         return {k: _to_python(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
@@ -46,8 +45,7 @@ def _to_python(obj):
 
 
 def get_studies_dir() -> Path:
-    """Return the configured studies directory, defaulting to the project's
-    studies/ folder if it exists, otherwise ~/.ct_viewer/studies/."""
+    """Return the configured studies directory."""
     if _CONFIG_FILE.exists():
         cfg = yaml.safe_load(_CONFIG_FILE.read_text()) or {}
         if cfg.get("studies_dir"):
@@ -56,9 +54,13 @@ def get_studies_dir() -> Path:
 
 
 def set_studies_dir(path: str | Path) -> None:
-    """Persist the chosen studies directory to ~/.ct_viewer/config.yaml."""
+    """Persist the chosen studies directory to ``~/.ct_viewer/config.yaml``."""
     _CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    cfg: dict = yaml.safe_load(_CONFIG_FILE.read_text()) or {} if _CONFIG_FILE.exists() else {}
+    cfg: dict = (
+        yaml.safe_load(_CONFIG_FILE.read_text()) or {}
+        if _CONFIG_FILE.exists()
+        else {}
+    )
     cfg["studies_dir"] = str(Path(path))
     _CONFIG_FILE.write_text(yaml.safe_dump(cfg, allow_unicode=True))
 
@@ -67,11 +69,9 @@ def set_studies_dir(path: str | Path) -> None:
 # Save
 # ---------------------------------------------------------------------------
 
-def save_study(title: str, app) -> Path:
-    """Snapshot the current session and write it to the studies directory.
 
-    Returns the path written on success, raises on failure.
-    """
+def save_study(title: str, app) -> Path:
+    """Snapshot the current session and write it to the studies directory."""
     data: dict = {
         "title": title,
         "saved_at": datetime.now().isoformat(timespec="seconds"),
@@ -79,10 +79,7 @@ def save_study(title: str, app) -> Path:
 
     ct = app.ct_panel
 
-    # ── File paths ──────────────────────────────────────────────────────────
     files: dict = {}
-    # ct_path is set by _load_path for both DICOM folders and NIfTI files;
-    # the other two are fallbacks for sessions started before it existed.
     if getattr(ct, "ct_path", None):
         files["ct"] = ct.ct_path
     elif getattr(ct, "dicom_series_path", None):
@@ -102,9 +99,11 @@ def save_study(title: str, app) -> Path:
     if files:
         data["files"] = files
 
-    # ── CT view state ────────────────────────────────────────────────────────
     if getattr(ct, "image", None):
         data["ct"] = {
+            "F": list(ct.F),
+            "G": list(ct.G),
+            "N": list(ct.N),
             "wl_window": ct.wl_window_slider.value(),
             "wl_level": ct.wl_level_slider.value(),
             "slice_axial": ct.slice_axial.value(),
@@ -112,22 +111,21 @@ def save_study(title: str, app) -> Path:
             "slice_sagittal": ct.slice_sagittal.value(),
             "iso_3d": ct.iso_slider.value(),
             "opacity_3d": ct.opacity_3d_slider.value(),
-            "show_rulers": ct.show_rulers,
+            "show_rulers": bool(ct.show_rulers),
         }
 
-    # ── Structures ───────────────────────────────────────────────────────────
     if ct.structures:
-        vis: dict = {}
-        for i in range(ct.struct_list.count()):
-            item = ct.struct_list.item(i)
-            vis[item.text()] = item.checkState() == Qt.Checked
+        vis = {
+            name: bool(info.get("visible", True))
+            for name, info in ct.structures.items()
+        }
         data["structures"] = {
             "opacity_pct": ct.struct_opacity_slider.value(),
             "fill": ct.struct_fill_cb.isChecked(),
+            "ptv": getattr(ct, "ptv_name", None),
             "visibility": vis,
         }
 
-    # ── Dose display ─────────────────────────────────────────────────────────
     if getattr(ct, "_rtdose_path", None):
         data["dose"] = {
             "display": ct.dose_display_combo.currentText(),
@@ -138,11 +136,9 @@ def save_study(title: str, app) -> Path:
             "isodose_width": ct.isodose_width_slider.value(),
             "isodose_smooth": ct.isodose_smooth_slider.value(),
         }
-
-    # ── Dose normalization ────────────────────────────────────────────────────
-    if getattr(ct, "_rtdose_path", None):
         ref_pt = getattr(ct, "ref_point_world", None)
         data["normalization"] = {
+            "normalized": bool(ct._is_dose_normalized()),
             "prescription_dose": ct.prescription_dose_spin.value(),
             "target_pct": ct.ref_target_spin.value(),
             "anchor_mode": getattr(ct, "ref_anchor_mode", "centroid"),
@@ -152,7 +148,6 @@ def save_study(title: str, app) -> Path:
             "roi_radius_mm": ct.ref_point_radius_spin.value(),
         }
 
-    # ── RCF film overlay ──────────────────────────────────────────────────────
     if getattr(ct, "rcf_image_path", None):
         data["rcf"] = {
             "pixel_size_mm": ct.rcf_pixel_size_spin.value(),
@@ -166,13 +161,11 @@ def save_study(title: str, app) -> Path:
             "film_coronal_index": ct.rcf_film_coronal_index,
         }
 
-    # ── Collimator ────────────────────────────────────────────────────────────
     cc = getattr(app, "cc_panel", None)
     if cc is not None:
         try:
             data["collimator"] = {
-                # PTV is owned by the CT tab; the CC tab derives from it.
-                "ptv": getattr(app.ct_panel, "ptv_name", None),
+                "ptv": getattr(ct, "ptv_name", None),
                 "margin": cc.margin_spin.value(),
                 "simplify": cc.simplify_combo.currentText(),
                 "tolerance": cc.tol_spin.value(),
@@ -182,7 +175,6 @@ def save_study(title: str, app) -> Path:
         except Exception:
             pass
 
-    # ── Monte Carlo ────────────────────────────────────────────────────────────
     mc = getattr(app, "mc_panel", None)
     if mc is not None:
         try:
@@ -196,14 +188,15 @@ def save_study(title: str, app) -> Path:
         except Exception:
             pass
 
-    # ── DVH ────────────────────────────────────────────────────────────────────
     dvh = getattr(app, "dvh_panel", None)
     if dvh is not None:
         try:
-            dvh_vis: dict = {}
-            for i in range(dvh.struct_list.count()):
-                item = dvh.struct_list.item(i)
-                dvh_vis[item.text()] = item.checkState() == Qt.Checked
+            dvh_vis = {
+                dvh.struct_list.item(i).text(): (
+                    dvh.struct_list.item(i).checkState() == Qt.Checked
+                )
+                for i in range(dvh.struct_list.count())
+            }
             data["dvh"] = {
                 "dose_axis": dvh.dose_axis_combo.currentIndex(),
                 "vol_axis": dvh.vol_axis_combo.currentIndex(),
@@ -213,27 +206,28 @@ def save_study(title: str, app) -> Path:
         except Exception:
             pass
 
-    # ── Write ─────────────────────────────────────────────────────────────────
     studies_dir = get_studies_dir()
     studies_dir.mkdir(parents=True, exist_ok=True)
     safe = re.sub(r"[^A-Za-z0-9_\-]", "_", title) or "study"
     out_path = studies_dir / f"{safe}.yaml"
 
-    # ── Hand-drawn contours → .npz sidecar ────────────────────────────────────
-    # Masks are far too big for YAML, so they go next to the study file and are
-    # referenced by name. Saved compressed; a typical ROI packs to a few KB.
     contours = _save_contours(ct, studies_dir / f"{safe}_contours.npz")
     if contours:
         data["contours"] = contours
 
-    out_path.write_text(yaml.safe_dump(_to_python(data), allow_unicode=True, sort_keys=False))
+    out_path.write_text(
+        yaml.safe_dump(_to_python(data), allow_unicode=True, sort_keys=False)
+    )
     return out_path
 
 
 def _save_contours(ct, npz_path: Path):
     """Write drawn structures to ``npz_path``; return the YAML index or None."""
-    volumes = {n: v for n, v in getattr(ct, "contour_volumes", {}).items()
-               if v is not None and v.any()}
+    volumes = {
+        n: v
+        for n, v in getattr(ct, "contour_volumes", {}).items()
+        if v is not None and v.any()
+    }
     if not volumes:
         if npz_path.exists():
             try:
@@ -242,7 +236,9 @@ def _save_contours(ct, npz_path: Path):
                 pass
         return None
     try:
-        np.savez_compressed(npz_path, **{n: v.astype(np.uint8) for n, v in volumes.items()})
+        np.savez_compressed(
+            npz_path, **{n: v.astype(np.uint8) for n, v in volumes.items()}
+        )
     except Exception as exc:
         log.warning("Study: could not write contours: %s", exc)
         return None
@@ -250,8 +246,12 @@ def _save_contours(ct, npz_path: Path):
         "file": npz_path.name,
         "structures": {
             name: {
-                "color": [float(c) for c in
-                          ct.structures.get(name, {}).get("color", (1.0, 0.65, 0.0))],
+                "color": [
+                    float(c)
+                    for c in ct.structures.get(name, {}).get(
+                        "color", (1.0, 0.65, 0.0)
+                    )
+                ],
                 "axis_hint": int(getattr(ct, "contour_axis_hint", {}).get(name, 2)),
             }
             for name in volumes
@@ -260,7 +260,7 @@ def _save_contours(ct, npz_path: Path):
 
 
 def _apply_contours(ct, d: dict, study_path: Path) -> None:
-    """Rebuild hand-drawn structures from the study's .npz sidecar."""
+    """Rebuild hand-drawn structures from the study's ``.npz`` sidecar."""
     if not d or not getattr(ct, "image", None):
         return
     npz_path = study_path.parent / d.get("file", "")
@@ -274,15 +274,14 @@ def _apply_contours(ct, d: dict, study_path: Path) -> None:
         for name in bundle.files:
             vol = bundle[name]
             if tuple(vol.shape) != expected:
-                log.warning("Study: contour '%s' shape %s != CT %s — skipped",
-                            name, vol.shape, expected)
+                log.warning(
+                    "Study: contour '%s' shape %s != CT %s — skipped",
+                    name, vol.shape, expected,
+                )
                 continue
             info = meta.get(name, {})
-            color = tuple(info.get("color", (1.0, 0.65, 0.0)))
-            if name in ct.structures:      # don't collide with a loaded ROI
-                name_out = f"{name}_drawn"
-            else:
-                name_out = name
+            color = tuple(float(c) for c in info.get("color", (1.0, 0.65, 0.0)))
+            name_out = f"{name}_drawn" if name in ct.structures else name
             ct._contour_register_structure(name_out, vol.astype(np.uint8), color)
             ct.contour_axis_hint[name_out] = int(info.get("axis_hint", 2))
 
@@ -291,8 +290,9 @@ def _apply_contours(ct, d: dict, study_path: Path) -> None:
 # Load
 # ---------------------------------------------------------------------------
 
+
 def _step(label, fn, problems):
-    """Run one restore step; record the failure instead of aborting the load."""
+    """Run one restore step; record failures instead of aborting the study load."""
     try:
         fn()
     except Exception as exc:
@@ -301,14 +301,9 @@ def _step(label, fn, problems):
 
 
 def load_study(path: str | Path, app) -> None:
-    """Restore a session from a study YAML file.
-
-    Best-effort by design: every section is restored independently, so a
-    missing file or a panel that has moved on since the study was written
-    degrades that one section instead of losing the whole study.
-    """
+    """Restore a session from a study YAML file."""
     ct = app.ct_panel
-    ct._restoring = True   # open one sidebar section at the end, not per file
+    ct._restoring = True
     try:
         _restore_study(path, app)
     finally:
@@ -326,12 +321,16 @@ def _restore_study(path, app) -> None:
     problems: list[str] = []
     missing: list[str] = []
 
-    # ── 1. Files ─────────────────────────────────────────────────────────────
     files = data.get("files", {})
     ct_path = files.get("ct")
     if ct_path and Path(ct_path).exists():
         app.navigate_to("ct")
         _step("CT", lambda: ct._load_path(ct_path), problems)
+        # Flush the deferred 0-ms _refit_after_load timer before applying saved
+        # slice indices and orientation so it cannot overwrite them later.
+        qapp = QApplication.instance()
+        if qapp is not None:
+            qapp.processEvents()
     elif ct_path:
         missing.append(f"CT: {ct_path}")
 
@@ -351,46 +350,62 @@ def _restore_study(path, app) -> None:
         else:
             _step(label, lambda p=p, fn=loader: fn(p), problems)
 
-    # ── 2. CT view state + hand-drawn contours ────────────────────────────────
     _step("CT view", lambda: _apply_ct_state(ct, data.get("ct", {})), problems)
-    _step("contours",
-          lambda: _apply_contours(ct, data.get("contours", {}), path), problems)
-    _step("structures",
-          lambda: _apply_structures_state(ct, data.get("structures", {})), problems)
+    _step(
+        "contours",
+        lambda: _apply_contours(ct, data.get("contours", {}), path),
+        problems,
+    )
+    _step(
+        "structures",
+        lambda: _apply_structures_state(ct, data.get("structures", {})),
+        problems,
+    )
 
-    # The film pins itself to the coronal slice and orientation showing when it
-    # loads, so it has to come after the view state is back.
     rcf_path = files.get("rcf_image")
     if rcf_path and Path(rcf_path).exists():
-        ct._on_load_rcf_image_path(rcf_path)
-        _apply_rcf_state(ct, data.get("rcf", {}))
+        def _load_and_apply_rcf():
+            ct._on_load_rcf_image_path(rcf_path)
+            _apply_rcf_state(ct, data.get("rcf", {}))
+
+        _step("RCF film", _load_and_apply_rcf, problems)
     elif rcf_path:
-        log.warning("Study: RCF image path not found: %s", rcf_path)
+        missing.append(f"RCF film: {rcf_path}")
 
-    # ── 3. Dose (normalization first, then display so scale factor is set) ────
-    _step("normalization",
-          lambda: _apply_normalization_state(ct, data.get("normalization", {})),
-          problems)
-    _step("dose display",
-          lambda: _apply_dose_state(ct, data.get("dose", {})), problems)
+    _step(
+        "normalization",
+        lambda: _apply_normalization_state(ct, data.get("normalization", {})),
+        problems,
+    )
+    _step(
+        "dose display",
+        lambda: _apply_dose_state(ct, data.get("dose", {})),
+        problems,
+    )
 
-    # ── 4. Other panels ────────────────────────────────────────────────────────
-    _step("collimator",
-          lambda: _apply_cc_state(getattr(app, "cc_panel", None),
-                                  data.get("collimator", {})), problems)
-    _step("monte carlo",
-          lambda: _apply_mc_state(getattr(app, "mc_panel", None),
-                                  data.get("mc", {})), problems)
-    _step("DVH",
-          lambda: _apply_dvh_state(getattr(app, "dvh_panel", None),
-                                   data.get("dvh", {})), problems)
+    _step(
+        "collimator",
+        lambda: _apply_cc_state(
+            getattr(app, "cc_panel", None), data.get("collimator", {})
+        ),
+        problems,
+    )
+    _step(
+        "monte carlo",
+        lambda: _apply_mc_state(getattr(app, "mc_panel", None), data.get("mc", {})),
+        problems,
+    )
+    _step(
+        "DVH",
+        lambda: _apply_dvh_state(
+            getattr(app, "dvh_panel", None), data.get("dvh", {})
+        ),
+        problems,
+    )
 
-    # ── 5. Final render + refresh ─────────────────────────────────────────────
     title = data.get("title") or path.stem
     try:
-        ct.render_window.Render()
-        # Recompute DVHs and re-run tab readiness so the restored session is
-        # in exactly the state it was saved in, greens included.
+        getattr(ct, "_render", ct.render_window.Render)()
         if hasattr(ct, "_sync_dvh_panel"):
             ct._sync_dvh_panel()
         if hasattr(app, "update_workflow_status"):
@@ -405,14 +420,20 @@ def _restore_study(path, app) -> None:
     if missing or problems:
         detail = ""
         if missing:
-            detail += "Files no longer at the saved path:\n  " + \
-                      "\n  ".join(missing) + "\n"
+            detail += (
+                "Files no longer at the saved path:\n  "
+                + "\n  ".join(missing)
+                + "\n"
+            )
         if problems:
-            detail += "\nSections that could not be restored:\n  " + \
-                      "\n  ".join(problems)
+            detail += (
+                "\nSections that could not be restored:\n  "
+                + "\n  ".join(problems)
+            )
         QMessageBox.warning(
-            None, "Study Loaded With Warnings",
-            f"'{title}' was loaded, but some parts were skipped.\n\n{detail}"
+            None,
+            "Study Loaded With Warnings",
+            f"'{title}' was loaded, but some parts were skipped.\n\n{detail}",
         )
 
 
@@ -420,17 +441,42 @@ def _restore_study(path, app) -> None:
 # Per-section helpers
 # ---------------------------------------------------------------------------
 
+
 def _apply_ct_state(ct, d: dict) -> None:
     if not d or not getattr(ct, "image", None):
         return
+    if all(k in d and len(d[k]) == 3 for k in ("F", "G", "N")):
+        saved_fgn = (
+            [float(v) for v in d["F"]],
+            [float(v) for v in d["G"]],
+            [float(v) for v in d["N"]],
+        )
+        if saved_fgn != (list(ct.F), list(ct.G), list(ct.N)):
+            ct.F, ct.G, ct.N = saved_fgn
+            ct._update_mpr_orientations()
+            ct._update_orient_label()
+
     _set(ct.wl_window_slider, "setValue", d.get("wl_window"))
     _set(ct.wl_level_slider, "setValue", d.get("wl_level"))
-    _set(ct.slice_axial, "setValue", d.get("slice_axial"))
-    _set(ct.slice_coronal, "setValue", d.get("slice_coronal"))
-    _set(ct.slice_sagittal, "setValue", d.get("slice_sagittal"))
+
+    for slider, view_name, key in (
+        (ct.slice_axial, "Axial", "slice_axial"),
+        (ct.slice_coronal, "Coronal", "slice_coronal"),
+        (ct.slice_sagittal, "Sagittal", "slice_sagittal"),
+    ):
+        val = d.get(key)
+        if val is not None:
+            idx = int(val)
+            slider.blockSignals(True)
+            slider.setValue(idx)
+            slider.blockSignals(False)
+            if hasattr(ct, "_sync_ovl_slice"):
+                ct._sync_ovl_slice(view_name, idx)
+            ct._on_slice_slider(view_name, idx)
+
     _set(ct.iso_slider, "setValue", d.get("iso_3d"))
     _set(ct.opacity_3d_slider, "setValue", d.get("opacity_3d"))
-    if d.get("show_rulers") is not None and d["show_rulers"] != ct.show_rulers:
+    if d.get("show_rulers") is not None and bool(d["show_rulers"]) != bool(ct.show_rulers):
         ct._on_toggle_rulers()
 
 
@@ -439,26 +485,34 @@ def _apply_structures_state(ct, d: dict) -> None:
         return
     _set(ct.struct_opacity_slider, "setValue", d.get("opacity_pct"))
     _set(ct.struct_fill_cb, "setChecked", d.get("fill"))
+    if d.get("ptv") and hasattr(ct, "ptv_combo"):
+        _set(ct.ptv_combo, "setCurrentText", d["ptv"])
     vis = d.get("visibility", {})
     for i in range(ct.struct_list.count()):
         item = ct.struct_list.item(i)
-        name = item.text()
-        if name in vis:
-            item.setCheckState(Qt.Checked if vis[name] else Qt.Unchecked)
+        name = item.data(Qt.UserRole) or item.text().lstrip("● ◌").strip()
+        if name in vis and name in ct.structures:
+            want = bool(vis[name])
+            cur = bool(ct.structures[name].get("visible", True))
+            if want != cur:
+                ct._on_struct_item_clicked(item)
 
 
 def _apply_dose_state(ct, d: dict) -> None:
     if not d or not getattr(ct, "_rtdose_path", None):
         return
-    _set(ct.dose_display_combo, "setCurrentText", d.get("display"))
     _set(ct.dose_opacity_slider, "setValue", d.get("opacity_pct"))
-    _set(ct.dose_scale_spin, "setValue", d.get("scale"))
+    if d.get("scale") is not None:
+        target_scale = float(d["scale"])
+        if abs(ct.dose_scale_spin.value() - target_scale) > 1e-9:
+            _set(ct.dose_scale_spin, "setValue", target_scale)
+    _set(ct.isodose_width_slider, "setValue", d.get("isodose_width"))
+    _set(ct.isodose_smooth_slider, "setValue", d.get("isodose_smooth"))
+    _set(ct.isodose_body_combo, "setCurrentText", d.get("isodose_body"))
     if d.get("isodose_levels") is not None:
         ct.isodose_levels_edit.setText(d["isodose_levels"])
         ct._on_isodose_levels_changed()
-    _set(ct.isodose_body_combo, "setCurrentText", d.get("isodose_body"))
-    _set(ct.isodose_width_slider, "setValue", d.get("isodose_width"))
-    _set(ct.isodose_smooth_slider, "setValue", d.get("isodose_smooth"))
+    _set(ct.dose_display_combo, "setCurrentText", d.get("display"))
 
 
 def _apply_normalization_state(ct, d: dict) -> None:
@@ -466,27 +520,26 @@ def _apply_normalization_state(ct, d: dict) -> None:
         return
     _set(ct.prescription_dose_spin, "setValue", d.get("prescription_dose"))
     _set(ct.ref_target_spin, "setValue", d.get("target_pct"))
-    # Anchor mode — drive via combo so visibility logic fires
-    anchor_text = {"click": "Click point",
-                   "centroid": "Structure centroid",
-                   "dvh_stat": "Structure DVH stat"}.get(
-        d.get("anchor_mode", "centroid"), "Structure centroid")
+    anchor_text = _ANCHOR_LABELS.get(
+        d.get("anchor_mode", "centroid"), "Structure centroid"
+    )
     _set(ct.ref_anchor_combo, "setCurrentText", anchor_text)
     _set(ct.ref_structure_combo, "setCurrentText", d.get("structure"))
     _set(ct.ref_dvh_stat_combo, "setCurrentText", d.get("dvh_stat"))
     _set(ct.ref_point_radius_spin, "setValue", d.get("roi_radius_mm"))
+
     ref_pt = d.get("ref_point_world")
     if ref_pt and len(ref_pt) == 3:
-        ct.ref_point_world = tuple(ref_pt)
+        ct.ref_point_world = tuple(float(v) for v in ref_pt)
         ct._compute_ref_point_voxel()
         ct._place_ref_point_marker()
-        ct._update_ref_point_dose()
+
+    if d.get("normalized", bool(ref_pt and len(ref_pt) == 3)):
+        ct._update_ref_point_dose(interactive=False)
 
 
 def _apply_rcf_state(ct, d: dict) -> None:
-    """Restore film registration over the values _on_load_rcf_image_path
-    auto-fitted.  Signals stay blocked so the film is placed once, not once
-    per widget."""
+    """Restore film registration on top of the loaded RCF image."""
     if not d:
         return
     widgets = {
@@ -511,7 +564,6 @@ def _apply_rcf_state(ct, d: dict) -> None:
 def _apply_cc_state(cc, d: dict) -> None:
     if cc is None or not d:
         return
-    # PTV lives in the CT tab now; "roi" is the legacy key from old studies.
     ptv = d.get("ptv") or d.get("roi")
     if ptv:
         ct = getattr(cc.app, "ct_panel", None)
@@ -543,7 +595,14 @@ def _apply_mc_state(mc, d: dict) -> None:
             mc.template_file = d["template_file"]
             mc._lbl_template.setText(Path(d["template_file"]).name)
         if d.get("histories") is not None:
-            mc.num_histories = int(d["histories"])
+            if hasattr(mc, "set_num_histories"):
+                mc.set_num_histories(int(d["histories"]), save=False)
+            else:
+                mc.num_histories = int(d["histories"])
+        if hasattr(mc, "_update_labels"):
+            mc._update_labels()
+        if hasattr(mc, "_refresh_run_state"):
+            mc._refresh_run_state()
     except Exception as exc:
         log.warning("Study: MC state restore error: %s", exc)
 
@@ -566,7 +625,7 @@ def _apply_dvh_state(dvh, d: dict) -> None:
 
 
 def _set(widget, method: str, value) -> None:
-    """Call widget.method(value) safely, skipping None values."""
+    """Call ``widget.method(value)`` safely, skipping ``None`` values."""
     if widget is None or value is None:
         return
     try:

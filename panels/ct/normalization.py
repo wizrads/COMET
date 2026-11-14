@@ -13,13 +13,27 @@ from PySide6.QtWidgets import (
 
 import utils
 from panels.base import NoScrollDoubleSpinBox
+from panels.ct.structures import _render_panel
+
+
+def _fmt_radius_mm(r):
+    txt = f"{float(r):.2f}".rstrip("0")
+    return txt + "0" if txt.endswith(".") else txt
+
+
+def _world_to_reslice_xy(axes, wx, wy, wz):
+    inv = vtk.vtkMatrix4x4()
+    vtk.vtkMatrix4x4.Invert(axes, inv)
+    out_h = [0.0, 0.0, 0.0, 1.0]
+    inv.MultiplyPoint([float(wx), float(wy), float(wz), 1.0], out_h)
+    return float(out_h[0]), float(out_h[1])
 
 
 class NormalizationMixin:
     def _build_normalization_section(self, dn):
         self._subheading(dn, "Dose Normalization", (
-            "Set a reference point and prescription dose to rescale\n"
-            "the display so D_anchor = Target% × Rx."
+            "Relative prescription scaling (D_anchor = Target% × Rx). "
+            "Rescales display and DVH only (not an absolute Gy/history calibration)."
         ))
 
         dn.addWidget(QLabel("Prescription Dose (Gy)"))
@@ -43,7 +57,7 @@ class NormalizationMixin:
         self.ref_target_spin.setValue(self.ref_target_pct)
         self.ref_target_spin.setMaximumWidth(130)
         self.ref_target_spin.setToolTip(
-            "Anchor value as a percentage of Rx (e.g. 95 → D95 = 95 % of Rx)"
+            "Anchor value as a percentage of Rx (e.g. 95 -> D95 = 95 % of Rx)."
         )
         self.ref_target_spin.valueChanged.connect(self._on_ref_target_changed)
         dn.addWidget(self.ref_target_spin)
@@ -55,8 +69,6 @@ class NormalizationMixin:
             "Structure centroid",
             "Structure DVH stat",
         ])
-        # Centroid is the default (see ref_anchor_mode above) — set the index
-        # before connecting so the handler doesn't fire during construction.
         self.ref_anchor_combo.setCurrentIndex(
             ("click", "centroid", "dvh_stat").index(self.ref_anchor_mode)
         )
@@ -65,7 +77,6 @@ class NormalizationMixin:
         )
         dn.addWidget(self.ref_anchor_combo)
 
-        # Structure picker (centroid + DVH-stat modes)
         self._ref_structure_row = QWidget()
         sr = QVBoxLayout(self._ref_structure_row)
         sr.setContentsMargins(0, 0, 0, 0)
@@ -79,7 +90,6 @@ class NormalizationMixin:
         sr.addWidget(self.ref_structure_combo)
         dn.addWidget(self._ref_structure_row)
 
-        # DVH stat picker (DVH-stat mode only)
         self._ref_dvh_row = QWidget()
         dr = QVBoxLayout(self._ref_dvh_row)
         dr.setContentsMargins(0, 0, 0, 0)
@@ -96,7 +106,6 @@ class NormalizationMixin:
         dr.addWidget(self.ref_dvh_stat_combo)
         dn.addWidget(self._ref_dvh_row)
 
-        # Click toggle + ROI radius (click + centroid modes)
         self._ref_click_row_widget = QWidget()
         cwl = QVBoxLayout(self._ref_click_row_widget)
         cwl.setContentsMargins(0, 0, 0, 0)
@@ -104,9 +113,8 @@ class NormalizationMixin:
         self.ref_point_btn = QPushButton("Set / Move Ref Point")
         self.ref_point_btn.setCheckable(True)
         self.ref_point_btn.setToolTip(
-            "Only available with the 'Click point' anchor method. Toggle ON, "
-            "then click any MPR view to place or move the reference point. "
-            "Toggle OFF when finished."
+            "Toggle on with 'Click point' anchor method, then click any MPR view "
+            "to place or move the reference point."
         )
         self.ref_point_btn.toggled.connect(self._on_ref_point_toggle)
         cwl.addWidget(self.ref_point_btn)
@@ -119,7 +127,8 @@ class NormalizationMixin:
         self.ref_point_radius_spin.setMaximumWidth(130)
         self.ref_point_radius_spin.setValue(self.ref_point_radius_mm)
         self.ref_point_radius_spin.setToolTip(
-            "Sphere radius for ROI averaging (modes: Click, Centroid)"
+            "Sphere radius for ROI averaging in Click and Centroid modes "
+            "(use 0.2–0.5 mm for small-animal targets)."
         )
         self.ref_point_radius_spin.valueChanged.connect(
             self._on_ref_point_radius_changed
@@ -136,9 +145,8 @@ class NormalizationMixin:
         self._btn_normalize.setObjectName("primaryButton")
         self._btn_normalize.setEnabled(False)
         self._btn_normalize.setToolTip(
-            "Apply normalization: compute scale factor from the current "
-            "anchor value and update the dose display (MPR wash, isodose "
-            "contours, 3D dose and the DVH tab)."
+            "Compute scale factor from the current anchor value and update "
+            "MPR wash, isodose contours, 3D dose, and DVH."
         )
         self._btn_normalize.clicked.connect(self._on_normalize_clicked)
         dn.addWidget(self._btn_normalize)
@@ -150,7 +158,6 @@ class NormalizationMixin:
     # ------------------------------------------------------------------
 
     def _refresh_ref_structure_combo(self):
-        """Repopulate the ref-point structure dropdown, preserving selection."""
         if not hasattr(self, "ref_structure_combo"):
             return
         current = self.ref_structure_combo.currentText()
@@ -162,20 +169,10 @@ class NormalizationMixin:
         idx = self.ref_structure_combo.findText(current)
         self.ref_structure_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.ref_structure_combo.blockSignals(False)
-        # Signals are deliberately blocked while the combo is rebuilt, so
-        # keep the cached selection in sync explicitly.  Otherwise the UI can
-        # show a structure while normalization still sees the previous value.
         selected = self.ref_structure_combo.currentText()
         self.ref_structure_name = None if selected == "(none)" else selected
 
     def _apply_ref_anchor_visibility(self):
-        """Show/hide ref-point widgets based on the current anchor mode.
-
-        The "Set / Move Ref Point" toggle stays visible but is greyed out
-        unless the anchor method is "Click point" — in centroid mode the
-        point is derived from the structure, so placing it by hand would be
-        overwritten on the next Normalize.
-        """
         if not hasattr(self, "ref_anchor_combo"):
             return
         mode = self.ref_anchor_mode
@@ -185,100 +182,78 @@ class NormalizationMixin:
 
         is_click = mode == "click"
         if self.ref_point_btn.isChecked() and not is_click:
-            # Leaving click mode — drop the pending click capture.
             self.ref_point_btn.setChecked(False)
         self.ref_point_btn.setEnabled(is_click)
 
     def _is_dose_normalized(self):
-        """True when a reference point has been set and produced a valid
-        anchor value. Drives prescription-relative LUT range and isodose
-        thresholds so the rescale is visible in the wash AND the contours."""
         return (
             getattr(self, "ref_point_anchor_value", None) is not None
             and getattr(self, "prescription_dose", 0.0) > 0.0
         )
 
-    # ── Click capture ────────────────────────────────────────────────────
+    # ------------------------------------------------------------------
+    # Click capture & VTK sphere / ring markers
+    # ------------------------------------------------------------------
 
     def _on_ref_point_toggle(self, checked):
-        # Sticky: while checked, every click on an MPR captures a new point.
-        # User explicitly clicks the button again (or presses Esc) to stop.
+        if checked and getattr(self, "contour_draw_btn", None) is not None:
+            if self.contour_draw_btn.isChecked():
+                self.contour_draw_btn.setChecked(False)
         self.ref_point_btn.setText(
-            "Click MPR, Toggle"
-            if checked else "Set / Move Ref Point"
+            "Click MPR, Toggle" if checked else "Set / Move Ref Point"
         )
 
     def _capture_ref_point(self, x_pixel, y_pixel, renderer):
-        """Convert click pixel coords → world LPS (mm), drop a sphere, normalize.
-
-        vtkPropPicker on a 2D vtkImageReslice → vtkImageActor pipeline
-        returns the position in the *reslicer's output frame* (out_x, out_y, 0)
-        — NOT in world LPS. We must transform back through the reslice axes
-        matrix to recover the actual slice-axis component (otherwise axial
-        clicks come out at world Z=0, the marker floats in space in the 3D
-        view, and the dose ROI bbox falls outside the dose grid).
-        """
-        # 1) Identify which view was clicked.
-        view_name = None
-        for name, d in self.views.items():
-            if d.get("renderer") is renderer:
-                view_name = name
-                break
+        view_name = next(
+            (n for n, d in self.views.items() if d.get("renderer") is renderer),
+            None,
+        )
         if view_name is None:
             return
         d = self.views[view_name]
 
-        # 2) Pick on the actor to get position in the output (reslice) frame.
+        px, py = float(x_pixel), float(y_pixel)
         picker = vtk.vtkPropPicker()
-        if picker.Pick(x_pixel, y_pixel, 0, renderer):
+        if picker.Pick(px, py, 0.0, renderer):
             out_pt = picker.GetPickPosition()
         else:
             wp = vtk.vtkWorldPointPicker()
-            wp.Pick(x_pixel, y_pixel, 0, renderer)
+            wp.Pick(px, py, 0.0, renderer)
             out_pt = wp.GetPickPosition()
 
-        # 3) Transform output-frame → world LPS via the reslice axes matrix.
         axes = d["reslice"].GetResliceAxes()
         if axes is None:
-            self.ref_point_world = tuple(out_pt)
+            self.ref_point_world = tuple(float(v) for v in out_pt)
         else:
-            in_h = [out_pt[0], out_pt[1], out_pt[2], 1.0]
+            in_h = [float(out_pt[0]), float(out_pt[1]), float(out_pt[2]), 1.0]
             lps_h = [0.0, 0.0, 0.0, 1.0]
             axes.MultiplyPoint(in_h, lps_h)
-            # 4) Snap the slice-axis component to the actual slice plane —
-            #    the picker's "0" along the slice normal means "on the focal
-            #    plane", which equals the slice plane's world position along
-            #    that axis.
             plane_origin = d["reslice"].GetResliceAxesOrigin()
-            axis = d.get("axis", 2)
-            lps_world = [lps_h[0], lps_h[1], lps_h[2]]
-            lps_world[axis] = plane_origin[axis]
+            axis = int(d.get("axis", 2))
+            lps_world = [float(lps_h[0]), float(lps_h[1]), float(lps_h[2])]
+            lps_world[axis] = float(plane_origin[axis])
             self.ref_point_world = tuple(lps_world)
 
         self._compute_ref_point_voxel()
         self._place_ref_point_marker()
-        # Toggle stays ON so the user can keep clicking to refine the
-        # position. They turn it off explicitly when satisfied.
-        self.render_window.Render()
+        _render_panel(self)
 
     def _compute_ref_point_voxel(self):
-        """Map ref_point_world (mm) → center voxel index into _dose_raw, clamped."""
-        if self.ref_point_world is None or not hasattr(self, "_dose_raw"):
+        if self.ref_point_world is None or getattr(self, "_dose_raw", None) is None:
             self.ref_point_voxel = None
             return
-        wx, wy, wz = self.ref_point_world
-        ox, oy, oz = self._dose_origin_lps
-        sx, sy, sz = self._dose_spacing
-        nx, ny, nz = self._dose_dims                        # VTK order (X, Y, Z)
-        ix = int(round((wx - ox) / sx)); ix = max(0, min(nx - 1, ix))
-        iy = int(round((wy - oy) / sy)); iy = max(0, min(ny - 1, iy))
-        iz = int(round((wz - oz) / sz)); iz = max(0, min(nz - 1, iz))
+        wx, wy, wz = (float(v) for v in self.ref_point_world)
+        ox, oy, oz = (float(v) for v in self._dose_origin_lps)
+        sx, sy, sz = (float(v) for v in self._dose_spacing)
+        nx, ny, nz = (int(v) for v in self._dose_dims)
+        ix = max(0, min(nx - 1, int(round((wx - ox) / sx))))
+        iy = max(0, min(ny - 1, int(round((wy - oy) / sy))))
+        iz = max(0, min(nz - 1, int(round((wz - oz) / sz))))
         self.ref_point_voxel = (ix, iy, iz)
 
     def _ref_point_mean_dose(self):
-        """Mean of self._dose_raw inside the spherical ROI centered on
-        self.ref_point_world. Returns (mean_dose_gy, n_voxels) or None."""
-        if self.ref_point_world is None or not hasattr(self, "_dose_raw"):
+        """Mean of self._dose_raw inside the spherical ROI centered on ref_point_world."""
+        if self.ref_point_world is None or getattr(self, "_dose_raw", None) is None:
             return None
         wx, wy, wz = self.ref_point_world
         ox, oy, oz = self._dose_origin_lps
@@ -306,26 +281,47 @@ class NormalizationMixin:
         sub = self._dose_raw[iz0:iz1, iy0:iy1, ix0:ix1]
         return float(sub[mask].mean()), int(mask.sum())
 
-    def _place_ref_point_marker(self):
-        """Render a yellow sphere at ref_point_world in the 3D view, and
-        per-slice ring markers in each MPR view using reslice-output coords."""
-        # Clear old 3D sphere
+    def _clear_ref_point_markers(self):
         if self.ref_point_actor is not None:
-            self.ren_3d.RemoveActor(self.ref_point_actor)
+            if hasattr(self, "ren_3d") and self.ren_3d is not None:
+                self.ren_3d.RemoveViewProp(self.ref_point_actor)
             self.ref_point_actor = None
-        # Clear old per-MPR ring actors
         for name in ("Axial", "Coronal", "Sagittal"):
-            d = self.views.get(name)
-            if d and d.get("ref_point_actor_2d") is not None:
-                d["renderer"].RemoveActor(d["ref_point_actor_2d"])
-                d["ref_point_actor_2d"] = None
+            d = self.views.get(name) if hasattr(self, "views") else None
+            if d:
+                if d.get("ref_point_actor_2d") is not None:
+                    d["renderer"].RemoveViewProp(d["ref_point_actor_2d"])
+                    d["ref_point_actor_2d"] = None
+                d.pop("ref_point_disk_2d", None)
+
+    def _sync_ref_point_ring(self, view_name):
+        if self.ref_point_world is None:
+            return
+        d = self.views.get(view_name)
+        if d is None or d.get("ref_point_disk_2d") is None:
+            return
+        axes = d["reslice"].GetResliceAxes()
+        if axes is None:
+            return
+        out_x, out_y = _world_to_reslice_xy(axes, *self.ref_point_world)
+        disk = d["ref_point_disk_2d"]
+        disk.SetRadius(float(self.ref_point_radius_mm))
+        disk.SetCenter(out_x, out_y, 0.12)
+        d["renderer"].ResetCameraClippingRange()
+
+    def _place_ref_point_marker(self):
+        """Render a translucent yellow sphere in 3D and per-slice rings in MPR views."""
+        self._clear_ref_point_markers()
         if self.ref_point_world is None:
             return
 
-        # 3D world-space sphere
+        wx, wy, wz = (float(v) for v in self.ref_point_world)
+        self.ref_point_world = (wx, wy, wz)
+        r = float(self.ref_point_radius_mm)
+
         src = vtk.vtkSphereSource()
-        src.SetRadius(self.ref_point_radius_mm)
-        src.SetCenter(*self.ref_point_world)
+        src.SetRadius(r)
+        src.SetCenter(wx, wy, wz)
         src.SetThetaResolution(24)
         src.SetPhiResolution(24)
         mapper = vtk.vtkPolyDataMapper()
@@ -334,89 +330,73 @@ class NormalizationMixin:
         actor.SetMapper(mapper)
         actor.GetProperty().SetColor(1.0, 1.0, 0.0)
         actor.GetProperty().SetOpacity(0.55)
+        actor.PickableOff()
         self.ref_point_actor = actor
         self.ren_3d.AddActor(actor)
+        self.ren_3d.ResetCameraClippingRange()
 
-        # Per-MPR ring markers in reslice-output coords so they render
-        # correctly regardless of view orientation or flip.
-        wx, wy, wz = self.ref_point_world
-        r = self.ref_point_radius_mm
         for name in ("Axial", "Coronal", "Sagittal"):
             d = self.views.get(name)
             if d is None:
                 continue
-            reslice = d["reslice"]
-            axes = reslice.GetResliceAxes()
+            axes = d["reslice"].GetResliceAxes()
             if axes is None:
                 continue
-            inv = vtk.vtkMatrix4x4()
-            vtk.vtkMatrix4x4.Invert(axes, inv)
-            out_h = [0.0, 0.0, 0.0, 1.0]
-            inv.MultiplyPoint([wx, wy, wz, 1.0], out_h)
-            out_x, out_y = out_h[0], out_h[1]
+            out_x, out_y = _world_to_reslice_xy(axes, wx, wy, wz)
 
             disk = vtk.vtkRegularPolygonSource()
-            disk.SetNumberOfSides(40)
+            disk.SetNumberOfSides(48)
             disk.SetRadius(r)
-            disk.SetCenter(out_x, out_y, 0.0)
+            disk.SetCenter(out_x, out_y, 0.12)
             disk.GeneratePolygonOff()
             m = vtk.vtkPolyDataMapper()
             m.SetInputConnection(disk.GetOutputPort())
             a = vtk.vtkActor()
             a.SetMapper(m)
-            a.GetProperty().SetColor(1.0, 1.0, 0.0)
-            a.GetProperty().SetLineWidth(2.0)
-            a.GetProperty().SetOpacity(0.9)
+            prop = a.GetProperty()
+            prop.SetColor(1.0, 1.0, 0.0)
+            prop.SetLineWidth(1.8)
+            prop.SetOpacity(0.9)
+            prop.LightingOff()
+            a.PickableOff()
+            d["ref_point_disk_2d"] = disk
             d["ref_point_actor_2d"] = a
             d["renderer"].AddActor(a)
+            d["renderer"].ResetCameraClippingRange()
 
         self._update_ref_point_marker_visibility()
 
     def _update_ref_point_marker_visibility(self):
-        """Show/hide per-MPR ref-point rings based on whether the ref point
-        falls within ±½ voxel of the current slice plane."""
         if self.ref_point_world is None:
             return
-        wx, wy, wz = self.ref_point_world
+        wx, wy, wz = (float(v) for v in self.ref_point_world)
         world = (wx, wy, wz)
         for name in ("Axial", "Coronal", "Sagittal"):
             d = self.views.get(name)
             if d is None or d.get("ref_point_actor_2d") is None:
                 continue
-            axis = d.get("axis", 2)
+            axis = int(d.get("axis", 2))
             plane_origin = d["reslice"].GetResliceAxesOrigin()
-            sp = d["spacing"] if d.get("spacing") else 1.0
-            visible = abs(world[axis] - plane_origin[axis]) <= abs(sp) * 0.5
-            # bool() is required: a centroid anchor gives numpy floats, so the
-            # comparison yields numpy.bool_, which VTK's SetVisibility rejects.
-            d["ref_point_actor_2d"].SetVisibility(bool(visible))
+            sp = float(d["spacing"]) if d.get("spacing") else 1.0
+            visible = bool(abs(world[axis] - float(plane_origin[axis])) <= abs(sp) * 0.5)
+            d["ref_point_actor_2d"].SetVisibility(visible)
+            if visible:
+                d["renderer"].ResetCameraClippingRange()
 
-    # ── Mode-dispatch & param-change handlers ────────────────────────────
+    # ------------------------------------------------------------------
+    # Mode dispatch & parameter handlers
+    # ------------------------------------------------------------------
 
     def _on_normalize_clicked(self):
-        """Normalize button — same work as `_update_ref_point_dose` but it
-        reports what happened instead of failing silently."""
         self._update_ref_point_dose(interactive=True)
 
     def _normalize_failed(self, interactive, reason):
-        """Explain why normalization can't run (button path only)."""
         self._refresh_ref_point_label()
         if interactive:
             QMessageBox.warning(self, "Cannot Normalize", reason)
         return None
 
     def _update_ref_point_dose(self, interactive=False):
-        """Compute the anchor value for the active mode, set scale factor,
-        rebuild dose pipeline.
-
-        ``interactive=True`` (the Normalize button) reports the result in a
-        dialog — a confirmation on success, an explanation on failure.
-        Programmatic callers (dose load, parameter tweaks) stay quiet.
-        """
-        # Treat the controls as the source of truth at the moment Normalize is
-        # clicked.  Combo boxes can be repopulated with signals blocked, and a
-        # stale cached value previously made this action return silently even
-        # though the requested mode and structure were visible in the UI.
         mode_index = self.ref_anchor_combo.currentIndex()
         self.ref_anchor_mode = ("click", "centroid", "dvh_stat")[mode_index]
         selected = self.ref_structure_combo.currentText()
@@ -435,8 +415,6 @@ class NormalizationMixin:
         anchor_value, n_voxels, summary = None, None, ""
         mode = self.ref_anchor_mode
 
-        # Centroid / DVH-stat modes need a structure — fall back to the PTV
-        # chosen in the Contours section so the common case needs no picking.
         if mode in ("centroid", "dvh_stat") and not self.ref_structure_name:
             ptv = getattr(self, "ptv_name", None)
             if ptv and ptv in self.structures:
@@ -453,32 +431,30 @@ class NormalizationMixin:
                 return self._normalize_failed(
                     interactive,
                     "No reference point placed yet.\n\nToggle "
-                    "'Set / Move Ref Point' on and click one of the MPR "
-                    "views, then press Normalize.",
+                    "'Set / Move Ref Point' on and click an MPR view, "
+                    "then press Normalize.",
                 )
             result = self._ref_point_mean_dose()
             if result is None:
                 return self._normalize_failed(
                     interactive,
-                    "The reference point lies outside the dose grid — move "
-                    "it inside the irradiated volume and try again.",
+                    "The reference point lies outside the dose grid.",
                 )
             anchor_value, n_voxels = result
-            summary = f"ROI mean (r={self.ref_point_radius_mm:.1f} mm, n={n_voxels})"
+            summary = f"ROI mean (r={_fmt_radius_mm(self.ref_point_radius_mm)} mm, n={n_voxels})"
 
         elif mode == "centroid":
             if not self.ref_structure_name:
                 return self._normalize_failed(
                     interactive,
-                    "Pick a structure for the centroid anchor (or select a "
-                    "PTV in the Contours section).",
+                    "Pick a structure for the centroid anchor (or select a PTV).",
                 )
             centroid = self._compute_structure_centroid_mm(self.ref_structure_name)
             if centroid is None:
                 return self._normalize_failed(
                     interactive,
-                    f"Could not compute a centroid for "
-                    f"'{self.ref_structure_name}' — the mask looks empty.",
+                    f"Could not compute a centroid for '{self.ref_structure_name}' "
+                    "— the mask is empty.",
                 )
             self.ref_point_world = centroid
             self._compute_ref_point_voxel()
@@ -487,14 +463,12 @@ class NormalizationMixin:
             if result is None:
                 return self._normalize_failed(
                     interactive,
-                    f"'{self.ref_structure_name}' centroid falls outside the "
-                    "dose grid — try a larger ROI radius or another "
-                    "structure.",
+                    f"'{self.ref_structure_name}' centroid falls outside the dose grid.",
                 )
             anchor_value, n_voxels = result
             summary = (
                 f"Centroid of '{self.ref_structure_name}' "
-                f"(r={self.ref_point_radius_mm:.1f} mm, n={n_voxels})"
+                f"(r={_fmt_radius_mm(self.ref_point_radius_mm)} mm, n={n_voxels})"
             )
 
         elif mode == "dvh_stat":
@@ -509,8 +483,7 @@ class NormalizationMixin:
                 return self._normalize_failed(
                     interactive,
                     f"Could not compute {self.ref_dvh_stat} for "
-                    f"'{self.ref_structure_name}' — no overlap with the "
-                    "dose grid.",
+                    f"'{self.ref_structure_name}' — no overlap with the dose grid.",
                 )
             centroid = self._compute_structure_centroid_mm(self.ref_structure_name)
             if centroid is not None:
@@ -521,35 +494,30 @@ class NormalizationMixin:
             )
             if coverage < utils.DOSE_COVERAGE_WARN_THRESHOLD:
                 summary += (
-                    f"\n⚠ only {100.0 * coverage:.1f}% of "
+                    f"\nOnly {100.0 * coverage:.1f}% of "
                     f"'{self.ref_structure_name}' is inside the dose grid"
                 )
 
-        self.ref_point_anchor_value = anchor_value
-        if anchor_value is None or anchor_value <= 0.0:
+        self.ref_point_anchor_value = float(anchor_value) if anchor_value is not None else None
+        if self.ref_point_anchor_value is None or self.ref_point_anchor_value <= 0.0:
             self.ref_dose_scale_factor = 1.0
             self._refresh_ref_point_label(summary=summary, zero=True)
             if interactive:
                 QMessageBox.warning(
                     self, "Cannot Normalize",
                     "The anchor dose is 0 Gy, so no scale factor exists.\n\n"
-                    "Move the anchor into the irradiated volume "
-                    f"({summary}).",
+                    f"Move the anchor into the irradiated volume ({summary}).",
                 )
             return
 
         if self.prescription_dose <= 0.0:
             return self._normalize_failed(
                 interactive,
-                "Prescription dose is 0 Gy — enter the prescription above "
-                "before normalizing.",
+                "Prescription dose is 0 Gy — enter the prescription above first.",
             )
 
         target_dose = self.prescription_dose * (self.ref_target_pct / 100.0)
-        new_scale = target_dose / anchor_value
-        # Fold the normalization into the Dose Scale spinner so the user
-        # sees the actual effective scale and there's a single source of
-        # truth. ref_dose_scale_factor stays at 1.0 (no-op multiplier).
+        new_scale = target_dose / self.ref_point_anchor_value
         self.ref_dose_scale_factor = 1.0
         if hasattr(self, "dose_scale_spin"):
             self.dose_scale_spin.blockSignals(True)
@@ -557,38 +525,47 @@ class NormalizationMixin:
             self.dose_scale_spin.blockSignals(False)
         self._refresh_ref_point_label(summary=summary)
         self._rebuild_dose_vtk()
-        self._setup_dose_overlays()
-        # _setup_dose_overlays recreates the actors with new levels but
-        # doesn't build the contour pipeline — that's per-view.
-        if self._dose_display_mode() in ("iso", "dose_rate_iso"):
-            for view_name in self.isodose_actors:
-                self._update_isodose_overlay(view_name)
-        # 3D dose volume shares _dose_raw but has its own transfer functions —
-        # re-range them so the bottom-right view tracks the new scale live.
-        self._update_dose_3d()
-        self.render_window.Render()
-        # Normalization applied — advance the workflow stepper, refresh the
-        # DVH tab (it reads the scale we just wrote) and hint at the last step.
+        if hasattr(self, "_batch_render"):
+            with self._batch_render():
+                self._setup_dose_overlays()
+                if self._dose_display_mode() in ("iso", "dose_rate_iso"):
+                    for view_name in self.isodose_actors:
+                        self._update_isodose_overlay(view_name)
+                self._update_dose_3d()
+                _render_panel(self)
+        else:
+            self._setup_dose_overlays()
+            if self._dose_display_mode() in ("iso", "dose_rate_iso"):
+                for view_name in self.isodose_actors:
+                    self._update_isodose_overlay(view_name)
+            self._update_dose_3d()
+            _render_panel(self)
+
         if hasattr(self.app, "update_workflow_status"):
             self.app.update_workflow_status()
+        if hasattr(self.app, "home_panel"):
+            self.app.home_panel.refresh_status()
         self._sync_dvh_panel()
         self.app.statusBar().showMessage(
             f"Dose normalized: {summary} — ×{new_scale:.3f} so anchor = "
-            f"{target_dose:.2f} Gy. Open the DVH tab to evaluate the plan."
+            f"{target_dose:.2f} Gy."
         )
         if interactive:
             QMessageBox.information(
                 self, "Dose Normalized",
                 f"{summary}\n\n"
-                f"Anchor (raw):  {anchor_value:.3f} Gy\n"
+                f"Anchor (raw):  {self.ref_point_anchor_value:.6g} Gy\n"
                 f"Target:        {target_dose:.3f} Gy "
                 f"({self.ref_target_pct:.1f} % × {self.prescription_dose:.3f} Gy)\n"
                 f"Scale factor:  ×{new_scale:.4f}\n\n"
-                "The MPR wash, isodose contours, 3D dose view and the DVH "
-                "tab now show the normalized dose.",
+                "MPR wash, isodose contours, 3D dose, and DVH now show the normalized dose.\n"
+                "Relative Rx scaling applied to display/DVH "
+                "(does not replace independent Gy/history beam calibration).",
             )
 
     def _refresh_ref_point_label(self, summary="", zero=False):
+        if self.ref_point_world is None:
+            self._clear_ref_point_markers()
         if not hasattr(self, "ref_point_lbl"):
             return
         head = {"click": "Click", "centroid": "Centroid", "dvh_stat": "DVH"}[
@@ -605,15 +582,13 @@ class NormalizationMixin:
         if zero:
             self.ref_point_lbl.setText(f"{coord}{summary}\nValue: 0 Gy (cannot normalize)")
         else:
-            # The effective scale lives in dose_scale_spin (we fold the
-            # ref-point factor in there so the user can see + tweak it).
             eff_scale = (
-                self.dose_scale_spin.value()
+                float(self.dose_scale_spin.value())
                 if hasattr(self, "dose_scale_spin") else 1.0
             )
             self.ref_point_lbl.setText(
                 f"{coord}{summary}\n"
-                f"Raw {self.ref_point_anchor_value:.6g} Gy → "
+                f"Raw {self.ref_point_anchor_value:.6g} Gy -> "
                 f"{target_dose:.2f} Gy "
                 f"({self.ref_target_pct:.1f}% × Rx, ×{eff_scale:.3f})"
             )
@@ -624,6 +599,8 @@ class NormalizationMixin:
     def _on_ref_point_radius_changed(self, value):
         self.ref_point_radius_mm = float(value)
         self._place_ref_point_marker()
+        if self.ref_point_world is not None:
+            _render_panel(self)
 
     def _on_ref_anchor_mode_changed(self, idx):
         self.ref_anchor_mode = ("click", "centroid", "dvh_stat")[idx]
@@ -639,26 +616,25 @@ class NormalizationMixin:
     def _on_ref_target_changed(self, value):
         self.ref_target_pct = float(value)
 
-    # ── Structure helpers ────────────────────────────────────────────────
+    # ------------------------------------------------------------------
+    # Structure helpers
+    # ------------------------------------------------------------------
 
     def _compute_structure_centroid_mm(self, name):
         """Center-of-mass of the structure mask in world (mm), or None."""
-        from vtkmodules.util.numpy_support import vtk_to_numpy
         s = self.structures.get(name) or {}
         mask_vtk = s.get("vtk_mask")
         if mask_vtk is None:
             return None
-        dims = mask_vtk.GetDimensions()                   # (nx, ny, nz)
+        dims = mask_vtk.GetDimensions()
         spacing = mask_vtk.GetSpacing()
         origin = mask_vtk.GetOrigin()
-        arr = vtk_to_numpy(mask_vtk.GetPointData().GetScalars())
-        arr = arr.reshape((dims[2], dims[1], dims[0]))    # (nz, ny, nx)
+        scalars = mask_vtk.GetPointData().GetScalars()
+        arr = np.asarray(memoryview(scalars)).reshape((dims[2], dims[1], dims[0]))
         idx = np.argwhere(arr > 0)
         if idx.size == 0:
             return None
         cz, cy, cx = idx.mean(axis=0)
-        # Plain Python floats — numpy scalars leak into VTK setters downstream
-        # (e.g. SetVisibility(numpy.bool_) raises a TypeError).
         return (
             float(origin[0] + cx * spacing[0]),
             float(origin[1] + cy * spacing[1]),
@@ -666,25 +642,22 @@ class NormalizationMixin:
         )
 
     def _compute_dvh_stat(self, name, stat):
-        """Resample the structure mask onto the dose grid, mask _dose_raw,
-        return (value_gy, n_voxels, coverage). `stat` ∈ {D5..D99, Mean}.
-
-        Anchoring on a truncated ROI rescales the whole plan off a statistic
-        taken from part of it, so `coverage` comes back with the value."""
+        """Resample structure mask onto dose grid and return (value_gy, n_voxels, coverage)."""
         s = self.structures.get(name) or {}
         mask_vtk = s.get("vtk_mask")
-        if mask_vtk is None or not hasattr(self, "_dose_raw"):
+        if mask_vtk is None or getattr(self, "_dose_raw", None) is None:
             return None, None, None
 
         mask_arr, coverage = utils.resample_mask_to_dose(
-            mask_vtk, self._dose_origin_lps, self._dose_spacing, self._dose_dims)
+            mask_vtk, self._dose_origin_lps, self._dose_spacing, self._dose_dims
+        )
         if not mask_arr.any():
             return None, 0, 0.0
         values = self._dose_raw[mask_arr]
         n = int(values.size)
         if stat == "Mean":
-            return float(values.mean()), n, coverage
+            return float(values.mean()), n, float(coverage)
         if not stat.startswith("D"):
-            return None, n, coverage
-        pct = float(stat[1:])                # D95 → 95
-        return float(np.percentile(values, 100.0 - pct)), n, coverage
+            return None, n, float(coverage)
+        pct = float(stat[1:])
+        return float(np.percentile(values, 100.0 - pct)), n, float(coverage)

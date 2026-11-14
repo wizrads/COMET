@@ -10,21 +10,21 @@ import sys
 
 os.environ["QT_API"] = "pyside6"
 
-# Force QOpenGLWidget base — QWidget has no GL context on macOS.
-import vtkmodules.qt
+import vtkmodules.qt  # noqa: E402
 
 vtkmodules.qt.QVTKRWIBase = "QOpenGLWidget"
 
-from PySide6.QtCore import QTimer, qInstallMessageHandler
-from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QTimer, qInstallMessageHandler  # noqa: E402
+from PySide6.QtGui import QIcon  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from main_window import (
+from main_window import (  # noqa: E402
     MainWindow,
     activate_macos_app,
     install_qt_message_filter,
     qt_message_filter,
 )
+from theme import apply_theme  # noqa: E402
 
 
 def main():
@@ -42,12 +42,11 @@ def main():
 
     app = QApplication(sys.argv)
     app.setApplicationName("FLASH TPS")
-
-    from theme import apply_theme
     apply_theme(app)
 
-    _icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.png")
-    app.setWindowIcon(QIcon(_icon_path))
+    icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.png")
+    if os.path.exists(icon_path):
+        app.setWindowIcon(QIcon(icon_path))
 
     if sys.platform == "darwin":
         activate_macos_app()
