@@ -4812,10 +4812,21 @@ class CTViewerPanel(BasePanel):
     # Lifecycle
     # ------------------------------------------------------------------
 
+    # Redraw on the next event-loop pass, not immediately: the panel gets its
+    # resize/show event *before* the VTK child widget is resized, so rendering
+    # here would draw into the old (e.g. 200x60 hidden-tab) frame and Qt would
+    # stretch that stale frame across the view.
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self._render_soon()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._render_soon()
+
+    def _render_soon(self):
         if hasattr(self, "render_window"):
-            self.render_window.Render()
+            QTimer.singleShot(0, self.render_window.Render)
 
     def cleanup(self):
         """Called by MainWindow.closeEvent — disable widgets, finalize VTK."""

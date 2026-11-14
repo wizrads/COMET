@@ -138,6 +138,9 @@ QTabWidget::pane {{
     border: none;
     border-top: 1px solid {c['border']};
 }}
+QTabWidget::tab-bar {{
+    alignment: center;
+}}
 QTabBar::tab {{
     background: transparent;
     border: none;

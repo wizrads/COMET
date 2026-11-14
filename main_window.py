@@ -87,36 +87,18 @@ def activate_macos_app():
 
 
 class CenteredTabs(QTabWidget):
-    """Native-styled :class:`QTabWidget` with the tab bar centered."""
+    """Native-styled :class:`QTabWidget` with the tab bar centered.
+
+    Centering comes from ``QTabWidget::tab-bar { alignment: center; }`` in
+    theme.py, so Qt keeps it centered through every re-layout (tab switch,
+    relabel, show). Moving the bar by hand got undone by those re-layouts.
+    """
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setDocumentMode(False)
         self.tabBar().setExpanding(False)
         self.tabBar().setUsesScrollButtons(False)
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._center_tab_bar()
-
-    def tabInserted(self, index):
-        super().tabInserted(index)
-        self._center_tab_bar()
-
-    def tabRemoved(self, index):
-        super().tabRemoved(index)
-        self._center_tab_bar()
-
-    def _center_tab_bar(self):
-        bar = self.tabBar()
-        bar.adjustSize()
-        bar_w = bar.sizeHint().width()
-        # Keep the centered bar clear of the corner widget (theme toggle).
-        corner = self.cornerWidget(Qt.TopRightCorner)
-        corner_w = corner.sizeHint().width() if corner is not None else 0
-        avail = max(0, self.width() - corner_w)
-        x = max(0, (avail - bar_w) // 2)
-        bar.move(x, bar.y())
 
 
 # ---------------------------------------------------------------------------
@@ -411,7 +393,6 @@ class MainWindow(QMainWindow):
                 self.tabs.setTabText(idx, label)
                 bar.setTabTextColor(idx, QColor())   # default text color
                 self.tabs.setTabToolTip(idx, hint)
-        self.tabs._center_tab_bar()
 
         # Keep the Home stepper in sync (guard: home may not exist yet).
         home = getattr(self, "home_panel", None)
