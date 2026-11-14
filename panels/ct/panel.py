@@ -162,8 +162,8 @@ class CTViewerPanel(
         # ---- Sidebar ----
         sidebar_inner = QWidget()
         sb = QVBoxLayout(sidebar_inner)
-        sb.setContentsMargins(10, 10, 10, 10)
-        sb.setSpacing(8)
+        sb.setContentsMargins(6, 6, 6, 6)
+        sb.setSpacing(4)
         self._build_loading_section(sb)
         self._build_views_section(sb)
         self._build_structures_section(sb)

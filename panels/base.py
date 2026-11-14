@@ -212,12 +212,15 @@ class BasePanel(QWidget):
     # ── Common UI helpers ────────────────────────────────────────────────
 
     @staticmethod
-    def _collapsible_section(title, parent_layout, expanded=False):
+    def _collapsible_section(title, parent_layout, expanded=False, group=None):
         """Add a uniform card-style collapsible section to parent_layout.
 
         Header (QToolButton, objectName ``sectionHeader``) and body
         (QWidget, objectName ``sectionBody``) are styled by the global
         theme stylesheet so every section looks identical.
+
+        Pass a caller-owned list as ``group`` to make sections sharing it an
+        accordion (opening one closes the others).
 
         Returns ``(body_widget, body_layout)`` so the caller can populate it.
         """
@@ -239,8 +242,8 @@ class BasePanel(QWidget):
         body._section_btn = btn   # lets callers expand/collapse programmatically
         body.setVisible(expanded)
         body_layout = QVBoxLayout(body)
-        body_layout.setContentsMargins(10, 8, 10, 10)
-        body_layout.setSpacing(6)
+        body_layout.setContentsMargins(6, 4, 6, 6)
+        body_layout.setSpacing(4)
         wrap_layout.addWidget(body)
 
         parent_layout.addWidget(wrap)
@@ -248,7 +251,13 @@ class BasePanel(QWidget):
         def _toggle(checked):
             body.setVisible(checked)
             btn.setText(f"{'▼' if checked else '▶'}  {title}")
+            if checked and group is not None:
+                for other in group:
+                    if other is not btn:
+                        other.setChecked(False)
 
+        if group is not None:
+            group.append(btn)
         btn.toggled.connect(_toggle)
         return body, body_layout
 
