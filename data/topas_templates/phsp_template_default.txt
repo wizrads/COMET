@@ -150,5 +150,5 @@ s:Sc/DoseOnCTGrid/IfOutputFileAlreadyExists = "Overwrite"
 b:Sc/DoseOnCTGrid/OutputAfterRun            = "True"
 b:Sc/DoseOnCTGrid/DICOMOutput32BitsPerPixel = "True"
 
-# --- HU → material lookup table (Schneider) ---
+# --- HU-to-material lookup table (Schneider) ---
 includeFile = ../HUtoMaterialSchneider.txt
