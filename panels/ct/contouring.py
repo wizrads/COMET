@@ -134,7 +134,7 @@ class ContouringMixin:
         cn.addWidget(self.contour_status_lbl)
 
     # ------------------------------------------------------------------
-    # Interactive contouring (sidebar section 6)
+    # Interactive contouring (Structures section)
     # ------------------------------------------------------------------
     #
     # Hand-drawn structures are ordinary entries in ``self.structures`` — the

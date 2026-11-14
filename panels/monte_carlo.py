@@ -1112,7 +1112,7 @@ class MonteCarloPanel(BasePanel):
         """Find the simulation's DICOM dose output and offer to load it back
         into the CT viewer, closing the plan → review loop:
 
-            dose wash / isodose in CT tab → set normalization (section 5)
+            dose wash / isodose in CT tab → set normalization (CT Dose section)
             → DVH / DRVH tab for plan evaluation.
         """
         import glob

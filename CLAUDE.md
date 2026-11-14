@@ -38,6 +38,9 @@ python main.py scan.nii.gz             # NIfTI file
 python main.py MousePhantomCT --vtk    # pure VTK fallback (no Qt)
 ```
 
+The `flash_tps` conda env lacks PySide6; use
+`~/miniconda3/bin/python main.py data/MousePhantomCT`.
+
 ## File layout
 
 ```
@@ -51,7 +54,18 @@ panels/
   base.py                BasePanel — _build(), _collapsible_section, _separator,
                          _make_slider, _labeled_slider
   home.py                HomePanel — FLASH TPS landing page
-  ct_viewer.py           CTViewerPanel — VTK 2x2 MPR + 3D + RT overlays + sidebar
+  ct_viewer.py           Shim re-exporting panels/ct/panel.py
+  ct/                    CTViewerPanel, split into mixins by job:
+    panel.py               CTViewerPanel — state, sidebar, VTK layout
+    loading.py             Data section: CT / RTSTRUCT / NIfTI seg / RTDose loaders, export
+    views.py               View section: MPR, 3D, presets, crosshairs; Flip/Rotate
+    interaction.py         Mouse / key handling
+    structures.py          Structures section; Trim Contours
+    contouring.py          Interactive contouring
+    dose.py                Dose section: wash, isodose
+    normalization.py       Dose normalization
+    film.py                RCF Film Overlay
+    background.py          run_off_ui + busy strip for off-thread reads
   collimator.py          CollimatorPanel — placeholder
   monte_carlo.py         MonteCarloPanel — TOPAS run controller + console
   dvh.py                 DVHPanel — DVHs via dicompyler-core +
@@ -106,7 +120,7 @@ change so the home page stays in sync.
 | Sagittal (bottom-left) | (0.0, 0.0, 0.5, 0.5) |
 | 3D Volume (bottom-right) | (0.5, 0.0, 1.0, 0.5) |
 
-Sidebar is on the right, scrollable (`QScrollArea`, 300 px wide).
+Sidebar is on the right, scrollable (`QScrollArea`).
 
 ## Key bindings
 
@@ -129,23 +143,24 @@ Sidebar is on the right, scrollable (`QScrollArea`, 300 px wide).
 
 ## CT sidebar sections
 
-All sections are collapsible (`QToolButton` toggle, `▶`/`▼`).
+Five accordion sections (one open at a time); loading something opens its
+section.
 
-- **View Controls** (collapsible): Window/Level sliders + Reset, Slice
-  index sliders (Axial/Coronal/Sagittal), 3D Surface ISO + opacity sliders,
-  Toggle Rulers
-- **Flip / Rotate** (collapsible): Flip X/Y/Z + Rot X/Y/Z, orientation label
-- **Export**: Save NIfTI, Save DICOM
-- **RT Overlays** (collapsible): Load RTStruct / NIfTI Seg / RTDose,
-  structure list, opacity, fill toggle, dose overlay toggle + opacity,
-  isodose toggle, **Dose Normalization** (see below)
-- **RCF Film Overlay** (collapsible): Load film image, show toggle + opacity,
-  manual registration (pixel size, horizontal/vertical offset, rotation,
-  flip H/V), set/go-to film depth, reset + clear (see below)
+- **Data**: Load CT / RTStruct / NIfTI Seg / RTDose
+- **View**: Window/Level + presets, slice sliders, 3D Surface ISO + opacity,
+  rulers
+- **Structures**: structure list, opacity, fill, contouring
+- **Dose**: dose overlay + opacity, isodose, **Dose Normalization** (below)
+- **More**: independent collapsibles — RCF Film Overlay (see below), Trim
+  Contours, Flip / Rotate, Export (Save NIfTI / DICOM)
+
+CT, RTSTRUCT, NIfTI seg and RTDose reads run off the UI thread
+(`run_off_ui`, `panels/ct/background.py`) with a busy strip above the
+sidebar; NIfTI CT loads synchronously.
 
 ### Dose Normalization (Reference Point)
 
-Three-mode anchor combo at the bottom of the RT Overlays section:
+Three-mode anchor combo at the bottom of the Dose section:
 
 1. **Click point (ROI mean)** — toggle `Set Ref Point`, click an MPR
    view, mean dose in a sphere of `Radius (mm)` (default 2.0) becomes
@@ -211,6 +226,8 @@ Optional NIfTI label names/colors come from a `<stem>.labels.csv` sidecar
 (`LabelValue`, `Name`, `Color_R/G/B`; 0-255 or 0-1 colour scale).
 
 ## CTViewerPanel architecture
+
+See the file layout; method names below live in the matching `panels/ct/` module.
 
 - `_build()` — builds sidebar + VTK widget; initializes state attributes
 - `_load_path(path)` — auto-detects DICOM / NIfTI; sets up MPR views, 3D

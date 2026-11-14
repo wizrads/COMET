@@ -145,7 +145,7 @@ class CTViewerPanel(
         self.dicom_series_path = None
         self.ct_path = None            # DICOM folder *or* NIfTI file (study save)
 
-        # Interactive contouring (section 6). ``contour_volumes`` holds the
+        # Interactive contouring (Structures section). ``contour_volumes`` holds the
         # editable uint8 (nz, ny, nx) mask for each hand-drawn structure; the
         # rendered copy lives in self.structures[name]["vtk_mask"].
         self.contour_volumes = {}
