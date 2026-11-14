@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 from vtkmodules.util.numpy_support import numpy_to_vtk
 
 from panels.base import NoScrollDoubleSpinBox
+from panels.ct.background import busy
 
 
 class FilmMixin:
@@ -34,6 +35,7 @@ class FilmMixin:
         self.rcf_load_btn = QPushButton("Load RCF Image...")
         self.rcf_load_btn.clicked.connect(self._on_load_rcf_image)
         rcf.addWidget(self.rcf_load_btn)
+        self._load_buttons.append(self.rcf_load_btn)
         self.rcf_file_lbl = QLabel("No RCF image loaded")
         self.rcf_file_lbl.setWordWrap(True)
         self.rcf_file_lbl.setStyleSheet("color: #888; font-size: 11px;")
@@ -124,6 +126,8 @@ class FilmMixin:
     # ------------------------------------------------------------------
 
     def _on_load_rcf_image(self):
+        if self.busy:
+            return
         self.vtk_widget.clearFocus()
         self.app.activateWindow()
         if not self.image or "Coronal" not in self.views:
@@ -138,6 +142,7 @@ class FilmMixin:
         if path:
             self._on_load_rcf_image_path(path)
 
+    @busy("Loading film…")
     def _on_load_rcf_image_path(self, path):
         """Path-based loader — used by the dialog above and by study restore."""
         if not self.image or "Coronal" not in self.views:
@@ -179,6 +184,7 @@ class FilmMixin:
 
         self._reset_rcf_registration(auto_fit=True)
         self._update_rcf_visibility()
+        self.open_section("more")
         self.render_window.Render()
         self.app.statusBar().showMessage(
             f"RCF film loaded: {width} × {height} px — register it in Coronal view."

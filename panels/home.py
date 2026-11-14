@@ -127,6 +127,7 @@ class HomePanel(BasePanel):
 
         actions = QHBoxLayout()
         actions.setSpacing(8)
+        self._action_btns = []
         for text, slot in (
             ("Save Study…",  self._save_study),
             ("Open Study…",  self._open_study),
@@ -139,7 +140,12 @@ class HomePanel(BasePanel):
                 b.setObjectName("primaryButton")
             b.clicked.connect(slot)
             actions.addWidget(b, 1)
+            self._action_btns.append(b)
         root.addLayout(actions)
+        # No second load while one runs: grey out recents + actions.
+        self.app.ct_panel.busy_changed.connect(
+            lambda busy: [w.setEnabled(not busy)
+                          for w in [recent_box, *self._action_btns]])
 
         self.refresh_status()
 
@@ -298,6 +304,7 @@ class HomePanel(BasePanel):
             self.app.ct_panel._load_path(path)
 
     def _load_dose(self):
+        self.app.navigate_to("ct")   # so the busy strip is in view
         self.app.ct_panel._on_load_rtdose()
 
     def _load_rtstruct(self):
@@ -310,5 +317,5 @@ class HomePanel(BasePanel):
         )
         if path:
             self.app.recents.add("rtstruct", path)
-            self.app.ct_panel._on_load_rtstruct_path(path)
             self.app.navigate_to("ct")
+            self.app.ct_panel._on_load_rtstruct_path(path)

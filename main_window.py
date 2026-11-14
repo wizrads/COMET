@@ -244,6 +244,11 @@ class MainWindow(QMainWindow):
         act.setShortcut(QKeySequence("Ctrl+Q"))
         act.triggered.connect(self.close)
         file_menu.addAction(act)
+        self._load_actions = [a for a in file_menu.actions() if a.text() in (
+            "Open CT…", "Load NIfTI Seg…", "Load RTStruct…", "Load RTDose…",
+            "Open Study…")]
+        ct.busy_changed.connect(
+            lambda busy: [a.setEnabled(not busy) for a in self._load_actions])
 
         view_menu = mb.addMenu("View")
         for key, name in PRESET_KEYS.items():
@@ -506,6 +511,9 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def closeEvent(self, event):
+        if self.ct_panel.busy:   # a load's worker thread is still running
+            event.ignore()
+            return
         try:
             self.ct_panel.cleanup()
         except Exception:

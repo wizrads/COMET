@@ -6,11 +6,13 @@ redraws on resize/show.
 """
 
 import vtk
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
+    QApplication,
     QLabel,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -74,6 +76,7 @@ class CTViewerPanel(
     BasePanel,
 ):
     title = "CT"
+    busy_changed = Signal(bool)
 
     def _build(self):
         # ---- State ----
@@ -166,6 +169,7 @@ class CTViewerPanel(
         sb.setSpacing(4)
         # Five accordion sections; loaders open the one for what they loaded.
         self._restoring = False   # session restore opens one section at the end
+        self.busy = False         # a load is running (see _set_busy)
         self.sections, lay, group = {}, {}, []
         for key in ("data", "view", "structures", "dose", "more"):
             self.sections[key], lay[key] = self._collapsible_section(
@@ -339,14 +343,50 @@ class CTViewerPanel(
         scroll.setMinimumWidth(220)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
+        # Busy strip above the scroll area, so it never scrolls away.
+        sidebar = QWidget()
+        side = QVBoxLayout(sidebar)
+        side.setContentsMargins(0, 0, 0, 0)
+        side.setSpacing(0)
+        self._busy_strip = QWidget()
+        strip = QVBoxLayout(self._busy_strip)
+        strip.setContentsMargins(6, 4, 6, 4)
+        self._busy_label = QLabel()
+        bar = QProgressBar()
+        bar.setRange(0, 0)          # indeterminate
+        bar.setMaximumHeight(6)
+        bar.setTextVisible(False)
+        strip.addWidget(self._busy_label)
+        strip.addWidget(bar)
+        self._busy_strip.hide()
+        side.addWidget(self._busy_strip)
+        side.addWidget(scroll, 1)
+
         # ── Splitter lets the user drag to give more space to the sidebar.
         # The width is shared with every other tab (see panels/base.py).
-        self._main_splitter = self._make_sidebar_splitter(outer_vtk, scroll)
+        self._main_splitter = self._make_sidebar_splitter(outer_vtk, sidebar)
         main_layout.addWidget(self._main_splitter)
 
         self.app.statusBar().showMessage(
             "Ready — click 'Open DICOM / NIfTI...' to load data"
         )
+
+    def _set_busy(self, text):
+        """Show the busy strip with ``text``, or hide it for None, and
+        disable everything that could start a second load meanwhile."""
+        if bool(text) != self.busy:
+            self.busy = bool(text)
+            if self.busy:
+                QApplication.setOverrideCursor(Qt.WaitCursor)
+            else:
+                QApplication.restoreOverrideCursor()
+            for b in self._load_buttons:
+                b.setEnabled(not self.busy)
+            self.busy_changed.emit(self.busy)
+        self._busy_strip.setVisible(self.busy)
+        if text:
+            self._busy_label.setText(text)
+            self.app.statusBar().showMessage(text)
 
     def open_section(self, key):
         if not self._restoring:

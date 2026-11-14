@@ -1156,6 +1156,7 @@ class MonteCarloPanel(BasePanel):
             return
 
         ct = self.app.ct_panel
+        self.app.navigate_to("ct")   # so the busy strip is in view
         # _on_load_rtdose_path also pushes the dose into the DVH tab and
         # re-runs tab readiness, so DVH is computed and green from here on.
         try:
@@ -1176,7 +1177,6 @@ class MonteCarloPanel(BasePanel):
             pass
         ct.open_section("dose")
 
-        self.app.navigate_to("ct")
         if hasattr(self.app, "home_panel"):
             self.app.home_panel.refresh_status()
         self.app.statusBar().showMessage(

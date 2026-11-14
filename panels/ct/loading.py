@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 import utils
+from panels.ct.background import busy, run_off_ui
 
 
 def _nifti_label_metadata(path):
@@ -63,6 +64,14 @@ def _nifti_label_metadata(path):
     return metadata, sidecar
 
 
+def _read_rtdose(path):
+    """Worker-thread read: parse the file and decode its pixels (cached on ds)."""
+    import pydicom
+    ds = pydicom.dcmread(path)
+    ds.pixel_array
+    return ds
+
+
 class LoadingMixin:
     def _build_loading_section(self, ld):
         btn_load = QPushButton("Open CT  (DICOM / NIfTI)…")
@@ -79,6 +88,7 @@ class LoadingMixin:
         btn_rtdose = QPushButton("Load RTDose (.dcm)")
         btn_rtdose.clicked.connect(self._on_load_rtdose)
         ld.addWidget(btn_rtdose)
+        self._load_buttons = [btn_load, btn_rtstruct, btn_nifti_seg, btn_rtdose]
 
         self.info_label = QLabel("No data loaded.")
         self.info_label.setWordWrap(True)
@@ -99,6 +109,8 @@ class LoadingMixin:
     # ------------------------------------------------------------------
 
     def _on_load(self):
+        if self.busy:
+            return
         self.vtk_widget.clearFocus()
         self.app.activateWindow()
 
@@ -121,7 +133,26 @@ class LoadingMixin:
             if path:
                 self._load_path(path)
 
+    @busy("Loading CT…")
     def _load_path(self, path):
+        # Read first, so a failed read leaves the current scene untouched.
+        reader = None
+        if os.path.isdir(path):
+            arr, spacing, origin, F, G, N = run_off_ui(utils.read_dicom_arrays, path)
+            image = utils.arrays_to_vtk(arr, spacing, origin)
+        elif path.endswith((".nii", ".nii.gz")):
+            # NIfTI CT keeps vtkNIFTIImageReader (raw voxel order, origin 0),
+            # which is VTK, so it stays on the UI thread.
+            reader = vtk.vtkNIFTIImageReader()
+            reader.SetFileName(path)
+            reader.Update()
+            image = vtk.vtkImageData()
+            image.DeepCopy(reader.GetOutput())
+            F, G, N = utils.extract_orientation(reader)
+        else:
+            QMessageBox.critical(self, "Error", f"Unsupported: {path}")
+            return
+
         self._clear_rt_overlays()
         for plane in self.slice_planes.values():
             plane.SetEnabled(False)
@@ -132,24 +163,9 @@ class LoadingMixin:
         self.views.clear()
 
         self.ct_path = path        # remembered for study save (DICOM or NIfTI)
-        if os.path.isdir(path):
-            self.dicom_series_path = path
-            self.image, self.F, self.G, self.N = utils.read_dicom_to_vtk(path)
-            self.reader = None
-        elif path.endswith((".nii", ".nii.gz")):
-            # NIfTI CT — no DICOM folder backing it (clear any stale one).
-            self.dicom_series_path = None
-            reader = vtk.vtkNIFTIImageReader()
-            reader.SetFileName(path)
-            reader.Update()
-            self.reader = reader
-            raw = reader.GetOutput()
-            self.image = vtk.vtkImageData()
-            self.image.DeepCopy(raw)
-            self.F, self.G, self.N = utils.extract_orientation(reader)
-        else:
-            QMessageBox.critical(self, "Error", f"Unsupported: {path}")
-            return
+        # A NIfTI CT has no DICOM folder backing it (clear any stale one).
+        self.dicom_series_path = path if reader is None else None
+        self.image, self.reader, self.F, self.G, self.N = image, reader, F, G, N
 
         dims = self.image.GetDimensions()
         spacing = self.image.GetSpacing()
@@ -328,6 +344,8 @@ class LoadingMixin:
         self._refresh_ref_point_label()
 
     def _on_load_rtstruct(self):
+        if self.busy:
+            return
         self.vtk_widget.clearFocus()
         self.app.activateWindow()
         if not self.image:
@@ -340,6 +358,7 @@ class LoadingMixin:
             self.app.recents.add("rtstruct", path)
             self._on_load_rtstruct_path(path)
 
+    @busy("Loading structures…")
     def _on_load_rtstruct_path(self, path, rt_utils=None):
         if not self.dicom_series_path:
             QMessageBox.warning(
@@ -347,75 +366,74 @@ class LoadingMixin:
                 "RTStruct loading requires the CT to be loaded from a DICOM directory.",
             )
             return
-        try:
+        def read():   # worker thread: rt-utils / pydicom only
             from rt_utils import RTStructBuilder
             rtstruct = RTStructBuilder.create_from(
-                dicom_series_path=self.dicom_series_path,
-                rt_struct_path=path,
+                dicom_series_path=self.dicom_series_path, rt_struct_path=path,
             )
+            # rt-utils allocates each OpenCV mask as (Columns, Rows), although
+            # OpenCV interprets a 2D array as (Rows, Columns). Square clinical
+            # images hide the bug; this mouse CT is non-square (191 x 164), so
+            # the contours otherwise rasterize on a swapped/clipped canvas.
+            # Temporarily exchange only these metadata values so rt-utils
+            # allocates the correct (Rows, Columns) canvas, then restore them.
+            series_dimensions = []
+            for series_slice in getattr(rtstruct, "series_data", []):
+                rows = int(series_slice.Rows)
+                columns = int(series_slice.Columns)
+                series_dimensions.append((series_slice, rows, columns))
+                if rows != columns:
+                    series_slice.Rows = columns
+                    series_slice.Columns = rows
+            masks = {}
+            try:
+                for name in rtstruct.get_roi_names():
+                    try:
+                        masks[name] = rtstruct.get_roi_mask_by_name(name)
+                    except Exception:
+                        masks[name] = None
+            finally:
+                for series_slice, rows, columns in series_dimensions:
+                    series_slice.Rows = rows
+                    series_slice.Columns = columns
+            # The parsed Dataset and a name→ROINumber map feed the DVH panel.
+            try:
+                import pydicom
+                ds = pydicom.dcmread(path)
+            except Exception:
+                ds = None
+            return rtstruct.series_data, masks, self._rtstruct_roi_colors(path), ds
+
+        try:
+            series_data, masks, roi_colors, self._rtstruct_ds = run_off_ui(read)
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Could not load RTStruct:\n{e}")
             return
 
-        names = rtstruct.get_roi_names()
-        roi_colors = self._rtstruct_roi_colors(path)
-        # Retain the parsed RTSTRUCT Dataset and a name→ROINumber map for
-        # dicompyler-core (DVH panel uses these to compute contour-based DVHs).
-        try:
-            import pydicom
-            self._rtstruct_ds = pydicom.dcmread(path)
-            name_to_roi = {
-                getattr(it, "ROIName", f"ROI_{it.ROINumber}"): int(it.ROINumber)
-                for it in getattr(self._rtstruct_ds, "StructureSetROISequence", [])
-            }
-        except Exception:
-            self._rtstruct_ds = None
-            name_to_roi = {}
+        name_to_roi = {
+            getattr(it, "ROIName", f"ROI_{it.ROINumber}"): int(it.ROINumber)
+            for it in getattr(self._rtstruct_ds, "StructureSetROISequence", [])
+        }
         opacity = self.struct_opacity_slider.value() / 100.0
         new_structures = {}
-        # rt-utils allocates each OpenCV mask as (Columns, Rows), although
-        # OpenCV interprets a 2D array as (Rows, Columns). Square clinical
-        # images hide the bug; this mouse CT is non-square (191 x 164), so the
-        # contours otherwise rasterize on a swapped/clipped canvas. Temporarily
-        # exchange only these metadata values so rt-utils allocates the correct
-        # (Rows, Columns) canvas, then restore the DICOM datasets immediately.
-        series_dimensions = []
-        for series_slice in getattr(rtstruct, "series_data", []):
-            rows = int(series_slice.Rows)
-            columns = int(series_slice.Columns)
-            series_dimensions.append((series_slice, rows, columns))
-            if rows != columns:
-                series_slice.Rows = columns
-                series_slice.Columns = rows
-        series_data = rtstruct.series_data
-        skipped = []
-        try:
-            for i, name in enumerate(names):
-                try:
-                    mask = rtstruct.get_roi_mask_by_name(name)
-                except Exception:
-                    skipped.append(name)
-                    continue
-                if not mask.any():
-                    continue
-                color = roi_colors.get(name) or self._auto_color(i, len(names))
-                mask_vtk = self._build_mask_vtk_image_from_rtutils(mask, series_data)
-                if mask_vtk is None:
-                    skipped.append(name)
-                    continue
-                actor_3d = self._make_mask_3d_actor(mask_vtk, color, opacity)
-                self.ren_3d.AddActor(actor_3d)
-                overlays = self._make_mask_2d_overlays(mask_vtk, color, opacity)
-                new_structures[name] = {
-                    "color": color, "vtk_mask": mask_vtk,
-                    "actor_3d": actor_3d, "overlays": overlays, "visible": True,
-                    "roi_number": name_to_roi.get(name),
-                    "_orig_mask_origin": list(mask_vtk.GetOrigin()),
-                }
-        finally:
-            for series_slice, rows, columns in series_dimensions:
-                series_slice.Rows = rows
-                series_slice.Columns = columns
+        skipped = [name for name, mask in masks.items() if mask is None]
+        for i, (name, mask) in enumerate(masks.items()):
+            if mask is None or not mask.any():
+                continue
+            color = roi_colors.get(name) or self._auto_color(i, len(masks))
+            mask_vtk = self._build_mask_vtk_image_from_rtutils(mask, series_data)
+            if mask_vtk is None:
+                skipped.append(name)
+                continue
+            actor_3d = self._make_mask_3d_actor(mask_vtk, color, opacity)
+            self.ren_3d.AddActor(actor_3d)
+            overlays = self._make_mask_2d_overlays(mask_vtk, color, opacity)
+            new_structures[name] = {
+                "color": color, "vtk_mask": mask_vtk,
+                "actor_3d": actor_3d, "overlays": overlays, "visible": True,
+                "roi_number": name_to_roi.get(name),
+                "_orig_mask_origin": list(mask_vtk.GetOrigin()),
+            }
 
         if not new_structures:
             QMessageBox.information(self, "RTStruct", "No non-empty structures found.")
@@ -453,6 +471,8 @@ class LoadingMixin:
         return colorsys.hsv_to_rgb(i / max(n, 1), 0.85, 0.95)
 
     def _on_load_nifti_seg(self):
+        if self.busy:
+            return
         self.vtk_widget.clearFocus()
         self.app.activateWindow()
         if not self.image:
@@ -466,25 +486,21 @@ class LoadingMixin:
             self.app.recents.add("rtstruct", path)
             self._on_load_nifti_seg_path(path)
 
+    @busy("Loading segmentation…")
     def _on_load_nifti_seg_path(self, path):
         try:
-            seg_img, _F, _G, _N = utils.read_nifti_to_vtk(path)
+            arr, spacing, origin, _F, _G, _N = run_off_ui(utils.read_nifti_arrays, path)
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Could not read NIfTI:\n{e}")
             return
 
-        from vtkmodules.util.numpy_support import vtk_to_numpy
-        dims = seg_img.GetDimensions()
-        raw = vtk_to_numpy(seg_img.GetPointData().GetScalars())
-        arr = raw.reshape(dims[2], dims[1], dims[0])
+        dims = (arr.shape[2], arr.shape[1], arr.shape[0])
         labels = [int(v) for v in np.unique(arr) if v != 0]
         if not labels:
             QMessageBox.information(self, "NIfTI Seg", "No non-zero labels found.")
             return
         label_metadata, label_sidecar = _nifti_label_metadata(path)
 
-        spacing = seg_img.GetSpacing()
-        origin = seg_img.GetOrigin()
         base = os.path.basename(path).replace(".nii.gz", "").replace(".nii", "")
         opacity = self.struct_opacity_slider.value() / 100.0
 
@@ -527,6 +543,8 @@ class LoadingMixin:
         )
 
     def _on_load_rtdose(self):
+        if self.busy:
+            return
         self.vtk_widget.clearFocus()
         self.app.activateWindow()
         path, _ = QFileDialog.getOpenFileName(
@@ -540,10 +558,10 @@ class LoadingMixin:
         self.app.recents.add("dose", path)
         self._on_load_rtdose_path(path)
 
+    @busy("Loading dose…")
     def _on_load_rtdose_path(self, path):
         try:
-            import pydicom
-            ds = pydicom.dcmread(path)
+            ds = run_off_ui(_read_rtdose, path)
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Could not read file:\n{e}")
             return

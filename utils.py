@@ -95,21 +95,19 @@ def make_ruler_axis(color=(0.5, 1.0, 0.5)):
 # Volume load (SimpleITK-backed) — canonical LPS for DICOM, NIfTI, masks
 # ---------------------------------------------------------------------------
 
-def _sitk_to_vtk_image(sitk_img):
-    """Convert a SimpleITK image (assumed LPS-canonical) to vtkImageData.
+def arrays_to_vtk(arr, spacing, origin):
+    """Wrap a (z, y, x) array as vtkImageData.
 
     sitk arrays are (z, y, x) C-contiguous, which matches vtkImageData's
     scalar indexing (i + j*nx + k*nx*ny), so a plain ravel is the right
     pixel buffer.
     """
-    import SimpleITK as sitk
     from vtk.util import numpy_support
 
-    arr = sitk.GetArrayFromImage(sitk_img)
     vtk_img = vtk.vtkImageData()
     vtk_img.SetDimensions(arr.shape[2], arr.shape[1], arr.shape[0])
-    vtk_img.SetSpacing(*sitk_img.GetSpacing())
-    vtk_img.SetOrigin(*sitk_img.GetOrigin())
+    vtk_img.SetSpacing(*spacing)
+    vtk_img.SetOrigin(*origin)
     flat = np.ascontiguousarray(arr).ravel()
     vtk_arr = numpy_support.numpy_to_vtk(
         flat,
@@ -120,18 +118,23 @@ def _sitk_to_vtk_image(sitk_img):
     return vtk_img
 
 
-def _sitk_lps_fgn(sitk_img):
-    """Extract (F, G, N) LPS direction columns from a sitk image already in LPS."""
+def _sitk_arrays(sitk_img):
+    """(arr, spacing, origin, F, G, N) of a sitk image already in LPS; F, G, N
+    are the LPS direction columns. No VTK, so safe off the UI thread."""
+    import SimpleITK as sitk
+
     d = sitk_img.GetDirection()
-    return [d[0], d[3], d[6]], [d[1], d[4], d[7]], [d[2], d[5], d[8]]
+    return (sitk.GetArrayFromImage(sitk_img), sitk_img.GetSpacing(),
+            sitk_img.GetOrigin(), [d[0], d[3], d[6]], [d[1], d[4], d[7]],
+            [d[2], d[5], d[8]])
 
 
-def read_dicom_to_vtk(path):
-    """Read a DICOM series, return (vtkImageData, F, G, N) in canonical LPS.
+def read_dicom_arrays(path):
+    """Read a DICOM series in canonical LPS: (arr, spacing, origin, F, G, N).
 
     Uses SimpleITK's ImageSeriesReader (sorts by IPP-along-normal per the
     SITK docs) and reorients to LPS, so F, G, N are columns of the LPS
-    direction matrix and voxel(0,0,0) sits at GetOrigin() in patient
+    direction matrix and voxel(0,0,0) sits at the origin in patient
     coordinates. Pixel values are in HU (rescale already applied by sitk).
     """
     import SimpleITK as sitk
@@ -139,22 +142,32 @@ def read_dicom_to_vtk(path):
     files = list(sitk.ImageSeriesReader.GetGDCMSeriesFileNames(str(path)))
     if not files:
         raise FileNotFoundError(f"No DICOM series found in {path}")
-    img = sitk.DICOMOrient(sitk.ReadImage(files), "LPS")
-    return _sitk_to_vtk_image(img), *_sitk_lps_fgn(img)
+    return _sitk_arrays(sitk.DICOMOrient(sitk.ReadImage(files), "LPS"))
 
 
-def read_nifti_to_vtk(path):
-    """Read a NIfTI file, return (vtkImageData, F, G, N) in canonical LPS.
+def read_nifti_arrays(path):
+    """Read a NIfTI file in canonical LPS: (arr, spacing, origin, F, G, N).
 
-    Symmetric with read_dicom_to_vtk so segmentation masks and CT/dose
+    Symmetric with read_dicom_arrays so segmentation masks and CT/dose
     NIfTIs sit in the same LPS frame as the DICOM-loaded CT.
     vtkNIFTIImageReader leaves origin at (0,0,0) and skips reorientation;
     sitk handles both correctly.
     """
     import SimpleITK as sitk
 
-    img = sitk.DICOMOrient(sitk.ReadImage(str(path)), "LPS")
-    return _sitk_to_vtk_image(img), *_sitk_lps_fgn(img)
+    return _sitk_arrays(sitk.DICOMOrient(sitk.ReadImage(str(path)), "LPS"))
+
+
+def read_dicom_to_vtk(path):
+    """read_dicom_arrays as (vtkImageData, F, G, N)."""
+    arr, spacing, origin, F, G, N = read_dicom_arrays(path)
+    return arrays_to_vtk(arr, spacing, origin), F, G, N
+
+
+def read_nifti_to_vtk(path):
+    """read_nifti_arrays as (vtkImageData, F, G, N)."""
+    arr, spacing, origin, F, G, N = read_nifti_arrays(path)
+    return arrays_to_vtk(arr, spacing, origin), F, G, N
 
 
 # ---------------------------------------------------------------------------
