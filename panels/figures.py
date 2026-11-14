@@ -341,6 +341,20 @@ def _build_dvh_figure(
         if not mask.any():
             continue
         color = legible_color(curve.get("color"), light_bg=True)
+        if curve.get("y_lo") is not None and curve.get("y_hi") is not None:
+            y_lo = np.asarray(curve["y_lo"], dtype=float)[mask]
+            y_hi = np.asarray(curve["y_hi"], dtype=float)[mask]
+            ax_dvh.fill_between(
+                xs[mask],
+                y_lo,
+                y_hi,
+                color=color,
+                alpha=0.18,
+                linewidth=0,
+                zorder=2,
+                label="_nolegend_",
+            )
+            max_y = max(max_y, float(y_hi.max()))
         ax_dvh.plot(
             xs[mask],
             ys[mask],
@@ -348,6 +362,7 @@ def _build_dvh_figure(
             linewidth=2.1,
             solid_capstyle="round",
             solid_joinstyle="round",
+            zorder=3,
             label=curve["name"],
         )
         max_x = max(max_x, float(xs[mask].max()))
@@ -375,12 +390,18 @@ def _build_dvh_figure(
         ax_dvh.legend(loc="upper right", frameon=False, borderaxespad=0.3, labelspacing=0.38)
     ax_dvh.set_title(title or "Cumulative DVH", pad=8)
 
+    has_unc = any(
+        "voxel_mean_sigma_gy" in d or "mean_sigma_gy" in d for d in dvhs.values()
+    )
     col_labels = [
         "Structure", "Volume (cm³)", "Mean (Gy)",
         "Max (Gy)", "D95 (Gy)", "D50 (Gy)", "D5 (Gy)",
     ]
-    rows = [
-        [
+    if has_unc:
+        col_labels.append("MC ±1σ (Gy)")
+    rows = []
+    for name, d in dvhs.items():
+        row = [
             name,
             format_volume_cc(d["volume_cc"]),
             format_dose_stat(d["mean"], 2),
@@ -389,8 +410,10 @@ def _build_dvh_figure(
             format_dose_stat(d["D50"], 2),
             format_dose_stat(d["D5"], 2),
         ]
-        for name, d in dvhs.items()
-    ]
+        if has_unc:
+            sig = d.get("voxel_mean_sigma_gy", d.get("mean_sigma_gy"))
+            row.append(f"±{format_dose_stat(sig, 2)}" if sig is not None else "—")
+        rows.append(row)
     _make_stats_table(ax_tbl, col_labels, rows)
     return fig
 
@@ -411,6 +434,19 @@ def _build_drvh_figure(drvhs, drvh_plot_data, uhdr_threshold=40.0, title=""):
         name = curve["name"]
         d = drvhs.get(name, {})
         uhdr_pct = d.get("v_uhdr_pct", 0.0)
+        if curve.get("y_lo") is not None and curve.get("y_hi") is not None:
+            y_lo = np.asarray(curve["y_lo"], dtype=float)
+            y_hi = np.asarray(curve["y_hi"], dtype=float)
+            ax_dr.fill_between(
+                xs,
+                y_lo,
+                y_hi,
+                color=color,
+                alpha=0.18,
+                linewidth=0,
+                zorder=2,
+                label="_nolegend_",
+            )
         ax_dr.plot(
             xs,
             ys,
@@ -418,6 +454,7 @@ def _build_drvh_figure(drvhs, drvh_plot_data, uhdr_threshold=40.0, title=""):
             linewidth=2.1,
             solid_capstyle="round",
             solid_joinstyle="round",
+            zorder=3,
             label=f"{name} ({uhdr_pct:.0f}% ≥ UHDR)",
         )
         max_x = max(max_x, float(xs.max()))
@@ -459,12 +496,18 @@ def _build_drvh_figure(drvhs, drvh_plot_data, uhdr_threshold=40.0, title=""):
     hdr = f"Dose-Rate Volume Histogram (UHDR ≥ {uhdr_threshold:g} Gy/s)"
     ax_dr.set_title((f"{title} · " if title else "") + hdr, pad=8)
 
+    has_unc = any(
+        "voxel_mean_mdr_sigma" in d or "mean_mdr_sigma" in d for d in drvhs.values()
+    )
     col_labels = [
         "Structure", "Volume (cm³)", "Mean (Gy/s)", "Max (Gy/s)",
         "DR95 (Gy/s)", "DR50 (Gy/s)", "DR5 (Gy/s)", "UHDR (%)",
     ]
-    rows = [
-        [
+    if has_unc:
+        col_labels.append("MC ±1σ (Gy/s)")
+    rows = []
+    for name, d in drvhs.items():
+        row = [
             name,
             format_volume_cc(d["volume_cc"]),
             format_dose_stat(d["mean_mdr"], 2),
@@ -474,9 +517,65 @@ def _build_drvh_figure(drvhs, drvh_plot_data, uhdr_threshold=40.0, title=""):
             format_dose_stat(d["MDR5"], 2),
             f"{d['v_uhdr_pct']:.1f}",
         ]
-        for name, d in drvhs.items()
-    ]
+        if has_unc:
+            sig = d.get("voxel_mean_mdr_sigma", d.get("mean_mdr_sigma"))
+            row.append(f"±{format_dose_stat(sig, 2)}" if sig is not None else "—")
+        rows.append(row)
     _make_stats_table(ax_tbl, col_labels, rows)
+    return fig
+
+
+def build_mc_records_figure(
+    mc_records: dict,
+    *,
+    title: str = "",
+    extra_rows: list[tuple[str, str]] | None = None,
+    figsize: tuple[float, float] = (10.0, 6.2),
+):
+    """Render a white-canvas AAPM TG-268 RECORDS simulation summary page."""
+    from panels.uncertainty import format_records_summary_rows
+
+    rec_rows = format_records_summary_rows(mc_records)
+    rows = [list(r) for r in (extra_rows or [])] + [list(r) for r in rec_rows]
+    if not rows:
+        return None
+
+    fig = plt.figure(figsize=figsize)
+    ax = fig.add_subplot(111)
+    ax.axis("off")
+
+    hdr = "Monte Carlo Simulation Parameters (AAPM TG-268 RECORDS)"
+    ax.set_title(
+        (f"{title} · " if title else "") + hdr,
+        fontsize=12.5,
+        fontweight="bold",
+        color="#111827",
+        pad=14,
+    )
+
+    row_colors = [
+        ["#f8fafc" if i % 2 == 0 else "#ffffff", "#f8fafc" if i % 2 == 0 else "#ffffff"]
+        for i in range(len(rows))
+    ]
+    tbl = ax.table(
+        cellText=rows,
+        colLabels=["Simulation Parameter", "Reported Value"],
+        colWidths=[0.32, 0.68],
+        cellLoc="left",
+        loc="upper center",
+        cellColours=row_colors,
+    )
+    tbl.auto_set_font_size(False)
+    tbl.set_fontsize(9.0)
+    tbl.scale(1.0, 1.55)
+    for (r, _col), cell in tbl.get_celld().items():
+        cell.set_edgecolor("#dce2ec")
+        cell.set_linewidth(0.5)
+        if r == 0:
+            cell.set_text_props(fontweight="bold", color="#111827", ha="left")
+            cell.set_facecolor("#eef2f7")
+        else:
+            cell.set_text_props(fontweight="normal", color="#1f2937", ha="left")
     return fig
 
 
@@ -490,8 +589,9 @@ def export_dvh_pdf(
     title: str = "",
     xlabel: str = "Dose (Gy)",
     ylabel: str = "Volume (%)",
+    mc_records: dict | None = None,
 ) -> None:
-    """Write a publication-ready multi-page PDF of DVH and optional DRVH views."""
+    """Write a publication-ready multi-page PDF of DVH, optional DRVH, and TG-268 RECORDS."""
     if not dvhs or not plot_data:
         raise ValueError("No DVH data to export.")
 
@@ -512,3 +612,9 @@ def export_dvh_pdf(
                 )
                 pdf.savefig(fig2, bbox_inches="tight", pad_inches=0.06)
                 plt.close(fig2)
+
+            if mc_records:
+                fig3 = build_mc_records_figure(mc_records, title=title)
+                if fig3 is not None:
+                    pdf.savefig(fig3, bbox_inches="tight", pad_inches=0.08)
+                    plt.close(fig3)

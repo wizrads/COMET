@@ -19,6 +19,11 @@ from PySide6.QtWidgets import (
 import utils
 from panels.ct.background import busy, run_off_ui
 from panels.figures import format_dose_stat
+from panels.uncertainty import (
+    infield_uncertainty_summary,
+    load_companion_uncertainty,
+    refresh_ct_uncertainty_ui,
+)
 
 
 def _nifti_label_metadata(path):
@@ -179,6 +184,7 @@ def _read_rtdose(path):
 
     offsets = [float(v) for v in ds.GridFrameOffsetVector]
     spacing_z = (offsets[-1] - offsets[0]) / max(len(offsets) - 1, 1)
+    companion = load_companion_uncertainty(path, dose_raw.shape)
 
     return {
         "ds": ds,
@@ -187,6 +193,7 @@ def _read_rtdose(path):
         "dose_dims": (n_cols, n_rows, n_frames),
         "dose_spacing": (row_spacing, col_spacing, abs(spacing_z)),
         "dose_origin_lps": dose_origin,
+        **companion,
     }
 
 
@@ -478,6 +485,7 @@ class LoadingMixin:
 
         self.rtstruct_path = None
         self._rtdose_path = None
+        self._rtdose_unc_path = None
         self._nifti_seg_path = None
 
         for view_name, actor in self.dose_actors.items():
@@ -502,11 +510,15 @@ class LoadingMixin:
         self._max_dose = 1.0
         self._dose_ds = None
         self._dose_raw = None
+        self._dose_unc_raw = None
+        self._mc_records = None
+        self._mc_records_path = None
         self._dose_iop = None
         self._dose_dims = None
         self._dose_spacing = None
         self._dose_origin_lps = None
         self._rtstruct_ds = None
+        refresh_ct_uncertainty_ui(self)
 
         if hasattr(self, "struct_list"):
             self.struct_list.blockSignals(True)
@@ -744,6 +756,10 @@ class LoadingMixin:
 
         self._dose_ds = parsed["ds"]
         self._dose_raw = parsed["dose_raw"]
+        self._dose_unc_raw = parsed.get("dose_unc_raw")
+        self._rtdose_unc_path = parsed.get("rtdose_unc_path")
+        self._mc_records = parsed.get("mc_records")
+        self._mc_records_path = parsed.get("mc_records_path")
         self._dose_iop = parsed["dose_iop"]
         self._dose_dims = parsed["dose_dims"]
         self._dose_spacing = parsed["dose_spacing"]
@@ -770,6 +786,7 @@ class LoadingMixin:
                     print(f"Ref-point re-anchor skipped: {exc}", file=sys.stderr)
                     self.ref_point_anchor_value = None
                     self.ref_dose_scale_factor = 1.0
+            self._refresh_ref_point_label()
 
             self._setup_dose_overlays()
             self.dose_display_combo.blockSignals(True)
@@ -793,6 +810,14 @@ class LoadingMixin:
         else:
             dvh_msg = ""
 
+        unc_msg = ""
+        if self._dose_unc_raw is not None:
+            summary = infield_uncertainty_summary(self._dose_raw, self._dose_unc_raw)
+            if summary is not None:
+                unc_msg = f"  ·  MC ±{summary[1]:.1f}% (1σ)"
+            else:
+                unc_msg = "  ·  MC 1σ loaded"
+
         self.app.statusBar().showMessage(
-            f"RT Dose loaded: max {format_dose_stat(self._max_dose, 3)} Gy{dvh_msg} — {path}"
+            f"RT Dose loaded: max {format_dose_stat(self._max_dose, 3)} Gy{unc_msg}{dvh_msg} — {path}"
         )

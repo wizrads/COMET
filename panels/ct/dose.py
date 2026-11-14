@@ -15,6 +15,7 @@ from vtkmodules.util.numpy_support import numpy_to_vtk
 from panels.base import NoScrollDoubleSpinBox
 from panels.ct.structures import _render_panel
 from panels.figures import format_dose_stat
+from panels.uncertainty import refresh_ct_uncertainty_ui
 
 
 def _fmt_dose(val):
@@ -121,6 +122,12 @@ class DoseMixin:
         self.dose_scale_spin.setMaximumWidth(130)
         self.dose_scale_spin.valueChanged.connect(self._on_dose_scale_changed)
         dv.addWidget(self.dose_scale_spin)
+
+        self._dose_unc_lbl = QLabel("")
+        self._dose_unc_lbl.setObjectName("mutedLabel")
+        self._dose_unc_lbl.setWordWrap(True)
+        self._dose_unc_lbl.setVisible(False)
+        dv.addWidget(self._dose_unc_lbl)
 
         dv.addWidget(self._separator())
         self._isodose_label = QLabel("Isodose Levels (% of max)")
@@ -271,6 +278,7 @@ class DoseMixin:
 
         self._applied_dose_raw_id = id(self._dose_raw)
         self._applied_dose_scale = scale
+        refresh_ct_uncertainty_ui(self)
 
     def _on_dose_scale_changed(self, _value):
         if getattr(self, "_dose_raw", None) is None:
@@ -281,6 +289,7 @@ class DoseMixin:
             for view_name in self.isodose_actors:
                 self._update_isodose_overlay(view_name)
         self._update_dose_3d()
+        self._refresh_ref_point_label()
         _render_panel(self)
         self._sync_dvh_panel()
         if hasattr(self, "_refresh_rcf_gamma_window"):
