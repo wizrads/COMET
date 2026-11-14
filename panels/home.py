@@ -148,8 +148,12 @@ class HomePanel(BasePanel):
         self._recent_box = recent_box
         root.addStretch(1)
 
-        actions = QHBoxLayout()
+        action_bar = QWidget()
+        action_bar.setObjectName("homeActionBar")
+        actions = QHBoxLayout(action_bar)
+        actions.setContentsMargins(0, 0, 0, 0)
         actions.setSpacing(8)
+        actions.addStretch(1)
         self._action_btns = []
         for text, slot in (
             ("Open Study…",         self._open_study),
@@ -159,12 +163,14 @@ class HomePanel(BasePanel):
             ("Load RT Dose…",       self._load_dose),
         ):
             b = QPushButton(text)
+            b.setCursor(Qt.PointingHandCursor)
             if text == "Load CT…":
                 b.setObjectName("primaryButton")
             b.clicked.connect(slot)
-            actions.addWidget(b, 1)
+            actions.addWidget(b)
             self._action_btns.append(b)
-        root.addLayout(actions)
+        actions.addStretch(1)
+        root.addWidget(action_bar)
 
         outer.addWidget(container, 1)
         outer.addStretch(1)

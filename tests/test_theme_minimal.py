@@ -25,8 +25,14 @@ def test_palette_keys_and_surfaces():
     for c in (theme.DARK, theme.LIGHT):
         qss = theme._qss(c)
         assert "letter-spacing" not in qss
+        assert "sans-serif" not in qss.lower()
+        assert "qlineargradient" not in qss
+        assert "border-top-color" not in qss
         assert "QToolButton#sectionHeader" in qss
         assert "QSplitter::handle" in qss
+        assert "QPushButton#primaryButton" in qss
+        assert "QFrame#ctToolbar QPushButton" in qss
+        assert "QWidget#homeActionBar QPushButton" in qss
 
 
 def test_style_mpl_dark_and_light():
@@ -114,4 +120,42 @@ def test_home_and_ai_use_qss_without_inline_stylesheets():
 
         assert w.ct_panel._sidebar_splitter.handleWidth() <= 5
     finally:
+        w.close()
+
+
+def test_compact_top_bar_and_modern_buttons():
+    app = _app()
+    orig = theme.current_mode()
+    theme.apply_theme(app, "dark")
+    w = MainWindow()
+    w.resize(1400, 900)
+    w.show()
+    _settle(app)
+    try:
+        assert w.centralWidget().layout().contentsMargins().top() <= 2
+        assert w.ct_panel._ct_toolbar.objectName() == "ctToolbar"
+        assert w.ct_panel._ct_toolbar.styleSheet() == ""
+        assert w.mc_panel._btn_run.objectName() == "primaryButton"
+        assert w.cc_panel.btn_extract.objectName() == "primaryButton"
+        assert w.dvh_panel._btn_compute_drvh.objectName() == "primaryButton"
+
+        for mode in ("dark", "light"):
+            if theme.current_mode() != mode:
+                w._on_toggle_theme()
+                _settle(app)
+            assert w.tabs.tabBar().height() <= 32
+            assert w.theme_button.height() <= 30
+
+            w.navigate_to("home")
+            _settle(app)
+            for btn in w.home_panel._action_btns:
+                assert btn.width() < 260
+                assert btn.sizeHint().width() <= btn.width() + 2
+
+            w.navigate_to("ct")
+            _settle(app)
+            assert w.ct_panel._ct_toolbar.height() <= 30
+    finally:
+        theme.apply_theme(app, orig)
+        w.ct_panel.cleanup()
         w.close()

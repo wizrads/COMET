@@ -200,9 +200,10 @@ class CTViewerPanel(
         outer_vtk_vbox.setSpacing(0)
 
         self._ct_toolbar = QFrame()
+        self._ct_toolbar.setObjectName("ctToolbar")
         tb_layout = QHBoxLayout(self._ct_toolbar)
-        tb_layout.setContentsMargins(8, 3, 8, 3)
-        tb_layout.setSpacing(4)
+        tb_layout.setContentsMargins(6, 2, 6, 2)
+        tb_layout.setSpacing(3)
 
         preset_lbl = QLabel("Window")
         preset_lbl.setObjectName("mutedLabel")
@@ -211,6 +212,7 @@ class CTViewerPanel(
         for preset_name in ("Soft Tissue", "Lung", "Bone", "Brain"):
             wl, ww = WINDOWING_PRESETS[preset_name]
             btn_p = QPushButton(preset_name)
+            btn_p.setCursor(Qt.PointingHandCursor)
             btn_p.setToolTip(f"{preset_name} — WL {wl} HU, WW {ww} HU")
             btn_p.clicked.connect(
                 lambda _checked=False, n=preset_name: self._apply_preset(
@@ -220,25 +222,30 @@ class CTViewerPanel(
             tb_layout.addWidget(btn_p)
 
         vsep = QFrame()
+        vsep.setObjectName("toolbarSep")
         vsep.setFrameShape(QFrame.VLine)
         vsep.setFrameShadow(QFrame.Plain)
+        vsep.setFixedSize(1, 14)
         tb_layout.addWidget(vsep)
 
         btn_zoom_in = QPushButton("+")
         btn_zoom_in.setObjectName("compactButton")
-        btn_zoom_in.setFixedWidth(32)
+        btn_zoom_in.setFixedWidth(28)
+        btn_zoom_in.setCursor(Qt.PointingHandCursor)
         btn_zoom_in.setToolTip("Zoom in MPR views (Shift+scroll or right-drag)")
         btn_zoom_in.clicked.connect(self._on_zoom_in)
         tb_layout.addWidget(btn_zoom_in)
 
         btn_zoom_out = QPushButton("−")
         btn_zoom_out.setObjectName("compactButton")
-        btn_zoom_out.setFixedWidth(32)
+        btn_zoom_out.setFixedWidth(28)
+        btn_zoom_out.setCursor(Qt.PointingHandCursor)
         btn_zoom_out.setToolTip("Zoom out MPR views")
         btn_zoom_out.clicked.connect(self._on_zoom_out)
         tb_layout.addWidget(btn_zoom_out)
 
         btn_reset_cam = QPushButton("Fit")
+        btn_reset_cam.setCursor(Qt.PointingHandCursor)
         btn_reset_cam.setToolTip("Fit image to viewport in all views")
         btn_reset_cam.clicked.connect(self._on_reset_camera_all)
         tb_layout.addWidget(btn_reset_cam)
@@ -464,11 +471,6 @@ class CTViewerPanel(
         mode = theme.current_mode()
         accents = _BAR_ACCENTS.get(mode, _BAR_ACCENTS["dark"])
 
-        if hasattr(self, "_ct_toolbar"):
-            self._ct_toolbar.setStyleSheet(
-                f"QFrame {{ background: {c['bg_alt']}; border: none;"
-                f" border-bottom: 1px solid {c['border']}; }}"
-            )
         if hasattr(self, "_busy_strip"):
             self._busy_strip.setStyleSheet(
                 f"background: {c['bg_alt']}; border-bottom: 1px solid {c['border']};"

@@ -124,7 +124,7 @@ class MainWindow(QMainWindow):
 
         central = QWidget()
         outer = QVBoxLayout(central)
-        outer.setContentsMargins(0, 6, 0, 0)
+        outer.setContentsMargins(0, 1, 0, 0)
         outer.setSpacing(0)
         outer.addWidget(self.tabs)
         self.setCentralWidget(central)
@@ -145,10 +145,12 @@ class MainWindow(QMainWindow):
         }
 
         self._tab_index = {}
+        self._tab_ready = {}
         for key in self._TAB_ORDER:
             panel = panels[key]
             label = self._NAV_LABELS.get(key) or getattr(panel, "title", None) or key.upper()
             self._tab_index[key] = self.tabs.addTab(panel, label)
+        self.tabs.currentChanged.connect(lambda _idx: self._sync_tab_text_colors())
 
     def _add_action(self, menu, label, slot, shortcut=None):
         act = QAction(label, self)
@@ -238,7 +240,6 @@ class MainWindow(QMainWindow):
         """Update tab readiness indicators and sync the Home workflow stepper."""
         if not hasattr(self, "_tab_index"):
             return
-        ready_color = QColor(theme.current_colors()["ready"])
 
         ct = self.ct_panel
         cc = getattr(self, "cc_panel", None)
@@ -286,24 +287,42 @@ class MainWindow(QMainWindow):
             ),
         }
 
-        bar = self.tabs.tabBar()
+        self._tab_ready = {}
         for key, (ok, hint) in readiness.items():
             idx = self._tab_index.get(key)
             if idx is None:
                 continue
+            self._tab_ready[idx] = bool(ok)
             label = self._NAV_LABELS.get(key, key.upper())
             if ok:
                 self.tabs.setTabText(idx, f"✓ {label}")
-                bar.setTabTextColor(idx, ready_color)
                 self.tabs.setTabToolTip(idx, "Ready")
             else:
                 self.tabs.setTabText(idx, label)
-                bar.setTabTextColor(idx, QColor())
                 self.tabs.setTabToolTip(idx, hint)
+        self._sync_tab_text_colors()
 
         home = getattr(self, "home_panel", None)
         if home is not None and hasattr(home, "update_stepper"):
             home.update_stepper(self.workflow_state)
+
+    def _sync_tab_text_colors(self):
+        if not hasattr(self, "_tab_index"):
+            return
+        c = theme.current_colors()
+        ready_color = QColor(c["ready"])
+        active_color = QColor(c["title"])
+        muted_color = QColor(c["muted"])
+        bar = self.tabs.tabBar()
+        cur = self.tabs.currentIndex()
+        ready_map = getattr(self, "_tab_ready", {})
+        for idx in range(self.tabs.count()):
+            if ready_map.get(idx):
+                bar.setTabTextColor(idx, ready_color)
+            elif idx == cur:
+                bar.setTabTextColor(idx, active_color)
+            else:
+                bar.setTabTextColor(idx, muted_color)
 
     def navigate_to(self, key):
         """Switch to a tab by key and settle pending layout events."""

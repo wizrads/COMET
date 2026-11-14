@@ -7,57 +7,79 @@ choice via QSettings. Panels and plots can read :func:`current_colors` or call
 """
 
 from PySide6.QtCore import QSettings
-from PySide6.QtGui import QColor, QPalette
+from PySide6.QtGui import QColor, QFont, QPalette
 
 # ── Palettes ────────────────────────────────────────────────────────────────
 DARK = {
-    "bg":              "#0f1115",
-    "bg_alt":          "#15181e",
-    "card":            "#171a21",
-    "card_hi":         "#1e222b",
-    "border":          "#262b36",
-    "border_hi":       "#323846",
-    "accent":          "#3b82f6",
-    "accent_hi":       "#60a5fa",
-    "accent_soft":     "#60a5fa",
-    "text":            "#e6e9ef",
-    "muted":           "#8a92a0",
-    "disabled":        "#555c68",
-    "ready":           "#34d399",
-    "warn":            "#f59e0b",
-    "btn":             "#1c2029",
-    "btn_hover":       "#242934",
-    "btn_pressed":     "#161920",
-    "primary_pressed": "#2563eb",
-    "sel":             "#222938",
-    "scroll":          "#2e3442",
-    "header_on":       "#1b1f28",
-    "title":           "#f1f3f7",
+    "bg":                "#0f1115",
+    "bg_alt":            "#15181e",
+    "card":              "#171a21",
+    "card_hi":           "#1e222b",
+    "border":            "#262b36",
+    "border_hi":         "#323846",
+    "accent":            "#3b82f6",
+    "accent_hi":         "#60a5fa",
+    "accent_soft":       "#60a5fa",
+    "text":              "#e6e9ef",
+    "muted":             "#8a92a0",
+    "disabled":          "#555c68",
+    "ready":             "#34d399",
+    "warn":              "#f59e0b",
+    "btn":               "#222733",
+    "btn_border":        "#303746",
+    "btn_hover":         "#2a3040",
+    "btn_border_hover":  "#3d4659",
+    "btn_pressed":       "#1a1e28",
+    "btn_disabled":      "#181b23",
+    "home_btn":          "#222733",
+    "home_btn_hover":    "#2a3040",
+    "home_btn_pressed":  "#1a1e28",
+    "primary_hover":     "#4f8ff7",
+    "primary_pressed":   "#2563eb",
+    "chip":              "#1d222c",
+    "tab_hover":         "#171a21",
+    "tab_active":        "#222733",
+    "tab_active_border": "#303746",
+    "sel":               "#222938",
+    "scroll":            "#2e3442",
+    "header_on":         "#1b1f28",
+    "title":             "#f1f3f7",
 }
 
 LIGHT = {
-    "bg":              "#f7f8fa",
-    "bg_alt":          "#ffffff",
-    "card":            "#ffffff",
-    "card_hi":         "#f0f2f6",
-    "border":          "#e2e6ee",
-    "border_hi":       "#cfd5e2",
-    "accent":          "#2563eb",
-    "accent_hi":       "#3b82f6",
-    "accent_soft":     "#2563eb",
-    "text":            "#171a21",
-    "muted":           "#636c7a",
-    "disabled":        "#9ba3b0",
-    "ready":           "#16a34a",
-    "warn":            "#b45309",
-    "btn":             "#f2f4f8",
-    "btn_hover":       "#e8ecf2",
-    "btn_pressed":     "#dfe4ec",
-    "primary_pressed": "#1d4ed8",
-    "sel":             "#e6effd",
-    "scroll":          "#c8cfd9",
-    "header_on":       "#ecedf2",
-    "title":           "#111318",
+    "bg":                "#f7f8fa",
+    "bg_alt":            "#ffffff",
+    "card":              "#ffffff",
+    "card_hi":           "#f0f2f6",
+    "border":            "#e2e6ee",
+    "border_hi":         "#cfd5e2",
+    "accent":            "#2563eb",
+    "accent_hi":         "#3b82f6",
+    "accent_soft":       "#2563eb",
+    "text":              "#171a21",
+    "muted":             "#636c7a",
+    "disabled":          "#9ba3b0",
+    "ready":             "#16a34a",
+    "warn":              "#b45309",
+    "btn":               "#eef1f6",
+    "btn_border":        "#d5dce8",
+    "btn_hover":         "#e5eaf3",
+    "btn_border_hover":  "#b8c2d4",
+    "btn_pressed":       "#dce3ee",
+    "btn_disabled":      "#f4f6fa",
+    "home_btn":          "#ffffff",
+    "home_btn_hover":    "#f3f5f9",
+    "home_btn_pressed":  "#e6ebf3",
+    "primary_hover":     "#1d4ed8",
+    "primary_pressed":   "#1e40af",
+    "chip":              "#f1f4f9",
+    "tab_hover":         "#eef1f6",
+    "tab_active":        "#ffffff",
+    "tab_active_border": "#d5dce8",
+    "sel":               "#e6effd",
+    "scroll":            "#c8cfd9",
+    "header_on":         "#ecedf2",
+    "title":             "#111318",
 }
 
 # Backward-compat alias (dark palette).
@@ -93,7 +115,7 @@ QMainWindow, QDialog {{
 }}
 QWidget {{
     color: {c['text']};
-    font-family: "Arial", "Helvetica Neue", "Helvetica", sans-serif;
+    font-family: "Arial", "Helvetica Neue", "Helvetica";
     font-size: 13px;
 }}
 QLabel {{
@@ -217,36 +239,39 @@ QTabWidget::tab-bar {{
 }}
 QTabBar::tab {{
     background: transparent;
-    border: none;
-    border-bottom: 2px solid transparent;
-    padding: 7px 18px;
-    margin: 0 2px;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 3px 12px;
+    margin: 2px 2px;
     font-weight: 500;
-    font-size: 13px;
+    font-size: 12px;
 }}
 QTabBar::tab:hover:!selected {{
-    background: transparent;
-    border-bottom: 2px solid {c['border_hi']};
+    background: {c['tab_hover']};
 }}
 QTabBar::tab:selected {{
-    background: transparent;
-    border-bottom: 2px solid {c['accent']};
+    background: {c['tab_active']};
+    border: 1px solid {c['tab_active_border']};
+    font-weight: 600;
 }}
 
 /* ── Buttons ──────────────────────────────────────────────────────────── */
 QPushButton {{
     background: {c['btn']};
-    border: 1px solid {c['border_hi']};
-    border-radius: 5px;
-    padding: 4px 12px;
-    min-height: 18px;
+    border: 1px solid {c['btn_border']};
+    border-radius: 6px;
+    padding: 5px 12px;
+    min-height: 20px;
+    font-size: 12px;
+    font-weight: 500;
 }}
 QPushButton:hover {{
     background: {c['btn_hover']};
-    border-color: {c['border_hi']};
+    border-color: {c['btn_border_hover']};
 }}
 QPushButton:pressed {{
     background: {c['btn_pressed']};
+    border-color: {c['btn_border']};
 }}
 QPushButton:checked {{
     background: {c['accent']};
@@ -255,30 +280,86 @@ QPushButton:checked {{
 }}
 QPushButton:disabled {{
     color: {c['disabled']};
-    background: {c['card']};
+    background: {c['btn_disabled']};
     border-color: {c['border']};
 }}
-QPushButton#primaryButton {{
+QWidget#homeActionBar QPushButton {{
+    background: {c['home_btn']};
+    border: 1px solid {c['btn_border']};
+    padding: 6px 16px;
+    min-height: 22px;
+}}
+QWidget#homeActionBar QPushButton:hover {{
+    background: {c['home_btn_hover']};
+    border-color: {c['btn_border_hover']};
+}}
+QWidget#homeActionBar QPushButton:pressed {{
+    background: {c['home_btn_pressed']};
+    border-color: {c['btn_border']};
+}}
+QWidget#homeActionBar QPushButton:disabled {{
+    color: {c['disabled']};
+    background: {c['btn_disabled']};
+    border-color: {c['border']};
+}}
+QPushButton#primaryButton, QWidget#homeActionBar QPushButton#primaryButton {{
     background: {c['accent']};
-    border: 1px solid {c['accent']};
+    border: 1px solid transparent;
+    border-radius: 6px;
     color: #ffffff;
     font-weight: 600;
 }}
-QPushButton#primaryButton:hover {{
-    background: {c['accent_hi']};
-    border-color: {c['accent_hi']};
+QPushButton#primaryButton:hover, QWidget#homeActionBar QPushButton#primaryButton:hover {{
+    background: {c['primary_hover']};
+    border-color: transparent;
 }}
-QPushButton#primaryButton:pressed {{
+QPushButton#primaryButton:pressed, QWidget#homeActionBar QPushButton#primaryButton:pressed {{
     background: {c['primary_pressed']};
-    border-color: {c['primary_pressed']};
+    border-color: transparent;
 }}
-QPushButton#primaryButton:disabled {{
+QPushButton#primaryButton:checked {{
+    background: {c['primary_pressed']};
+    border: 1px solid {c['accent_hi']};
+    color: #ffffff;
+}}
+QPushButton#primaryButton:disabled, QWidget#homeActionBar QPushButton#primaryButton:disabled {{
     color: {c['disabled']};
-    background: {c['card']};
-    border-color: {c['border']};
+    background: {c['btn_disabled']};
+    border: 1px solid {c['border']};
 }}
 QPushButton#compactButton {{
     padding: 4px 0px;
+}}
+QFrame#ctToolbar {{
+    background: {c['bg_alt']};
+    border: none;
+    border-bottom: 1px solid {c['border']};
+}}
+QFrame#ctToolbar QFrame#toolbarSep {{
+    background: {c['border_hi']};
+    border: none;
+    max-width: 1px;
+}}
+QFrame#ctToolbar QPushButton {{
+    background: {c['chip']};
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 2px 9px;
+    min-height: 18px;
+    font-size: 12px;
+    font-weight: 500;
+}}
+QFrame#ctToolbar QPushButton:hover {{
+    background: {c['btn_hover']};
+    border-color: {c['btn_border']};
+}}
+QFrame#ctToolbar QPushButton:pressed {{
+    background: {c['btn_pressed']};
+    border-color: {c['btn_border']};
+}}
+QFrame#ctToolbar QPushButton#compactButton {{
+    padding: 2px 0px;
+    min-height: 18px;
 }}
 QPushButton#recentItem {{
     background: transparent;
@@ -296,22 +377,24 @@ QPushButton#recentItem:hover {{
 
 /* ── Corner theme toggle ──────────────────────────────────────────────── */
 QToolButton#themeToggle {{
-    background: transparent;
-    border: 1px solid {c['border']};
+    background: {c['btn']};
+    border: 1px solid {c['btn_border']};
     border-radius: 5px;
-    padding: 3px 10px;
-    margin: 2px 10px 4px 10px;
+    padding: 2px 9px;
+    margin: 2px 8px;
+    min-height: 16px;
     color: {c['muted']};
     font-size: 12px;
     font-weight: 500;
 }}
 QToolButton#themeToggle:hover {{
-    background: {c['card_hi']};
-    border-color: {c['border_hi']};
+    background: {c['btn_hover']};
+    border-color: {c['btn_border_hover']};
     color: {c['text']};
 }}
 QToolButton#themeToggle:pressed {{
     background: {c['btn_pressed']};
+    border-color: {c['btn_border']};
 }}
 
 /* ── Collapsible sidebar sections ─────────────────────────────────────── */
@@ -560,7 +643,7 @@ QPlainTextEdit, QTextEdit {{
     background: {c['bg_alt']};
     border: 1px solid {c['border']};
     border-radius: 5px;
-    font-family: "SF Mono", "Menlo", "Monaco", "Consolas", monospace;
+    font-family: "Menlo", "Monaco", "Consolas";
     selection-background-color: {c['accent']};
     selection-color: #ffffff;
 }}
@@ -633,6 +716,9 @@ def apply_theme(app, mode=None):
     _state["mode"] = mode
 
     app.setStyle("Fusion")
+    base_font = QFont("Arial", 10)
+    base_font.setFamilies(["Arial", "Helvetica Neue", "Helvetica"])
+    app.setFont(base_font)
 
     c = current_colors()
     pal = QPalette()

@@ -263,7 +263,7 @@ def style_mpl_toolbar(toolbar, canvas=None, colors: dict | None = None) -> None:
         f"border-radius: 4px; padding: 2px; }}"
         f"QToolButton:hover {{ background: {c['card_hi']}; border-color: {c['border_hi']}; }}"
         f"QToolButton:checked {{ background: {c['sel']}; border-color: {c['accent']}; }}"
-        f"QLabel {{ color: {c['muted']}; font-family: Arial, Helvetica, sans-serif; "
+        f"QLabel {{ color: {c['muted']}; font-family: \"Arial\", \"Helvetica Neue\", \"Helvetica\"; "
         f"font-size: 11px; padding-left: 6px; }}"
     )
 
