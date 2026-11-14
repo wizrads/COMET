@@ -6,9 +6,9 @@ import numpy as np
 import pytest
 from test_ui_smooth import _app, _settle  # sets QT_API / QVTKRWIBase first
 
-from PySide6.QtCore import QSettings, QSize
+from PySide6.QtCore import QSettings, QSize, Qt
 from PySide6.QtGui import QColor, QIcon, QImage
-from PySide6.QtWidgets import QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QPushButton, QToolButton, QVBoxLayout, QWidget
 
 import icons
 import theme
@@ -71,6 +71,8 @@ def test_all_vector_glyphs_render_hidpi_and_cache():
     icons.clear_icon_cache()
 
     required = {
+        "home", "data", "eye", "sliders", "beam", "phase_space", "chart",
+        "trim", "orientation", "polygon",
         "save", "folder_open", "folder", "upload", "import_file", "export", "pdf", "csv", "edit",
         "ct", "structures", "dose", "film", "gamma", "ruler", "line_profile", "fit",
         "reset", "pin", "goto", "draw", "undo", "interpolate", "trash", "clear",
@@ -371,3 +373,108 @@ def test_disabled_icon_mode_renders_with_reduced_alpha(main_win):
         assert 0.33 <= sum_ratio <= 0.43, (
             f"{btn.text()!r} Disabled total alpha ratio {sum_ratio:.3f} outside ~38% target"
         )
+
+
+def test_top_navigation_tabs_have_theme_aware_icons(main_win):
+    w, app = main_win
+    assert w.tabs.count() == 5
+    assert w.tabs.iconSize() == QSize(16, 16)
+
+    orig_idx = w.tabs.currentIndex()
+    try:
+        w.navigate_to("home")
+        _settle(app)
+        for target_mode in ("dark", "light", "dark"):
+            if theme.current_mode() != target_mode:
+                w._on_toggle_theme()
+                _settle(app)
+            colors = theme.current_colors()
+            for idx in range(w.tabs.count()):
+                ico = w.tabs.tabIcon(idx)
+                assert not ico.isNull(), f"Tab {idx} ({w.tabs.tabText(idx)!r}) missing icon"
+                rgba = _icon_rgba(ico, QSize(16, 16))
+                assert int(np.count_nonzero(rgba[:, :, 3] > 0)) > 20
+                expected_hex = (
+                    colors["ready"]
+                    if w._tab_ready.get(idx)
+                    else (colors["title"] if idx == w.tabs.currentIndex() else colors["muted"])
+                )
+                _assert_rgb_close(_dominant_rgb(rgba), expected_hex)
+    finally:
+        w.tabs.setCurrentIndex(orig_idx)
+        _settle(app)
+
+
+def test_all_collapsible_section_headers_have_real_icons(main_win):
+    w, app = main_win
+    panel_counts = (
+        ("ct", w.ct_panel, 9),
+        ("cc", w.cc_panel, 4),
+        ("mc", w.mc_panel, 6),
+        ("dvh", w.dvh_panel, 4),
+    )
+
+    for target_mode in ("dark", "light", "dark"):
+        if theme.current_mode() != target_mode:
+            w._on_toggle_theme()
+            _settle(app)
+        expected_ink = theme.current_colors()["text"]
+
+        for name, panel, expected_n in panel_counts:
+            headers = panel.findChildren(QToolButton, "sectionHeader")
+            assert len(headers) == expected_n, (
+                f"{name} expected {expected_n} sectionHeader buttons, got {len(headers)}"
+            )
+            for hdr in headers:
+                assert hdr.text()[:1] in ("▾", "▸"), f"Unexpected prefix in {hdr.text()!r}"
+                assert not hdr.icon().isNull(), f"{name} header {hdr.text()!r} missing icon"
+                sz = hdr.iconSize()
+                assert sz.width() >= 12 and sz.height() >= 12, (
+                    f"{name} header {hdr.text()!r} still using tiny icon {sz}"
+                )
+                rgba = _icon_rgba(hdr.icon(), sz)
+                assert int(np.count_nonzero(rgba[:, :, 3] > 0)) > 20
+                _assert_rgb_close(_dominant_rgb(rgba), expected_ink)
+
+
+def test_app_logo_pixmap_exterior_transparent_and_interior_bolt_white(main_win):
+    w, _app_inst = main_win
+    icons.clear_icon_cache()
+
+    pix52 = icons.get_app_logo_pixmap(52)
+    assert pix52 is icons.get_app_logo_pixmap(52)
+    assert pix52.devicePixelRatio() == 2.0
+    assert (pix52.width(), pix52.height()) == (104, 104)
+
+    rgba = _pixmap_rgba(pix52)
+    for cy, cx in ((0, 0), (0, -1), (-1, 0), (-1, -1)):
+        assert rgba[cy, cx, 3] == 0, f"Corner {(cy, cx)} not transparent: {rgba[cy, cx]}"
+
+    # Center region inside the diagonal FLASH lightning bolt stays 100% opaque white
+    mid = rgba.shape[0] // 2
+    patch = rgba[mid - 6 : mid + 7, mid - 6 : mid + 7]
+    opaque_white = (
+        (patch[:, :, 0] >= 245)
+        & (patch[:, :, 1] >= 245)
+        & (patch[:, :, 2] >= 245)
+        & (patch[:, :, 3] == 255)
+    )
+    assert int(np.count_nonzero(opaque_white)) >= 25, (
+        "Interior white FLASH lightning bolt pixels were not preserved opaque"
+    )
+
+    # Also verify border-seeded flood-fill when given a solid white exterior background
+    synth = np.full((80, 80, 4), 255, dtype=np.uint8)
+    yy, xx = np.ogrid[:80, :80]
+    dist2 = (yy - 40) ** 2 + (xx - 40) ** 2
+    ring = (dist2 <= 28 ** 2) & (dist2 >= 14 ** 2)
+    synth[ring] = [37, 99, 235, 255]  # outer blue contour ring, center stays white (255,255,255,255)
+    cleaned = icons._prepare_logo_rgba(synth)
+    assert cleaned[0, 0, 3] == 0
+    c_mid = cleaned.shape[0] // 2
+    assert tuple(cleaned[c_mid, c_mid]) == (255, 255, 255, 255)
+
+    assert not icons.get_app_icon().isNull()
+    assert w.tabs.cornerWidget(Qt.TopLeftCorner) is w.brand_widget
+    assert w.brand_logo_label.pixmap().size() == QSize(44, 44)
+    assert w.home_panel._brand_logo.pixmap().size() == QSize(104, 104)

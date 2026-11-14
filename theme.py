@@ -241,7 +241,7 @@ QTabBar::tab {{
     background: transparent;
     border: 1px solid transparent;
     border-radius: 5px;
-    padding: 3px 12px;
+    padding: 2px 11px;
     margin: 2px 2px;
     font-weight: 500;
     font-size: 12px;
@@ -375,7 +375,15 @@ QPushButton#recentItem:hover {{
     color: {c['accent_soft']};
 }}
 
-/* ── Corner theme toggle ──────────────────────────────────────────────── */
+/* ── Corner brand & theme toggle ──────────────────────────────────────── */
+QWidget#topBarBrand {{
+    background: transparent;
+}}
+QLabel#topBarBrandText {{
+    color: {c['title']};
+    font-size: 12px;
+    font-weight: 700;
+}}
 QToolButton#themeToggle {{
     background: {c['btn']};
     border: 1px solid {c['btn_border']};
@@ -402,7 +410,7 @@ QToolButton#sectionHeader {{
     background: {c['card']};
     border: 1px solid {c['border']};
     border-radius: 5px;
-    padding: 5px 10px;
+    padding: 5px 8px;
     font-weight: 600;
     color: {c['text']};
     text-align: left;

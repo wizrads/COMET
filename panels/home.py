@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import icons
 from panels.base import BasePanel
 from panels.figures import format_dose_stat
 
@@ -43,19 +44,42 @@ class HomePanel(BasePanel):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(12)
 
-        title = QLabel("FLASH TPS")
+        brand_row = QHBoxLayout()
+        brand_row.setContentsMargins(0, 2, 0, 2)
+        brand_row.setSpacing(14)
+        brand_row.addStretch(1)
+
+        self._brand_logo = QLabel()
+        self._brand_logo.setObjectName("brandLogo")
+        self._brand_logo.setFixedSize(icons.HOME_LOGO_SIZE, icons.HOME_LOGO_SIZE)
+        self._brand_logo.setAlignment(Qt.AlignCenter)
+        self._brand_logo.setPixmap(icons.get_app_logo_pixmap(icons.HOME_LOGO_SIZE))
+        self._brand_logo.setToolTip("FLASH Treatment Planning System")
+        brand_row.addWidget(self._brand_logo)
+
+        brand_text_col = QVBoxLayout()
+        brand_text_col.setContentsMargins(0, 0, 0, 0)
+        brand_text_col.setSpacing(2)
+        brand_text_col.addStretch(1)
+
+        title = QLabel("FLASH")
         title.setObjectName("appTitle")
-        title.setAlignment(Qt.AlignCenter)
         f = title.font()
-        f.setPointSize(20)
+        f.setPointSize(21)
         f.setWeight(QFont.DemiBold)
         title.setFont(f)
-        root.addWidget(title)
+        self._brand_title = title
+        brand_text_col.addWidget(title)
 
-        subtitle = QLabel("For research use only")
+        subtitle = QLabel("Research Treatment Planning System · For research use only")
         subtitle.setObjectName("appSubtitle")
-        subtitle.setAlignment(Qt.AlignCenter)
-        root.addWidget(subtitle)
+        self._brand_subtitle = subtitle
+        brand_text_col.addWidget(subtitle)
+
+        brand_text_col.addStretch(1)
+        brand_row.addLayout(brand_text_col)
+        brand_row.addStretch(1)
+        root.addLayout(brand_row)
 
         stepper = QHBoxLayout()
         stepper.setSpacing(6)

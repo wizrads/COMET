@@ -12,14 +12,18 @@ sidebars without modifying panel modules or altering any button label text.
 
 from __future__ import annotations
 
+from collections import deque
 import math
+from pathlib import Path
 from typing import Callable
 
+import numpy as np
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import (
     QBrush,
     QColor,
     QIcon,
+    QImage,
     QPainter,
     QPainterPath,
     QPen,
@@ -37,10 +41,19 @@ STOP_ICON_HEX = "#ef4444"
 THEME_ICON_SIZE = 13
 TOOLBAR_ICON_SIZE = 13
 SIDEBAR_ICON_SIZE = 14
+SECTION_ICON_SIZE = 14
 HOME_ICON_SIZE = 15
 MENU_ICON_SIZE = 16
+TAB_ICON_SIZE = 16
+TOPBAR_LOGO_SIZE = 22
+HOME_LOGO_SIZE = 52
+
+_ICON_PNG_PATH = Path(__file__).resolve().parent / "icon.png"
 
 _ICON_CACHE: dict[tuple[str, str, int], QIcon] = {}
+_LOGO_CROPPED_IMAGE: QImage | None = None
+_LOGO_PIXMAP_CACHE: dict[int, QPixmap] = {}
+_APP_ICON_CACHE: QIcon | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -503,7 +516,142 @@ def _glyph_moon(p: QPainter, _col: QColor) -> None:
     p.drawPath(outer.subtracted(cutout))
 
 
+def _glyph_home(p: QPainter, _col: QColor) -> None:
+    p.drawPolyline(QPolygonF([
+        QPointF(2.2, 7.6),
+        QPointF(8.0, 2.5),
+        QPointF(13.8, 7.6),
+    ]))
+    p.drawPolyline(QPolygonF([
+        QPointF(4.0, 6.3),
+        QPointF(4.0, 13.4),
+        QPointF(12.0, 13.4),
+        QPointF(12.0, 6.3),
+    ]))
+    p.drawPolyline(QPolygonF([
+        QPointF(6.6, 13.4),
+        QPointF(6.6, 9.5),
+        QPointF(9.4, 9.5),
+        QPointF(9.4, 13.4),
+    ]))
+
+
+def _glyph_data(p: QPainter, _col: QColor) -> None:
+    p.drawEllipse(QPointF(8.0, 4.3), 5.0, 1.9)
+    p.drawLine(QPointF(3.0, 4.3), QPointF(3.0, 11.7))
+    p.drawLine(QPointF(13.0, 4.3), QPointF(13.0, 11.7))
+    for cy in (8.0, 11.7):
+        arc = QPainterPath()
+        rect = QRectF(3.0, cy - 1.9, 10.0, 3.8)
+        arc.arcMoveTo(rect, 180.0)
+        arc.arcTo(rect, 180.0, 180.0)
+        p.drawPath(arc)
+
+
+def _glyph_eye(p: QPainter, col: QColor) -> None:
+    lid = QPainterPath()
+    lid.moveTo(1.9, 8.0)
+    lid.quadTo(8.0, 2.6, 14.1, 8.0)
+    lid.quadTo(8.0, 13.4, 1.9, 8.0)
+    p.drawPath(lid)
+    p.drawEllipse(QPointF(8.0, 8.0), 2.1, 2.1)
+    _dot(p, col, 8.0, 8.0, 0.75)
+
+
+def _glyph_sliders(p: QPainter, _col: QColor) -> None:
+    r = 1.45
+    for y, kx in ((4.3, 5.8), (8.0, 10.4), (11.7, 6.6)):
+        p.drawLine(QPointF(2.4, y), QPointF(kx - r, y))
+        p.drawLine(QPointF(kx + r, y), QPointF(13.6, y))
+        p.drawEllipse(QPointF(kx, y), r, r)
+
+
+def _glyph_beam(p: QPainter, _col: QColor) -> None:
+    p.drawRoundedRect(QRectF(5.2, 2.2, 5.6, 2.3), 0.8, 0.8)
+    p.drawLine(QPointF(6.0, 4.5), QPointF(2.8, 13.3))
+    p.drawLine(QPointF(10.0, 4.5), QPointF(13.2, 13.3))
+    p.drawLine(QPointF(8.0, 4.5), QPointF(8.0, 11.6))
+    p.drawPolyline(QPolygonF([
+        QPointF(6.3, 9.9),
+        QPointF(8.0, 11.7),
+        QPointF(9.7, 9.9),
+    ]))
+    p.drawLine(QPointF(2.4, 13.4), QPointF(13.6, 13.4))
+
+
+def _glyph_phase_space(p: QPainter, col: QColor) -> None:
+    p.drawLine(QPointF(5.0, 2.5), QPointF(5.0, 13.5))
+    for y0, y1 in ((5.2, 3.6), (8.0, 8.0), (10.8, 12.4)):
+        _dot(p, col, 2.7, y0, 0.85)
+        p.drawLine(QPointF(5.0, y0), QPointF(13.1, y1))
+    p.drawPolyline(QPolygonF([QPointF(11.1, 6.4), QPointF(13.2, 8.0), QPointF(11.1, 9.6)]))
+
+
+def _glyph_chart(p: QPainter, _col: QColor) -> None:
+    p.drawPolyline(QPolygonF([
+        QPointF(2.5, 2.5),
+        QPointF(2.5, 13.5),
+        QPointF(13.7, 13.5),
+    ]))
+    dvh = QPainterPath()
+    dvh.moveTo(2.7, 4.2)
+    dvh.lineTo(6.9, 4.2)
+    dvh.cubicTo(9.2, 4.2, 9.0, 12.1, 13.1, 12.2)
+    p.drawPath(dvh)
+
+
+def _glyph_trim(p: QPainter, _col: QColor) -> None:
+    p.drawPolyline(QPolygonF([
+        QPointF(4.6, 2.2),
+        QPointF(4.6, 11.4),
+        QPointF(13.8, 11.4),
+    ]))
+    p.drawPolyline(QPolygonF([
+        QPointF(2.2, 4.6),
+        QPointF(11.4, 4.6),
+        QPointF(11.4, 13.8),
+    ]))
+
+
+def _glyph_orientation(p: QPainter, _col: QColor) -> None:
+    ox, oy = 4.6, 11.4
+    p.drawLine(QPointF(ox, oy), QPointF(ox, 2.7))
+    p.drawPolyline(QPolygonF([QPointF(3.1, 4.4), QPointF(ox, 2.6), QPointF(6.1, 4.4)]))
+    p.drawLine(QPointF(ox, oy), QPointF(13.3, oy))
+    p.drawPolyline(QPolygonF([QPointF(11.6, 9.9), QPointF(13.4, oy), QPointF(11.6, 12.9)]))
+    p.drawLine(QPointF(ox, oy), QPointF(10.2, 5.8))
+    p.drawPolyline(QPolygonF([QPointF(8.1, 5.8), QPointF(10.3, 5.7), QPointF(10.2, 7.9)]))
+
+
+def _glyph_polygon(p: QPainter, col: QColor) -> None:
+    pts = [
+        QPointF(4.2, 3.4),
+        QPointF(11.6, 2.9),
+        QPointF(13.4, 8.6),
+        QPointF(9.2, 13.2),
+        QPointF(3.0, 10.6),
+    ]
+    p.drawPolygon(QPolygonF(pts))
+    for pt in pts:
+        _dot(p, col, pt.x(), pt.y(), 0.95)
+
+
 _GLYPHS: dict[str, Callable[[QPainter, QColor], None]] = {
+    # Navigation & Sections
+    "home": _glyph_home,
+    "data": _glyph_data,
+    "eye": _glyph_eye,
+    "view": _glyph_eye,
+    "sliders": _glyph_sliders,
+    "more": _glyph_sliders,
+    "beam": _glyph_beam,
+    "monte_carlo": _glyph_beam,
+    "phase_space": _glyph_phase_space,
+    "chart": _glyph_chart,
+    "dvh": _glyph_chart,
+    "trim": _glyph_trim,
+    "orientation": _glyph_orientation,
+    "polygon": _glyph_polygon,
     # Study & File I/O
     "save": _glyph_save,
     "folder": _glyph_folder_open,
@@ -549,6 +697,162 @@ _GLYPHS: dict[str, Callable[[QPainter, QColor], None]] = {
 }
 
 ICON_NAMES: tuple[str, ...] = tuple(_GLYPHS.keys())
+
+
+# ---------------------------------------------------------------------------
+# Brand emblem (icon.png) — exterior-transparent, interior-bolt-preserved
+# ---------------------------------------------------------------------------
+
+
+def _prepare_logo_rgba(rgba: np.ndarray) -> np.ndarray:
+    """Return tightly cropped square ``RGBA8888`` emblem with transparent exterior.
+
+    If the source image has an opaque white square background connected to the
+    4 borders, a border-seeded flood fill removes only exterior background white
+    pixels (with soft edge feathering on the outer contour boundary) while
+    preserving interior white pixels of the diagonal FLASH lightning bolt.
+    """
+    out = np.array(rgba, dtype=np.uint8, copy=True)
+    h, w, _ = out.shape
+    r, g, b, a = out[:, :, 0], out[:, :, 1], out[:, :, 2], out[:, :, 3]
+
+    border_white = (a > 0) & (r > 245) & (g > 245) & (b > 245)
+    has_opaque_border = bool(
+        np.any(border_white[0, :])
+        or np.any(border_white[-1, :])
+        or np.any(border_white[:, 0])
+        or np.any(border_white[:, -1])
+    )
+
+    if has_opaque_border:
+        max_c = np.maximum(np.maximum(r, g), b).astype(np.int16)
+        min_c = np.minimum(np.minimum(r, g), b).astype(np.int16)
+        colored = (a > 32) & ((max_c - min_c) > 25)
+
+        inside_ring = np.zeros((h, w), dtype=bool)
+        if np.any(colored):
+            xs_grid = np.arange(w)[None, :]
+            ys_grid = np.arange(h)[:, None]
+            row_has = np.any(colored, axis=1)
+            col_has = np.any(colored, axis=0)
+            row_min = np.where(row_has, np.argmax(colored, axis=1), w)
+            row_max = np.where(row_has, w - 1 - np.argmax(colored[:, ::-1], axis=1), -1)
+            col_min = np.where(col_has, np.argmax(colored, axis=0), h)
+            col_max = np.where(col_has, h - 1 - np.argmax(colored[::-1, :], axis=0), -1)
+            inside_ring = (
+                (xs_grid > row_min[:, None])
+                & (xs_grid < row_max[:, None])
+                & (ys_grid > col_min[None, :])
+                & (ys_grid < col_max[None, :])
+            )
+
+        walkable = border_white & (~inside_ring)
+        visited = np.zeros((h, w), dtype=bool)
+        q: deque[tuple[int, int]] = deque()
+        for x in range(w):
+            for y in (0, h - 1):
+                if walkable[y, x] and not visited[y, x]:
+                    visited[y, x] = True
+                    q.append((y, x))
+        for y in range(1, h - 1):
+            for x in (0, w - 1):
+                if walkable[y, x] and not visited[y, x]:
+                    visited[y, x] = True
+                    q.append((y, x))
+
+        while q:
+            cy, cx = q.popleft()
+            for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                if 0 <= ny < h and 0 <= nx < w and not visited[ny, nx] and walkable[ny, nx]:
+                    visited[ny, nx] = True
+                    q.append((ny, nx))
+
+        out[visited, 3] = 0
+
+        # Soft 1-px antialiasing feather along the outer contour boundary
+        dilated = np.zeros((h, w), dtype=bool)
+        dilated[1:, :] |= visited[:-1, :]
+        dilated[:-1, :] |= visited[1:, :]
+        dilated[:, 1:] |= visited[:, :-1]
+        dilated[:, :-1] |= visited[:, 1:]
+        fringe = dilated & (~visited) & (~inside_ring) & (min_c > 220)
+        if np.any(fringe):
+            fade = np.clip((255.0 - min_c[fringe].astype(np.float32)) / 35.0, 0.0, 1.0)
+            out[fringe, 3] = np.round(out[fringe, 3].astype(np.float32) * fade).astype(np.uint8)
+
+    ys, xs = np.where(out[:, :, 3] > 4)
+    if len(ys) == 0:
+        return out
+
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    bh, bw = y1 - y0, x1 - x0
+    span = max(bh, bw)
+    pad = max(2, round(span * 0.03))
+    side = span + 2 * pad
+
+    canvas = np.zeros((side, side, 4), dtype=np.uint8)
+    dy = (side - bh) // 2
+    dx = (side - bw) // 2
+    canvas[dy : dy + bh, dx : dx + bw] = out[y0:y1, x0:x1]
+    return canvas
+
+
+def _get_cropped_logo_qimage() -> QImage:
+    global _LOGO_CROPPED_IMAGE
+    if _LOGO_CROPPED_IMAGE is not None:
+        return _LOGO_CROPPED_IMAGE
+
+    src = QImage(str(_ICON_PNG_PATH))
+    if src.isNull():
+        fallback = QImage(64, 64, QImage.Format_RGBA8888)
+        fallback.fill(Qt.transparent)
+        _LOGO_CROPPED_IMAGE = fallback
+        return _LOGO_CROPPED_IMAGE
+
+    rgba_img = src.convertToFormat(QImage.Format_RGBA8888)
+    arr = np.frombuffer(rgba_img.constBits(), dtype=np.uint8).reshape(
+        rgba_img.height(), rgba_img.width(), 4
+    )
+    cropped = _prepare_logo_rgba(arr)
+    side = cropped.shape[0]
+    qimg = QImage(cropped.data, side, side, side * 4, QImage.Format_RGBA8888).copy()
+    _LOGO_CROPPED_IMAGE = qimg
+    return _LOGO_CROPPED_IMAGE
+
+
+def get_app_logo_pixmap(size: int = HOME_LOGO_SIZE) -> QPixmap:
+    """Return a cached ``@2x`` HiDPI ``QPixmap`` of the FLASH brand emblem."""
+    logical = max(12, int(size))
+    cached = _LOGO_PIXMAP_CACHE.get(logical)
+    if cached is not None:
+        return cached
+
+    px = logical * 2
+    qimg = _get_cropped_logo_qimage()
+    while qimg.width() > px * 2:
+        half = max(px, qimg.width() // 2)
+        qimg = qimg.scaled(half, half, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    if qimg.width() != px or qimg.height() != px:
+        qimg = qimg.scaled(px, px, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+
+    pix = QPixmap.fromImage(qimg)
+    pix.setDevicePixelRatio(2.0)
+    _LOGO_PIXMAP_CACHE[logical] = pix
+    return pix
+
+
+def get_app_icon() -> QIcon:
+    """Return a multi-resolution ``QIcon`` for window and Dock branding."""
+    global _APP_ICON_CACHE
+    if _APP_ICON_CACHE is not None:
+        return _APP_ICON_CACHE
+
+    ico = QIcon()
+    for sz in (16, 24, 32, 48, 64, 128, 256):
+        ico.addPixmap(get_app_logo_pixmap(sz))
+    _APP_ICON_CACHE = ico
+    return ico
 
 
 # ---------------------------------------------------------------------------
@@ -629,13 +933,60 @@ def get_icon(
 
 
 def clear_icon_cache() -> None:
-    """Clear the ``QIcon`` cache."""
+    """Clear the vector ``QIcon`` and brand logo caches."""
+    global _LOGO_CROPPED_IMAGE, _APP_ICON_CACHE
     _ICON_CACHE.clear()
+    _LOGO_PIXMAP_CACHE.clear()
+    _LOGO_CROPPED_IMAGE = None
+    _APP_ICON_CACHE = None
 
 
 # ---------------------------------------------------------------------------
-# Centralized button, menu, and theme-toggle wiring
+# Centralized tab, section-header, button, menu, and theme-toggle wiring
 # ---------------------------------------------------------------------------
+
+TAB_ICON_MAP: dict[str, str] = {
+    "home": "home",
+    "ct": "ct",
+    "cc": "aperture",
+    "mc": "beam",
+    "dvh": "chart",
+    "Home": "home",
+    "CT": "ct",
+    "Collimator": "aperture",
+    "Monte Carlo": "beam",
+    "DVH": "chart",
+}
+
+SECTION_ICON_MAP: dict[str, str] = {
+    # CT panel
+    "Data": "data",
+    "View": "eye",
+    "Structures": "structures",
+    "Dose": "dose",
+    "More": "sliders",
+    "RCF Film Overlay": "film",
+    "Trim Contours": "trim",
+    "Orientation": "orientation",
+    "Export": "export",
+    # Collimator panel
+    "Target (PTV)": "target",
+    "Target & Geometry": "target",
+    "Aperture": "aperture",
+    "Polygon Simplification": "polygon",
+    "Central Axis (CAX)": "crosshair",
+    "Portal View": "eye",
+    "Export & Handoff": "send",
+    # Monte Carlo panel
+    "Beam Source": "beam",
+    "Phase Space": "phase_space",
+    "Patient Alignment": "crosshair",
+    "Geometry Preview": "preview",
+    "Simulation": "play",
+    # DVH panel
+    "Display": "eye",
+    "Dose Rate (DRVH)": "pulse",
+}
 
 BUTTON_ICON_MAP: dict[str, str] = {
     # Study & Home / Data I/O
@@ -804,6 +1155,68 @@ def apply_button_icon(btn: QPushButton, colors: dict | None = None) -> bool:
     return True
 
 
+def _extract_section_title(btn: QToolButton) -> str:
+    prop = btn.property("_section_title")
+    if isinstance(prop, str) and prop.strip():
+        return prop.strip()
+    raw = (btn.text() or "").strip()
+    if raw and raw[0] in ("▾", "▸"):
+        raw = raw[1:].strip()
+    return raw
+
+
+def apply_section_header_icon(btn: QToolButton | None, colors: dict | None = None) -> bool:
+    """Apply a theme-aware ``14x14`` clinical icon to ``QToolButton#sectionHeader``."""
+    if btn is None:
+        return False
+    title = _extract_section_title(btn)
+    if not title:
+        return False
+    icon_name = SECTION_ICON_MAP.get(title, "sliders")
+    c = colors if colors is not None else theme.current_colors()
+    hex_col = _canonical_hex(c["text"])
+
+    btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+    btn.setIconSize(QSize(SECTION_ICON_SIZE, SECTION_ICON_SIZE))
+    btn.setIcon(get_icon(icon_name, hex_col, SECTION_ICON_SIZE))
+    btn.setProperty("_icon_name", icon_name)
+    btn.setProperty("_icon_color", hex_col)
+    return True
+
+
+def apply_tab_icons(window: QMainWindow | None, colors: dict | None = None) -> None:
+    """Apply theme-aware ``16x16`` clinical icons to ``MainWindow.tabs``."""
+    if window is None:
+        return
+    tabs = getattr(window, "tabs", None)
+    if tabs is None:
+        return
+
+    c = colors if colors is not None else theme.current_colors()
+    tabs.setIconSize(QSize(TAB_ICON_SIZE, TAB_ICON_SIZE))
+
+    idx_to_key = {
+        idx: key for key, idx in getattr(window, "_tab_index", {}).items()
+    }
+    ready_map = getattr(window, "_tab_ready", {})
+    cur = tabs.currentIndex()
+
+    for idx in range(tabs.count()):
+        key = idx_to_key.get(idx)
+        label = (tabs.tabText(idx) or "").removeprefix("✓ ").strip()
+        icon_name = TAB_ICON_MAP.get(key or "") or TAB_ICON_MAP.get(label)
+        if icon_name is None:
+            continue
+        if ready_map.get(idx):
+            raw_col = c["ready"]
+        elif idx == cur:
+            raw_col = c["title"]
+        else:
+            raw_col = c["muted"]
+        hex_col = _canonical_hex(raw_col)
+        tabs.setTabIcon(idx, get_icon(icon_name, hex_col, TAB_ICON_SIZE))
+
+
 def apply_theme_button_icon(btn: QToolButton | None) -> None:
     """Sync ``sun`` / ``moon`` icon onto ``MainWindow.theme_button``."""
     if btn is None:
@@ -819,16 +1232,18 @@ def apply_theme_button_icon(btn: QToolButton | None) -> None:
 
 
 def apply_dialog_icons(widget: QWidget | None) -> None:
-    """Apply theme-aware clinical icons to ``QPushButton`` children of ``widget``."""
+    """Apply theme-aware clinical icons to buttons and section headers in ``widget``."""
     if widget is None:
         return
     colors = theme.current_colors()
+    for hdr in widget.findChildren(QToolButton, "sectionHeader"):
+        apply_section_header_icon(hdr, colors)
     for btn in widget.findChildren(QPushButton):
         apply_button_icon(btn, colors)
 
 
 def apply_window_icons(window: QMainWindow | None) -> None:
-    """Apply theme-aware clinical icons across ``MainWindow`` menus and panels."""
+    """Apply theme-aware clinical icons across ``MainWindow`` tabs, menus, and panels."""
     if window is None:
         return
     colors = theme.current_colors()
@@ -836,8 +1251,9 @@ def apply_window_icons(window: QMainWindow | None) -> None:
     going_light = theme.current_mode() == "dark"
 
     apply_theme_button_icon(getattr(window, "theme_button", None))
+    apply_tab_icons(window, colors)
 
-    for menu_attr in ("_file_menu", "_view_menu"):
+    for menu_attr in ("_file_menu", "_view_menu", "_nav_menu"):
         menu = getattr(window, menu_attr, None)
         if menu is None:
             continue
@@ -848,13 +1264,16 @@ def apply_window_icons(window: QMainWindow | None) -> None:
             if label == "Switch Theme":
                 icon_name = "sun" if going_light else "moon"
             else:
-                icon_name = MENU_ICON_MAP.get(label)
+                icon_name = MENU_ICON_MAP.get(label) or TAB_ICON_MAP.get(label)
             if icon_name is None:
                 continue
             act.setIcon(get_icon(icon_name, text_hex, MENU_ICON_SIZE))
             act.setIconVisibleInMenu(True)
             act.setProperty("_icon_name", icon_name)
             act.setProperty("_icon_color", text_hex)
+
+    for hdr in window.findChildren(QToolButton, "sectionHeader"):
+        apply_section_header_icon(hdr, colors)
 
     for btn in window.findChildren(QPushButton):
         apply_button_icon(btn, colors)
