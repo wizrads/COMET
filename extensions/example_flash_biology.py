@@ -286,7 +286,8 @@ class FLASHBiologyPanel(BasePanel):
         return ok, ("Ready" if ok else "Requires RT Dose and Structures")
 
     def on_study_changed(self) -> None:
-        self.recompute()
+        if self.isVisible():
+            self.recompute()
 
     def on_theme_changed(self) -> None:
         style_mpl_toolbar(self.toolbar, self.canvas)
