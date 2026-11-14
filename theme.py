@@ -92,12 +92,10 @@ QLabel {{
 }}
 QLabel#appTitle {{
     color: {c['title']};
-    letter-spacing: 1px;
 }}
 QLabel#appSubtitle {{
     color: {c['accent_soft']};
     font-size: 13px;
-    letter-spacing: 3px;
     font-weight: 600;
 }}
 QLabel#mutedLabel {{

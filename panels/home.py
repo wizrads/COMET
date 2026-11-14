@@ -22,8 +22,8 @@ class HomePanel(BasePanel):
 
     def _build(self):
         root = QVBoxLayout(self)
-        root.setContentsMargins(32, 24, 32, 24)
-        root.setSpacing(18)
+        root.setContentsMargins(24, 16, 24, 16)
+        root.setSpacing(12)
 
         title = QLabel("FLASH TPS")
         title.setObjectName("appTitle")
@@ -86,6 +86,7 @@ class HomePanel(BasePanel):
             sg.addWidget(value, r, 1)
         sg.setColumnStretch(1, 1)
         root.addWidget(status_box)
+        self._status_box = status_box
 
         recent_box = QGroupBox("Recent Files")
         rh = QHBoxLayout(recent_box)
@@ -120,7 +121,9 @@ class HomePanel(BasePanel):
             col.addStretch()
             self._recent_btn_lists[category] = btns
             rh.addLayout(col, 1)
-        root.addWidget(recent_box, 1)
+        root.addWidget(recent_box)
+        self._recent_box = recent_box
+        root.addStretch(1)
 
         actions = QHBoxLayout()
         actions.setSpacing(8)
