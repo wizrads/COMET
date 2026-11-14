@@ -15,9 +15,9 @@ import vtkmodules.qt  # noqa: E402
 vtkmodules.qt.QVTKRWIBase = "QOpenGLWidget"
 
 from PySide6.QtCore import QTimer, qInstallMessageHandler  # noqa: E402
-from PySide6.QtGui import QIcon  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
+import icons  # noqa: E402
 from main_window import (  # noqa: E402
     MainWindow,
     activate_macos_app,
@@ -43,10 +43,7 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("FLASH TPS")
     apply_theme(app)
-
-    icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.png")
-    if os.path.exists(icon_path):
-        app.setWindowIcon(QIcon(icon_path))
+    app.setWindowIcon(icons.get_app_icon())
 
     if sys.platform == "darwin":
         activate_macos_app()

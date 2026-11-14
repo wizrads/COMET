@@ -3,12 +3,14 @@
 from pathlib import Path
 import sys
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt
 from PySide6.QtGui import QAction, QColor, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
+    QHBoxLayout,
     QInputDialog,
+    QLabel,
     QMainWindow,
     QMessageBox,
     QTabWidget,
@@ -54,24 +56,83 @@ def install_qt_message_filter(handler):
     _PREVIOUS_QT_MESSAGE_HANDLER = handler
 
 
+def set_macos_dock_icon() -> bool:
+    """Set the macOS Dock icon from the cropped transparent FLASH emblem."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        import ctypes
+        import ctypes.util
+
+        pix = icons.get_app_logo_pixmap(256)
+        ba = QByteArray()
+        buf = QBuffer(ba)
+        buf.open(QIODevice.WriteOnly)
+        pix.toImage().save(buf, "PNG")
+        raw = bytes(ba)
+        if not raw:
+            return False
+
+        objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
+        get_class = objc.objc_getClass
+        get_class.argtypes = [ctypes.c_char_p]
+        get_class.restype = ctypes.c_void_p
+
+        sel_reg = objc.sel_registerName
+        sel_reg.argtypes = [ctypes.c_char_p]
+        sel_reg.restype = ctypes.c_void_p
+
+        msg0 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(
+            ("objc_msgSend", objc)
+        )
+        msg1_ptr = ctypes.CFUNCTYPE(
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p
+        )(("objc_msgSend", objc))
+        msg_bytes = ctypes.CFUNCTYPE(
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_ulong,
+        )(("objc_msgSend", objc))
+
+        ns_app = msg0(get_class(b"NSApplication"), sel_reg(b"sharedApplication"))
+        ns_data = msg_bytes(
+            get_class(b"NSData"), sel_reg(b"dataWithBytes:length:"), raw, len(raw)
+        )
+        ns_img_alloc = msg0(get_class(b"NSImage"), sel_reg(b"alloc"))
+        ns_img = msg1_ptr(ns_img_alloc, sel_reg(b"initWithData:"), ns_data)
+        if ns_app and ns_img:
+            msg1_ptr(ns_app, sel_reg(b"setApplicationIconImage:"), ns_img)
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def activate_macos_app():
-    """Bring the Qt application to the foreground on macOS."""
+    """Set the macOS Dock icon and bring the Qt application to the foreground."""
+    set_macos_dock_icon()
     try:
         import ctypes
         import ctypes.util
 
         objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
-        objc.objc_getClass.restype = ctypes.c_void_p
-        objc.sel_registerName.restype = ctypes.c_void_p
-        objc.objc_msgSend.restype = ctypes.c_void_p
-        objc.objc_msgSend.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        ns_app = objc.objc_msgSend(
-            objc.objc_getClass(b"NSApplication"),
-            objc.sel_registerName(b"sharedApplication"),
+        get_class = objc.objc_getClass
+        get_class.argtypes = [ctypes.c_char_p]
+        get_class.restype = ctypes.c_void_p
+        sel_reg = objc.sel_registerName
+        sel_reg.argtypes = [ctypes.c_char_p]
+        sel_reg.restype = ctypes.c_void_p
+        msg0 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(
+            ("objc_msgSend", objc)
         )
-        objc.objc_msgSend(
-            ns_app, objc.sel_registerName(b"activateIgnoringOtherApps:"), True
-        )
+        msg_bool = ctypes.CFUNCTYPE(
+            None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool
+        )(("objc_msgSend", objc))
+        ns_app = msg0(get_class(b"NSApplication"), sel_reg(b"sharedApplication"))
+        if ns_app:
+            msg_bool(ns_app, sel_reg(b"activateIgnoringOtherApps:"), True)
     except Exception:
         pass
 
@@ -114,6 +175,22 @@ class MainWindow(QMainWindow):
 
     def _build_ui(self):
         self.tabs = CenteredTabs()
+
+        self.brand_widget = QWidget()
+        self.brand_widget.setObjectName("topBarBrand")
+        self.brand_widget.setToolTip("FLASH Treatment Planning System")
+        brand_layout = QHBoxLayout(self.brand_widget)
+        brand_layout.setContentsMargins(8, 2, 2, 2)
+        brand_layout.setSpacing(5)
+        self.brand_logo_label = QLabel()
+        self.brand_logo_label.setFixedSize(icons.TOPBAR_LOGO_SIZE, icons.TOPBAR_LOGO_SIZE)
+        self.brand_logo_label.setAlignment(Qt.AlignCenter)
+        self.brand_logo_label.setPixmap(icons.get_app_logo_pixmap(icons.TOPBAR_LOGO_SIZE))
+        brand_layout.addWidget(self.brand_logo_label)
+        self.brand_text_label = QLabel("FLASH")
+        self.brand_text_label.setObjectName("topBarBrandText")
+        brand_layout.addWidget(self.brand_text_label)
+        self.tabs.setCornerWidget(self.brand_widget, Qt.TopLeftCorner)
 
         self.theme_button = QToolButton()
         self.theme_button.setObjectName("themeToggle")
@@ -368,6 +445,7 @@ class MainWindow(QMainWindow):
                 bar.setTabTextColor(idx, active_color)
             else:
                 bar.setTabTextColor(idx, muted_color)
+        icons.apply_tab_icons(self, c)
 
     def navigate_to(self, key):
         """Switch to a tab by key and settle pending layout events."""

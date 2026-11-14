@@ -1,7 +1,6 @@
 """Shared base class and UI helpers for application panels."""
 
-from PySide6.QtCore import QSettings, QSize, Qt, QTimer
-from PySide6.QtGui import QIcon, QPixmap
+from PySide6.QtCore import QSettings, Qt, QTimer
 from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFrame,
@@ -16,6 +15,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import icons
+
 SIDEBAR_MIN_WIDTH = 200
 SIDEBAR_MAX_WIDTH = 900
 SIDEBAR_DEFAULT_WIDTH = 300
@@ -26,16 +27,6 @@ _SETTINGS_APP = "FLASH TPS"
 
 _sidebar_state = {"width": None}
 _sidebar_splitters = []
-_empty_header_icon = None
-
-
-def _header_icon():
-    global _empty_header_icon
-    if _empty_header_icon is None:
-        px = QPixmap(1, 1)
-        px.fill(Qt.transparent)
-        _empty_header_icon = QIcon(px)
-    return _empty_header_icon
 
 
 def _clamp_sidebar(width):
@@ -188,10 +179,10 @@ class BasePanel(QWidget):
 
         btn = QToolButton()
         btn.setObjectName("sectionHeader")
-        btn.setIcon(_header_icon())
-        btn.setIconSize(QSize(1, 1))
+        btn.setProperty("_section_title", title)
         btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         btn.setText(f"{'▾' if expanded else '▸'}  {title}")
+        icons.apply_section_header_icon(btn)
         btn.setCheckable(True)
         btn.setChecked(expanded)
         btn.setCursor(Qt.PointingHandCursor)
