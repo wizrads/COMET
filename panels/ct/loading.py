@@ -410,10 +410,13 @@ class LoadingMixin:
             QMessageBox.critical(self, "Error", f"Could not load RTStruct:\n{e}")
             return
 
-        name_to_roi = {
-            getattr(it, "ROIName", f"ROI_{it.ROINumber}"): int(it.ROINumber)
-            for it in getattr(self._rtstruct_ds, "StructureSetROISequence", [])
-        }
+        try:
+            name_to_roi = {
+                getattr(it, "ROIName", f"ROI_{it.ROINumber}"): int(it.ROINumber)
+                for it in getattr(self._rtstruct_ds, "StructureSetROISequence", [])
+            }
+        except Exception:
+            name_to_roi = {}
         opacity = self.struct_opacity_slider.value() / 100.0
         new_structures = {}
         skipped = [name for name, mask in masks.items() if mask is None]

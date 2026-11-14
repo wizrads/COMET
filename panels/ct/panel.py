@@ -6,12 +6,13 @@ redraws on resize/show.
 """
 
 import vtk
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QApplication,
     QLabel,
+    QMessageBox,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -378,8 +379,12 @@ class CTViewerPanel(
             self.busy = bool(text)
             if self.busy:
                 QApplication.setOverrideCursor(Qt.WaitCursor)
+                QApplication.instance().installEventFilter(self)
             else:
                 QApplication.restoreOverrideCursor()
+                QApplication.instance().removeEventFilter(self)
+                if self.app.statusBar().currentMessage() == self._busy_label.text():
+                    self.app.statusBar().clearMessage()
             for b in self._load_buttons:
                 b.setEnabled(not self.busy)
             self.busy_changed.emit(self.busy)
@@ -387,6 +392,13 @@ class CTViewerPanel(
         if text:
             self._busy_label.setText(text)
             self.app.statusBar().showMessage(text)
+
+    def eventFilter(self, obj, event):
+        # A message box during a load ends the busy look. It is modal, so no
+        # second load can start behind it.
+        if event.type() == QEvent.Show and isinstance(obj, QMessageBox):
+            self._set_busy(None)
+        return super().eventFilter(obj, event)
 
     def open_section(self, key):
         if not self._restoring:

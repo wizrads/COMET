@@ -14,7 +14,7 @@ from test_ui_smooth import REPO, _app, _settle  # noqa: E402  (sets up Qt/VTK)
 
 from PySide6.QtCore import QTimer  # noqa: E402
 from PySide6.QtGui import QColor, QImage  # noqa: E402
-from PySide6.QtWidgets import QMessageBox  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
 
 import session  # noqa: E402
 import utils  # noqa: E402
@@ -133,13 +133,22 @@ def test_second_load_refused_while_busy(monkeypatch):
     _close(w)
 
 
-def test_failed_read_restores_ui(monkeypatch, tmp_path):
+def test_failed_read_restores_ui(tmp_path):
     app, w, ct = _window()
-    calls = []
-    monkeypatch.setattr(QMessageBox, "critical",
-                        lambda *a, **k: calls.append(a))
+    w.show()
+    seen = []
+
+    def close_dialog():   # a real modal error box: record what is under it
+        box = QApplication.activeModalWidget()
+        seen.append((type(box).__name__, QApplication.overrideCursor(),
+                     ct.busy, ct._busy_strip.isHidden()))
+        box.done(0)
+
+    QTimer.singleShot(300, close_dialog)
     ct._on_load_rtdose_path("/nonexistent.dcm")
-    assert calls
+    assert seen == [("QMessageBox", None, False, True)]
+    assert QApplication.overrideCursor() is None
+    assert w.statusBar().currentMessage() != "Loading dose…"
     assert not ct.busy and ct._busy_strip.isHidden()
     assert all(b.isEnabled() for b in ct._load_buttons)
 
