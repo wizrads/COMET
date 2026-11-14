@@ -57,7 +57,7 @@ class ProfileWindow(QDialog):
         header = QLabel(
             f"{profile['view']}  ·  Length {profile['length_mm']:.2f} mm  ·  "
             f"{len(profile['distance'])} samples    "
-            f"({p0[0]:.1f}, {p0[1]:.1f}, {p0[2]:.1f}) → "
+            f"({p0[0]:.1f}, {p0[1]:.1f}, {p0[2]:.1f}) to "
             f"({p1[0]:.1f}, {p1[1]:.1f}, {p1[2]:.1f}) mm LPS"
         )
         header.setObjectName("mutedLabel")

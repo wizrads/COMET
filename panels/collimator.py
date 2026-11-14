@@ -1154,7 +1154,7 @@ class CollimatorPanel(BasePanel):
 
         _, tgt = self._collapsible_section("Target (PTV)", sb, expanded=True)
         self.ptv_label = QLabel(
-            "No Target (PTV) selected. Choose one in the CT tab (Structures → PTV)."
+            "No Target (PTV) selected. Choose one in the CT tab (Structures, Target PTV)."
         )
         self.ptv_label.setWordWrap(True)
         self.ptv_label.setObjectName("mutedLabel")
@@ -1399,7 +1399,7 @@ class CollimatorPanel(BasePanel):
                 )
             else:
                 self.ptv_label.setText(
-                    "No Target (PTV) selected. Choose one in the CT tab (Structures → PTV)."
+                    "No Target (PTV) selected. Choose one in the CT tab (Structures, Target PTV)."
                 )
             if hasattr(self.app, "update_workflow_status"):
                 self.app.update_workflow_status()
@@ -1459,7 +1459,7 @@ class CollimatorPanel(BasePanel):
                 QMessageBox.information(
                     self,
                     "No Target (PTV)",
-                    "Select a Target (PTV) in the CT tab (Structures → PTV) first.",
+                    "Select a Target (PTV) in the CT tab (Structures, Target PTV) first.",
                 )
             return
 

@@ -39,6 +39,7 @@ FORBIDDEN_UI_SUBSTRINGS = (
     "Color wash",
     "...",
     "->",
+    "→",
     "(cc)",
 )
 

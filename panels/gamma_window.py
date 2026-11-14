@@ -19,6 +19,7 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
 from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.figure import Figure
+from mpl_toolkits.axes_grid1 import make_axes_locatable
 import numpy as np
 import pymedphys
 from PySide6.QtCore import Qt
@@ -1154,9 +1155,7 @@ def _sample_profile_1d(
         if coords.size < 2:
             coords = np.linspace(ox_min, ox_max, 100)
         pts_q = np.column_stack([np.full_like(coords, cross_y), coords])
-        coord_label = (
-            f"Coronal X (mm)  [{res.edge_labels.get('L', 'R')} → {res.edge_labels.get('R', 'L')}]"
-        )
+        coord_label = "Coronal X (mm)"
         title = f"X Profile at Y = {cross_y:.2f} mm"
         marker_pos = cross_x
     else:
@@ -1164,9 +1163,7 @@ def _sample_profile_1d(
         if coords.size < 2:
             coords = np.linspace(oy_min, oy_max, 100)
         pts_q = np.column_stack([coords, np.full_like(coords, cross_x)])
-        coord_label = (
-            f"Coronal Y (mm)  [{res.edge_labels.get('B', 'I')} → {res.edge_labels.get('T', 'S')}]"
-        )
+        coord_label = "Coronal Y (mm)"
         title = f"Y Profile at X = {cross_x:.2f} mm"
         marker_pos = cross_y
 
@@ -1221,9 +1218,9 @@ class GammaWindow(QDialog):
     def __init__(self, ct_panel):
         super().__init__(ct_panel)
         self.ct = ct_panel
-        self.setWindowTitle("2D Film Gamma Analysis — Coronal")
+        self.setWindowTitle("2D Film Gamma Analysis (Coronal)")
         self.setWindowFlag(Qt.Window, True)
-        self.resize(1100, 800)
+        self.resize(1240, 820)
 
         self.last_result: GammaAnalysisResult | None = None
         self.crosshair_xy: tuple[float, float] | None = None
@@ -1277,6 +1274,7 @@ class GammaWindow(QDialog):
 
         row1 = QHBoxLayout()
         row1.setSpacing(6)
+        row1.addStretch(1)
 
         row1.addWidget(self._field_lbl("Preset:"))
         self.preset_combo = QComboBox()
@@ -1350,6 +1348,7 @@ class GammaWindow(QDialog):
 
         row2 = QHBoxLayout()
         row2.setSpacing(6)
+        row2.addStretch(1)
 
         row2.addWidget(self._field_lbl("Channel:"))
         self.channel_combo = QComboBox()
@@ -1392,7 +1391,7 @@ class GammaWindow(QDialog):
         self.body_mask_cb.toggled.connect(self._on_body_mask_toggled)
         row2.addWidget(self.body_mask_cb)
 
-        row2.addStretch(1)
+        row2.addSpacing(10)
 
         self.recompute_btn = QPushButton("Recompute")
         self.recompute_btn.setObjectName("primaryButton")
@@ -1409,6 +1408,7 @@ class GammaWindow(QDialog):
         self.export_pdf_btn.setToolTip("Export publication-quality white-canvas 2D Gamma QA report to PDF.")
         self.export_pdf_btn.clicked.connect(self._on_export_pdf)
         row2.addWidget(self.export_pdf_btn)
+        row2.addStretch(1)
 
         ctrl_vbox.addLayout(row2)
 
@@ -1416,6 +1416,7 @@ class GammaWindow(QDialog):
         cal_row = QHBoxLayout(self._cal_params_widget)
         cal_row.setContentsMargins(0, 2, 0, 0)
         cal_row.setSpacing(6)
+        cal_row.addStretch(1)
         cal_row.addWidget(self._field_lbl("Batch Curve  D = a·netOD + b·netODⁿ :"))
         cal_row.addWidget(self._field_lbl("a:"))
         self.cal_a_spin = NoScrollDoubleSpinBox()
@@ -1462,7 +1463,7 @@ class GammaWindow(QDialog):
         kpi_row.setContentsMargins(10, 5, 10, 5)
         kpi_row.setSpacing(14)
 
-        self.pass_rate_lbl = QLabel("Gamma Pass Rate (γ ≤ 1): —")
+        self.pass_rate_lbl = QLabel("Gamma Pass Rate (γ ≤ 1): N/A")
         kpi_row.addWidget(self.pass_rate_lbl)
 
         self.kpi_details_lbl = QLabel("")
@@ -1715,7 +1716,7 @@ class GammaWindow(QDialog):
             self.last_result = None
             self._last_state_key = None
             self._refresh_kpi_labels(
-                missing_msg="Film or RT Dose unavailable — load CT, RT Dose, and film image."
+                missing_msg="Film or RT Dose unavailable: load CT, RT Dose, and film image."
             )
             self.figure.clear()
             self.canvas.draw_idle()
@@ -1836,7 +1837,7 @@ class GammaWindow(QDialog):
         c = theme.current_colors()
         res = self.last_result
         if res is None:
-            self.pass_rate_lbl.setText("Gamma Pass Rate (γ ≤ 1): —")
+            self.pass_rate_lbl.setText("Gamma Pass Rate (γ ≤ 1): N/A")
             self.pass_rate_lbl.setStyleSheet(
                 f"color: {c['muted']}; font-size: 13.5px; font-weight: 700;"
             )
@@ -1850,8 +1851,8 @@ class GammaWindow(QDialog):
             max_str = f"{res.max_gamma:.2f}"
         else:
             self.pass_rate_lbl.setText("Gamma Pass Rate (γ ≤ 1): N/A")
-            mean_str = "—"
-            max_str = "—"
+            mean_str = "N/A"
+            max_str = "N/A"
         self.pass_rate_lbl.setStyleSheet(
             f"color: {col}; font-size: 13.5px; font-weight: 700;"
         )
@@ -1930,18 +1931,19 @@ class GammaWindow(QDialog):
         configure_mpl_typography()
         gs = fig.add_gridspec(
             2,
-            2,
-            left=0.07,
-            right=0.96,
+            1,
+            left=0.055,
+            right=0.965,
             top=0.93,
             bottom=0.09,
-            wspace=0.28,
             hspace=0.34,
+            height_ratios=[1.35, 1.0],
         )
-        ax_ref = fig.add_subplot(gs[0, 0])
-        ax_film = fig.add_subplot(gs[0, 1])
-        ax_gamma = fig.add_subplot(gs[1, 0])
-        ax_prof = fig.add_subplot(gs[1, 1])
+        gs_top = gs[0].subgridspec(1, 3, wspace=0.28)
+        ax_ref = fig.add_subplot(gs_top[0, 0])
+        ax_film = fig.add_subplot(gs_top[0, 1])
+        ax_gamma = fig.add_subplot(gs_top[0, 2])
+        ax_prof = fig.add_subplot(gs[1])
 
         if not publication:
             apply_mpl_theme(fig, [ax_ref, ax_film, ax_gamma, ax_prof], colors)
@@ -1956,8 +1958,8 @@ class GammaWindow(QDialog):
             self.vmax_dose = vmax_dose
 
         dose_cmap = mpl.colormaps["turbo"]
-        x_lbl = f"Coronal X (mm)  [{res.edge_labels.get('L', 'R')} → {res.edge_labels.get('R', 'L')}]"
-        y_lbl = f"Coronal Y (mm)  [{res.edge_labels.get('B', 'I')} → {res.edge_labels.get('T', 'S')}]"
+        x_lbl = "Coronal X (mm)"
+        y_lbl = "Coronal Y (mm)"
 
         # 1) TOPAS Reference Dose
         im_ref = ax_ref.imshow(
@@ -1970,7 +1972,7 @@ class GammaWindow(QDialog):
             aspect="equal",
             interpolation="bilinear",
         )
-        ax_ref.set_title("TOPAS Reference Dose", pad=6)
+        ax_ref.set_title("TOPAS Reference Dose", fontsize=11.5, pad=6)
 
         # 2) Registered Film Dose
         film_disp = np.where(res.in_film_mask, res.dose_eval, np.nan)
@@ -1989,7 +1991,7 @@ class GammaWindow(QDialog):
             if res.calibration_mode == CAL_RELATIVE
             else "Registered Film Dose"
         )
-        ax_film.set_title(film_title, pad=6)
+        ax_film.set_title(film_title, fontsize=11.5, pad=6)
 
         # 3) 2D Gamma Map
         # Subtle underlay of reference dose contour structure so anatomy/beam context is clear
@@ -2017,7 +2019,8 @@ class GammaWindow(QDialog):
         )
         pr_txt = f"{res.pass_rate:.1f}% pass" if np.isfinite(res.pass_rate) else "N/A"
         ax_gamma.set_title(
-            f"2D Gamma Map γ(x, y) — {pr_txt}",
+            f"2D Gamma Map ({pr_txt})",
+            fontsize=11.5,
             pad=6,
         )
 
@@ -2058,9 +2061,19 @@ class GammaWindow(QDialog):
             )
             crosshair_pairs.append((hline, vline))
 
-            cb = fig.colorbar(im_obj, ax=ax_2d, fraction=0.045, pad=0.03, shrink=0.92)
-            cb.set_label(cbar_lbl, fontsize=10.0, fontweight="bold", color="#111827" if publication else colors["text"])
-            cb.ax.tick_params(labelsize=9.5, colors="#374151" if publication else colors["muted"])
+            divider = make_axes_locatable(ax_2d)
+            cax = divider.append_axes("right", size="5%", pad=0.08)
+            cb = fig.colorbar(im_obj, cax=cax)
+            cb.set_label(
+                cbar_lbl,
+                fontsize=10.0,
+                fontweight="bold",
+                color="#111827" if publication else colors["text"],
+            )
+            cb.ax.tick_params(
+                labelsize=9.5,
+                colors="#374151" if publication else colors["muted"],
+            )
             cb.outline.set_edgecolor("#cbd5e1" if publication else colors["border_hi"])
             cb.outline.set_linewidth(0.7)
             if cbar_lbl == "γ":
@@ -2214,7 +2227,7 @@ class GammaWindow(QDialog):
         norm_tag = "Local" if res.is_local else "Global (Van Dyk)"
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
-            w.writerow(["# FLASH TPS — 2D Film Gamma Analysis"])
+            w.writerow(["# FLASH TPS: 2D Film Gamma Analysis"])
             w.writerow([
                 "# Pass Rate (%)",
                 f"{res.pass_rate:.2f}" if np.isfinite(res.pass_rate) else "N/A",

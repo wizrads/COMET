@@ -236,7 +236,7 @@ def edge_labels(dc_tuple, F, G, N):
 
     dc_tuple:  reslice direction cosines in image space
                (right_x,y,z, up_x,y,z, normal_x,y,z)
-    Image axes map to patient LPS via: image-X→F, image-Y→G, image-Z→N.
+    Image axes map to patient LPS via: image-X to F, image-Y to G, image-Z to N.
     Returns dict {'L', 'R', 'T', 'B'} — left/right/top/bottom of the display.
     """
     r_img = dc_tuple[0:3]
@@ -365,7 +365,7 @@ def update_rulers(bottom_axis, left_axis, bounds):
     left_axis.SetLabelFormat("%.1f" if step_y < 1.0 else "%.0f")
 
 def _vtk_to_sitk(image, F, G, N):
-    """vtkImageData → SimpleITK image (LPS-internal) with given direction cosines."""
+    """vtkImageData to SimpleITK image (LPS-internal) with given direction cosines."""
     import SimpleITK as sitk
 
     dims = image.GetDimensions()
@@ -389,7 +389,7 @@ def _vtk_to_sitk(image, F, G, N):
 def save_nifti(image, F, G, N, output_path):
     """Save vtkImageData as NIfTI in canonical LPS orientation.
 
-    SimpleITK is LPS-internal and handles the LPS→RAS sform conversion
+    SimpleITK is LPS-internal and handles the LPS to RAS sform conversion
     automatically. We canonicalize to "LPS" (right-handed, +determinant)
     before writing so any reader — VTK, nibabel, ITK-SNAP, Slicer — reads
     back the same sform without qfac ambiguity.
@@ -398,7 +398,7 @@ def save_nifti(image, F, G, N, output_path):
 
     img = sitk.DICOMOrient(_vtk_to_sitk(image, F, G, N), "LPS")
     sitk.WriteImage(img, output_path)
-    print(f"Saved NIfTI → {output_path}")
+    print(f"Saved NIfTI to {output_path}")
 
 
 def save_dicom(image, F, G, N, output_dir, source_reader=None, dicom_series_path=None):
@@ -413,7 +413,7 @@ def save_dicom(image, F, G, N, output_dir, source_reader=None, dicom_series_path
         _save_dicom_with_metadata(image, F, G, N, dicom_series_path, output_dir)
     else:
         _save_dicom_from_vtk(image, F, G, N, output_dir)
-    print(f"Saved DICOM series → {output_dir}/")
+    print(f"Saved DICOM series to {output_dir}/")
 
 
 def _save_dicom_with_metadata(image, F, G, N, src_dir, output_dir):

@@ -43,7 +43,12 @@ from panels.gamma_window import (  # noqa: E402
     extract_coronal_reference_dose,
 )
 import session  # noqa: E402
-from test_tps_terminology import FORBIDDEN_UI_SUBSTRINGS  # noqa: E402
+from test_tps_terminology import FORBIDDEN_UI_SUBSTRINGS as _BASE_FORBIDDEN_UI_SUBSTRINGS  # noqa: E402
+
+FORBIDDEN_UI_SUBSTRINGS = (
+    *_BASE_FORBIDDEN_UI_SUBSTRINGS,
+    *(() if "→" in _BASE_FORBIDDEN_UI_SUBSTRINGS else ("→",)),
+)
 
 
 def _write_coronal_test_ct(
@@ -394,7 +399,20 @@ def test_click_updates_1d_crosshair_theme_exports_and_terminology(film_ct_env):
     gw.profile_axis_combo.setCurrentText(PROFILE_Y)
     _settle(app)
     assert f"X = {gw.crosshair_xy[0]:.2f} mm" in gw._ax_prof.get_title()
+    assert gw._ax_prof.get_xlabel() == "Coronal Y (mm)"
+    assert "→" not in gw._ax_prof.get_xlabel()
     gw.profile_axis_combo.setCurrentText(PROFILE_X)
+    _settle(app)
+    assert gw._ax_prof.get_xlabel() == "Coronal X (mm)"
+
+    # Verify balanced 2-row clinical layout: 3 side-by-side 2D maps on top, full-width 1D profile below
+    gw.canvas.draw()
+    b_ref, b_film, b_gamma = [ax.get_position() for ax in gw._2d_axes]
+    b_prof = gw._ax_prof.get_position()
+    assert b_ref.x0 < b_film.x0 < b_gamma.x0
+    assert abs(b_ref.y0 - b_film.y0) < 0.02 and abs(b_film.y0 - b_gamma.y0) < 0.02
+    assert b_prof.y1 < b_ref.y0
+    assert b_prof.width > 0.80  # Full-width bottom profile row
 
     # Theme toggle updates GammaWindow cleanly via QApplication.topLevelWidgets()
     win._on_toggle_theme()
@@ -412,7 +430,19 @@ def test_click_updates_1d_crosshair_theme_exports_and_terminology(film_ct_env):
     with open(pdf_out, "rb") as f:
         assert f.read(4) == b"%PDF"
 
-    # Strict clinical TPS terminology check across all GammaWindow widgets & combos
+    # Strict clinical TPS terminology & no-arrow check across GammaWindow title, axes, widgets & combos
+    assert "→" in FORBIDDEN_UI_SUBSTRINGS
+    for bad in FORBIDDEN_UI_SUBSTRINGS:
+        assert bad not in gw.windowTitle(), f"Forbidden {bad!r} in windowTitle: {gw.windowTitle()!r}"
+    for ax in [*gw._2d_axes, gw._ax_prof]:
+        for axis_txt in (ax.get_xlabel(), ax.get_ylabel(), ax.get_title()):
+            assert "→" not in axis_txt, f"Arrow in GammaWindow axis text: {axis_txt!r}"
+            for bad in FORBIDDEN_UI_SUBSTRINGS:
+                assert bad not in axis_txt, f"Forbidden {bad!r} in GammaWindow axis text: {axis_txt!r}"
+    for ax_2d in gw._2d_axes:
+        assert ax_2d.get_xlabel() == "Coronal X (mm)"
+        assert ax_2d.get_ylabel() == "Coronal Y (mm)"
+
     for cls in (QPushButton, QLabel, QCheckBox):
         for w_child in gw.findChildren(cls):
             for txt in (w_child.text().strip(), w_child.toolTip().strip()):

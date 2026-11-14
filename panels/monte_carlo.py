@@ -67,9 +67,12 @@ from panels.mc_helpers import (
     _is_uncertainty_dcm,
     _parse_phsp_header,
     _set_topas,
+    adaptive_history_count_interval,
+    apply_adaptive_history_interval,
     clamp_show_specific_slices,
     extract_total_histories,
     find_aperture_components,
+    format_display_rate,
     format_elapsed,
     format_throughput_eta,
     inspect_ap_file,
@@ -219,6 +222,8 @@ class MonteCarloPanel(BasePanel):
     )
     _DEFAULT_OUTPUT_DIR = _PROJECT_ROOT / "mc_runs"
     _FLUSH_INTERVAL_MS = 30
+    _META_UPDATE_INTERVAL_S = 1.0
+    _RATE_WINDOW_S = 8.0
     _MACOS_DYLD_CANDIDATES = (
         "/Applications/TOPAS/OpenTOPAS-install/lib",
         "/Applications/GEANT4/geant4-install/lib",
@@ -322,8 +327,14 @@ class MonteCarloPanel(BasePanel):
         self._current_history = 0
         self._saw_history_line = False
         self._current_run: int | None = None
+        self._last_meta_update_mono: float | None = None
+        self._history_samples: deque[tuple[float, int]] = deque()
+        self._first_history_mono: float | None = None
         self._smoothed_rate_hps: float | None = None
         self._last_rate_sample: tuple[float, int] | None = None
+        self._last_rate_hist: int = 0
+        self._displayed_eta_s: float | None = None
+        self._last_eta_mono: float | None = None
 
         super().__init__(app)
 
@@ -1211,12 +1222,12 @@ class MonteCarloPanel(BasePanel):
                 )
             elif not is_identity:
                 self._pf_ct.set_full_text(
-                    f"✓ {dim_str} (reoriented → DICOM export)",
+                    f"✓ {dim_str} (reoriented, DICOM export)",
                     tooltip=f"Reoriented CT ({dim_str}) — exported as canonical LPS DICOM into {self.output_dir}",
                 )
             else:
                 self._pf_ct.set_full_text(
-                    f"✓ {dim_str} (NIfTI → DICOM export)",
+                    f"✓ {dim_str} (NIfTI, DICOM export)",
                     tooltip=f"NIfTI CT ({dim_str}) — exported as canonical LPS DICOM into {self.output_dir}",
                 )
         else:
@@ -1259,7 +1270,7 @@ class MonteCarloPanel(BasePanel):
             elif len(ap_comps) == 1:
                 _set_label_state(self._pf_aperture, "statusReady")
                 self._pf_aperture.set_full_text(
-                    f"✓ {ap_name}{dims_sfx} → {ap_comps[0]}",
+                    f"✓ {ap_name}{dims_sfx} ({ap_comps[0]})",
                     tooltip=f"Aperture: {self.aperture_file}\nTarget component: {ap_comps[0]}",
                 )
             elif len(ap_comps) > 1:
@@ -1766,7 +1777,7 @@ class MonteCarloPanel(BasePanel):
                 QMessageBox.information(
                     self,
                     "No Target (PTV)",
-                    "Select a Target (PTV) in the CT tab (Structures → PTV) first.",
+                    "Select a Target (PTV) in the CT tab (Structures, Target PTV) first.",
                 )
             return False
 
@@ -2009,7 +2020,7 @@ class MonteCarloPanel(BasePanel):
                 )
         elif not preview and self._override_histories_requested():
             content = self._replace_source_histories(content, int(self.num_histories))
-            log(f"  [Histories] override → {int(self.num_histories):,}\n")
+            log(f"  [Histories] override: {int(self.num_histories):,}\n")
 
         if not preview and self.num_threads is not None:
             content = _set_topas(
@@ -2028,7 +2039,7 @@ class MonteCarloPanel(BasePanel):
                         content, f"s:Ge/{name}/FileFormat", '"XYCoordinates"'
                     )
                 log(
-                    f"  [Aperture] {Path(self.aperture_file).name} → {', '.join(names)}\n"
+                    f"  [Aperture] {Path(self.aperture_file).name} applied to {', '.join(names)}\n"
                 )
                 ap_info = self._inspect_cached_aperture(self.aperture_file)
                 rmax_map = inspect_aperture_rmax_mm(content, names)
@@ -2075,6 +2086,14 @@ class MonteCarloPanel(BasePanel):
             )
             for note in clamped_notes:
                 log(f"  [CT slice clamp] {note}\n")
+
+        if not preview:
+            est_total = self._extract_total_histories(content)
+            content, scaled_step = apply_adaptive_history_interval(content, est_total)
+            if scaled_step is not None:
+                log(
+                    f"  [Progress] Ts/ShowHistoryCountAtInterval = {scaled_step:,}\n"
+                )
 
         return (
             self._apply_preview_settings(content)
@@ -2170,7 +2189,7 @@ class MonteCarloPanel(BasePanel):
             if not dry_run:
                 try:
                     Path(dicom_dir).parent.mkdir(parents=True, exist_ok=True)
-                    log(f"  [CT] exporting {reason} CT as DICOM → {dicom_dir}/\n")
+                    log(f"  [CT] exporting {reason} CT as DICOM to {dicom_dir}/\n")
                     from utils import save_dicom
 
                     save_dicom(
@@ -2383,30 +2402,100 @@ class MonteCarloPanel(BasePanel):
             self._lbl_state_badge.setStyleSheet("")
             _set_state_object_name(self._lbl_state_badge, "stepPending")
 
-    def _sample_throughput_rate(self, now_mono: float, elapsed_s: float) -> float | None:
-        if self._current_history <= 0 or elapsed_s < 0.5:
+    def _reset_progress_tracking(self) -> None:
+        self._last_meta_update_mono = None
+        self._history_samples.clear()
+        self._first_history_mono = None
+        self._smoothed_rate_hps = None
+        self._last_rate_sample = None
+        self._last_rate_hist = 0
+        self._displayed_eta_s = None
+        self._last_eta_mono = None
+
+    def _record_history_sample(self, now_mono: float, history_count: int) -> None:
+        if history_count <= 0:
+            return
+        if self._first_history_mono is None:
+            self._first_history_mono = now_mono
+        if self._history_samples and abs(now_mono - self._history_samples[-1][0]) < 1e-6:
+            self._history_samples[-1] = (now_mono, history_count)
+        else:
+            self._history_samples.append((now_mono, history_count))
+        while (
+            len(self._history_samples) >= 2
+            and (now_mono - self._history_samples[0][0]) > self._RATE_WINDOW_S
+            and (self._history_samples[-1][0] - self._history_samples[1][0]) >= 1.0
+        ):
+            self._history_samples.popleft()
+
+    def _sample_throughput_rate(self, now_mono: float, _elapsed_s: float = 0.0) -> float | None:
+        if (
+            self._current_history <= 0
+            or self._first_history_mono is None
+            or len(self._history_samples) < 2
+        ):
             return None
-        avg_rate = self._current_history / elapsed_s
-        if self._last_rate_sample is None:
-            self._last_rate_sample = (now_mono, self._current_history)
-            self._smoothed_rate_hps = avg_rate
+        while (
+            len(self._history_samples) >= 2
+            and (now_mono - self._history_samples[0][0]) > self._RATE_WINDOW_S
+            and (self._history_samples[-1][0] - self._history_samples[1][0]) >= 1.0
+        ):
+            self._history_samples.popleft()
+
+        t_window_start, h_window_start = self._history_samples[0]
+        t_latest, h_latest = self._history_samples[-1]
+        if (t_latest - self._first_history_mono) < 1.0:
+            return None
+        dt_win = t_latest - t_window_start
+        dh_win = h_latest - h_window_start
+        if dt_win <= 1e-6 or dh_win <= 0:
             return self._smoothed_rate_hps
 
-        prev_mono, prev_hist = self._last_rate_sample
-        dt = now_mono - prev_mono
-        dh = self._current_history - prev_hist
-        if dt >= 0.25 and dh > 0:
-            inst_rate = dh / dt
-            base = self._smoothed_rate_hps if self._smoothed_rate_hps is not None else avg_rate
-            self._smoothed_rate_hps = 0.65 * base + 0.35 * inst_rate
-            self._last_rate_sample = (now_mono, self._current_history)
-        elif self._smoothed_rate_hps is None:
-            self._smoothed_rate_hps = avg_rate
-        else:
-            self._smoothed_rate_hps = 0.8 * self._smoothed_rate_hps + 0.2 * avg_rate
+        window_rate = dh_win / dt_win
+        if self._smoothed_rate_hps is None:
+            self._smoothed_rate_hps = window_rate
+            self._last_rate_hist = h_latest
+            self._last_rate_sample = (t_latest, h_latest)
+        elif h_latest != self._last_rate_hist:
+            self._smoothed_rate_hps = 0.75 * self._smoothed_rate_hps + 0.25 * window_rate
+            self._last_rate_hist = h_latest
+            self._last_rate_sample = (t_latest, h_latest)
         return self._smoothed_rate_hps
 
-    def _update_progress_widgets(self):
+    def _sample_stabilized_eta(
+        self,
+        now_mono: float,
+        total: int | None,
+        rate: float | None,
+    ) -> float | None:
+        if (
+            rate is None
+            or rate <= 0.0
+            or total is None
+            or total <= self._current_history
+        ):
+            self._displayed_eta_s = None
+            self._last_eta_mono = None
+            return None
+
+        raw_eta = max(0.0, (total - self._current_history) / rate)
+        prev_eta = self._displayed_eta_s
+        prev_mono = self._last_eta_mono
+        if prev_eta is None or prev_mono is None:
+            eta = raw_eta
+        else:
+            dt = max(0.0, now_mono - prev_mono)
+            stepped = max(0.0, prev_eta - dt)
+            if abs(raw_eta - stepped) <= max(3.0, 0.12 * raw_eta):
+                eta = stepped
+            else:
+                eta = 0.7 * stepped + 0.3 * raw_eta
+
+        self._displayed_eta_s = max(0.0, eta)
+        self._last_eta_mono = now_mono
+        return self._displayed_eta_s
+
+    def _update_progress_widgets(self, force: bool = False):
         if not hasattr(self, "_progress_bar"):
             return
         now_mono = time.monotonic()
@@ -2415,43 +2504,66 @@ class MonteCarloPanel(BasePanel):
             if self._sim_start_mono is not None
             else 0.0
         )
-        el_txt = _format_elapsed(elapsed_s)
-        run_prefix = f"Run {self._current_run} · " if self._current_run is not None else ""
 
         if self._run_status == "Running":
             total = self._target_histories
-            rate = self._sample_throughput_rate(now_mono, elapsed_s)
-            rate_sfx = format_throughput_eta(
-                self._current_history, total, elapsed_s, rate_hps=rate
-            )
-            if total and total > 0 and (self._current_history > 0 or self._saw_history_line):
+            has_hist = self._current_history > 0 or self._saw_history_line
+            if total and total > 0 and has_hist:
                 permille = min(1000, int(round(1000.0 * self._current_history / total)))
                 pct = min(100.0, 100.0 * self._current_history / total)
                 self._progress_bar.setRange(0, 1000)
                 self._progress_bar.setValue(permille)
                 self._progress_bar.setTextVisible(True)
                 self._progress_bar.setFormat(f"{pct:.0f}%")
+            else:
+                self._progress_bar.setRange(0, 0)
+                self._progress_bar.setTextVisible(False)
+
+            should_update_meta = (
+                force
+                or self._sim_start_mono is None
+                or self._last_meta_update_mono is None
+                or (now_mono - self._last_meta_update_mono) >= self._META_UPDATE_INTERVAL_S
+            )
+            if not should_update_meta:
+                return
+
+            self._last_meta_update_mono = now_mono
+            el_txt = _format_elapsed(elapsed_s)
+            run_prefix = f"Run {self._current_run} · " if self._current_run is not None else ""
+            rate = self._sample_throughput_rate(now_mono, elapsed_s)
+            eta_s = self._sample_stabilized_eta(now_mono, total, rate)
+            rate_sfx = (
+                format_throughput_eta(
+                    self._current_history,
+                    total,
+                    max(elapsed_s, 1.0),
+                    rate_hps=rate,
+                    eta_s=eta_s,
+                )
+                if rate is not None and rate > 0
+                else ""
+            )
+            if total and total > 0 and has_hist:
                 self._lbl_progress_meta.setText(
                     f"{run_prefix}Elapsed {el_txt} · {self._current_history:,} / {total:,} histories{rate_sfx}"
                 )
             elif total and total > 0:
-                self._progress_bar.setRange(0, 0)
-                self._progress_bar.setTextVisible(False)
                 self._lbl_progress_meta.setText(
                     f"{run_prefix}Elapsed {el_txt} · 0 / {total:,} histories"
                 )
             else:
-                self._progress_bar.setRange(0, 0)
-                self._progress_bar.setTextVisible(False)
                 hist_sfx = (
                     f" · {self._current_history:,} histories{rate_sfx}"
-                    if self._current_history > 0 or self._saw_history_line
+                    if has_hist
                     else ""
                 )
                 self._lbl_progress_meta.setText(f"{run_prefix}Elapsed {el_txt}{hist_sfx}")
 
     def _parse_progress_from_chunk(self, chunk: str):
         updated = False
+        prev_hist = self._current_history
+        prev_saw = self._saw_history_line
         for m in _STDOUT_RUN_RE.finditer(chunk):
             raw_run = m.group(1) or m.group(2) or m.group(3)
             if raw_run is not None:
@@ -2473,8 +2585,15 @@ class MonteCarloPanel(BasePanel):
                     self._target_histories = tot
                     updated = True
 
+        if self._current_history > prev_hist and self._current_history > 0:
+            self._record_history_sample(time.monotonic(), self._current_history)
+
         if updated:
-            self._update_progress_widgets()
+            force_meta = (
+                (prev_hist == 0 and self._current_history > 0)
+                or (not prev_saw and self._saw_history_line and self._current_history == 0)
+            )
+            self._update_progress_widgets(force=force_meta)
 
     def _on_run_mc(self):
         if not self._require_topas_executable():
@@ -2511,8 +2630,7 @@ class MonteCarloPanel(BasePanel):
         self._current_history = 0
         self._saw_history_line = False
         self._current_run = None
-        self._smoothed_rate_hps = None
-        self._last_rate_sample = None
+        self._reset_progress_tracking()
 
         try:
             proc = subprocess.Popen(
@@ -2532,7 +2650,7 @@ class MonteCarloPanel(BasePanel):
             return
 
         self._set_run_badge("Running")
-        self._update_progress_widgets()
+        self._update_progress_widgets(force=True)
         self._flush_timer.start()
 
         self._console_sig.emit(
@@ -2585,7 +2703,7 @@ class MonteCarloPanel(BasePanel):
         self._console_sig.emit(
             f"--- Preview Launched (PID {self.preview_process.pid}) ---\n"
             f"Preview file: {preview_path}\n"
-            "Close via 'exit' in the TOPAS command prompt or File → Quit.\n\n"
+            "Close via 'exit' in the TOPAS command prompt or closing the preview window.\n\n"
         )
 
     def _on_stop_mc(self):
@@ -2597,6 +2715,7 @@ class MonteCarloPanel(BasePanel):
         self.console_output.clear()
         if self._run_status != "Running":
             self._set_run_badge("Idle")
+            self._reset_progress_tracking()
             self._progress_bar.setRange(0, 100)
             self._progress_bar.setValue(0)
             self._progress_bar.setTextVisible(False)
@@ -2672,9 +2791,9 @@ class MonteCarloPanel(BasePanel):
             else 0.0
         )
         el_txt = _format_elapsed(elapsed_s)
+        final_rate = self._smoothed_rate_hps
         self._sim_start_mono = None
-        self._smoothed_rate_hps = None
-        self._last_rate_sample = None
+        self._reset_progress_tracking()
 
         self._refresh_run_state()
         self._cleanup_phsp_temp()
@@ -2688,9 +2807,14 @@ class MonteCarloPanel(BasePanel):
             self._progress_bar.setTextVisible(True)
             self._progress_bar.setFormat("100%")
             hist_done = self._current_history or self._target_histories or 0
+            eff_rate = (
+                final_rate
+                if final_rate is not None and final_rate > 0
+                else (hist_done / elapsed_s if hist_done > 0 and elapsed_s >= 0.5 else None)
+            )
             rate_sfx = (
-                f" ({hist_done / elapsed_s:,.0f}/s)"
-                if hist_done > 0 and elapsed_s >= 0.5
+                f" ({format_display_rate(eff_rate)})"
+                if eff_rate is not None and eff_rate > 0
                 else ""
             )
             hist_sfx = f" · {hist_done:,} histories{rate_sfx}" if hist_done > 0 else ""
@@ -2881,7 +3005,7 @@ class MonteCarloPanel(BasePanel):
                 self._console_sig.emit(
                     "Output files:\n"
                     + "\n".join(f"  {p}" for p in other)
-                    + "\n(No DICOM RT Dose found — load manually via CT → Data.)\n"
+                    + "\n(No DICOM RT Dose found: load manually via the CT Data section.)\n"
                 )
             return
 
@@ -2913,7 +3037,7 @@ class MonteCarloPanel(BasePanel):
         if reply != QMessageBox.Yes:
             self._console_sig.emit(
                 f"Dose output ready: {dose_path}\n"
-                "(Load later via Load into CT & DVH, Load Dose Output…, or CT → Data → Load RT Dose…)\n"
+                "(Load later via Load into CT & DVH, Load Dose Output…, or Load RT Dose… in the CT Data section.)\n"
             )
             return
 

@@ -558,7 +558,7 @@ class StructuresMixin:
 
         self.app.statusBar().showMessage(
             f"Exported Structure Set ({n_pts_moved} points shifted by "
-            f"{shift_y:.2f} mm) → {out_path}"
+            f"{shift_y:.2f} mm) to {out_path}"
         )
         QMessageBox.information(
             self, "Export Complete",

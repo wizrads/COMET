@@ -46,7 +46,10 @@ from PySide6.QtWidgets import QFileDialog, QMessageBox, QScrollArea, QToolButton
 from main_window import MainWindow
 from panels.collimator import compute_ptv_cax_shift_mm
 from panels.mc_helpers import (
+    adaptive_history_count_interval,
+    apply_adaptive_history_interval,
     clamp_show_specific_slices,
+    format_display_rate,
     format_throughput_eta,
     inspect_ap_file,
     inspect_aperture_rmax_mm,
@@ -245,7 +248,7 @@ def test_mc_helpers_ap_rmax_slice_clamp_paths_throughput_and_dose(tmp_path):
     assert "iv:Ge/Patient/ShowSpecificSlicesX = 1 -1 # center slice" in clamped
     assert "iv:Ge/Patient/ShowSpecificSlicesY = 2 0 15" in clamped
     assert "iv:Ge/Patient/ShowSpecificSlicesZ = 1 10 # hardcoded large CT" in clamped
-    assert len(notes) == 1 and "ShowSpecificSlicesZ" in notes[0] and "→" in notes[0]
+    assert len(notes) == 1 and "ShowSpecificSlicesZ" in notes[0] and "clamped to" in notes[0]
 
     # 5. resolve_template_relative_paths resolves ../ includes & relative InputFile
     sub_tpl_dir = tmp_path / "data" / "topas_templates"
@@ -726,8 +729,13 @@ def test_batched_streaming_throughput_eta_lifecycle_and_exit_states(win, tmp_pat
     assert mc.is_running()
     assert mc._lbl_state_badge.text() == "Running"
 
-    # Backdate _sim_start_mono by 2.0 s so live throughput & ETA activate deterministically
-    mc._sim_start_mono = time.monotonic() - 2.0
+    # Backdate _sim_start_mono and seed an initial post-startup sample 1.2 s ago so
+    # sliding-window transport throughput & ETA activate deterministically on the next chunk.
+    now_ref = time.monotonic()
+    mc._sim_start_mono = now_ref - 2.0
+    mc._first_history_mono = now_ref - 1.2
+    mc._history_samples.append((now_ref - 1.2, 10))
+    mc._last_meta_update_mono = now_ref - 1.2
 
     burst = [f"Info line {i}\n" for i in range(600)]
     burst.append("G4WT0 > Begin processing for Run: 0, History: 0\n")
@@ -943,3 +951,131 @@ def test_real_opentopas_phsp_bev_end_to_end(win, tmp_path):
     w.navigate_to("dvh")
     _settle(app, 8)
     assert dvh.metrics_table.rowCount() >= 1
+
+
+def test_progress_1hz_throttle_startup_delay_eta_stability_and_adaptive_interval(
+    win, tmp_path, monkeypatch
+):
+    w, _app_inst = win
+    mc = w.mc_panel
+
+    # (c) Adaptive Ts/ShowHistoryCountAtInterval scaling for large runs
+    assert adaptive_history_count_interval(100) is None
+    assert adaptive_history_count_interval(19_999) is None
+    assert adaptive_history_count_interval(100_000) == 1_000
+    assert adaptive_history_count_interval(1_000_000) == 10_000
+    assert adaptive_history_count_interval(10_000_000) == 100_000
+    assert format_display_rate(8259.0) == "8,300/s"
+    assert format_display_rate(347.0) == "350/s"
+
+    unchanged_small, step_small = apply_adaptive_history_interval(
+        "i:Ts/ShowHistoryCountAtInterval = 100\n", 10_000
+    )
+    assert step_small is None and "ShowHistoryCountAtInterval = 100" in unchanged_small
+
+    unchanged_zero, step_zero = apply_adaptive_history_interval(
+        "i:Ts/ShowHistoryCountAtInterval = 0\n", 1_000_000
+    )
+    assert step_zero is None and "ShowHistoryCountAtInterval = 0" in unchanged_zero
+
+    phsp_file = _write_sample_phsp(tmp_path, stem="phsp_1m", orig_hist=100)
+    mc._rb_phsp_mode.setChecked(True)
+    mc.set_template_file(str(PHSP_TEMPLATE), save=False)
+    mc.set_phsp_file(str(phsp_file), save=False)
+    mc.set_num_histories(1_000_000, save=False)
+    composed_1m = mc._compose_topas_text(preview=False, dry_run=True)
+    assert composed_1m is not None
+    assert "i:Ts/ShowHistoryCountAtInterval = 10000" in composed_1m
+
+    # Small (< 20,000) run preserves template's ShowHistoryCountAtInterval = 25
+    mc.set_num_histories(100, save=False)
+    composed_small = mc._compose_topas_text(preview=False, dry_run=True)
+    assert composed_small is not None
+    assert "i:Ts/ShowHistoryCountAtInterval = 25" in composed_small
+
+    # (a) & (b): 1 Hz meta throttling + 15 s 0-history Geant4 startup + steady 10,000/s transport
+    clock = [1000.0]
+    monkeypatch.setattr("panels.monte_carlo.time.monotonic", lambda: clock[0])
+
+    mc._sim_start_mono = clock[0]
+    mc._target_histories = 1_000_000
+    mc._current_history = 0
+    mc._saw_history_line = False
+    mc._current_run = 0
+    mc._reset_progress_tracking()
+    mc._set_run_badge("Running")
+    mc._update_progress_widgets(force=True)
+    assert "Elapsed 00:00 · 0 / 1,000,000 histories" in mc._lbl_progress_meta.text()
+
+    # Simulate 15.0 seconds of 0-history DICOM / material initialization at 30 ms ticks
+    for step_idx in range(1, 501):
+        clock[0] = 1000.0 + 0.03 * step_idx
+        mc._update_progress_widgets()
+    assert abs(clock[0] - 1015.0) < 1e-6
+    assert "0 / 1,000,000 histories" in mc._lbl_progress_meta.text()
+    assert "/s" not in mc._lbl_progress_meta.text()
+
+    # First positive history arrives at t = 15.1 s: immediate force update, no bogus startup-polluted ETA
+    clock[0] = 1015.1
+    mc._parse_progress_from_chunk("History count: 1,000\n")
+    first_meta = mc._lbl_progress_meta.text()
+    assert "1,000 / 1,000,000 histories" in first_meta
+    assert "/s" not in first_meta
+
+    # Rapid 30 ms chunks over the next 0.90 s: progress bar glides smoothly, _lbl_progress_meta stays frozen!
+    seen_meta_within_second: set[str] = set()
+    for k in range(1, 30):  # up to t = 15.1 + 0.87 = 15.97 s (< 1.0 s since 15.1)
+        clock[0] = 1015.1 + 0.03 * k
+        hist_val = 1_000 + k * 300
+        mc._parse_progress_from_chunk(f"History count: {hist_val}\n")
+        mc._update_progress_widgets()
+        seen_meta_within_second.add(mc._lbl_progress_meta.text())
+
+    assert seen_meta_within_second == {first_meta}
+    assert mc._progress_bar.value() == int(round(1000.0 * (1_000 + 29 * 300) / 1_000_000))
+
+    # Advance across 12 seconds of ~10,000/s transport (with slight +-3% jitter) at 30 ms ticks
+    eta_seconds_series: list[int] = []
+    meta_change_count = 0
+    prev_meta = mc._lbl_progress_meta.text()
+    jitter = (1.0, 1.03, 0.97, 1.02, 0.98, 1.01, 0.99, 1.02, 0.98, 1.0, 1.01, 0.99)
+    cur_h = float(mc._current_history)
+    base_t = clock[0]
+    total_ticks = 400  # 12.0 s at 30 ms/tick
+    for tick in range(1, total_ticks + 1):
+        clock[0] = base_t + 0.03 * tick
+        sec_bucket = min(len(jitter) - 1, int((0.03 * tick) // 1.0))
+        cur_h += 300.0 * jitter[sec_bucket]  # ~10,000 histories/s
+        mc._parse_progress_from_chunk(f"History count: {int(round(cur_h))}\n")
+        mc._update_progress_widgets()
+        cur_meta = mc._lbl_progress_meta.text()
+        if cur_meta != prev_meta:
+            meta_change_count += 1
+            prev_meta = cur_meta
+            m_eta = re.search(r"ETA (\d+):(\d+)", cur_meta)
+            if m_eta:
+                eta_seconds_series.append(int(m_eta.group(1)) * 60 + int(m_eta.group(2)))
+
+    # Meta label updated at ~1 Hz (~12 times in 12 s, never 400 times!)
+    assert 10 <= meta_change_count <= 14
+    # Transport rate is ~10,000/s (NOT dragged down to ~4,800/s by the 15 s startup delay!)
+    assert mc._smoothed_rate_hps is not None
+    assert 9_500.0 <= mc._smoothed_rate_hps <= 10_500.0
+    assert "10,000/s" in mc._lbl_progress_meta.text()
+    # ETA counts down monotonically without bouncing upward
+    assert len(eta_seconds_series) >= 10
+    for earlier, later in zip(eta_seconds_series, eta_seconds_series[1:]):
+        assert later <= earlier, f"ETA bounced upward: {eta_seconds_series}"
+    assert eta_seconds_series[-1] < eta_seconds_series[0] - 8
+
+    # force=True & completion update immediately even within < 1.0 s
+    clock[0] += 0.15
+    mc._parse_progress_from_chunk("History count: 250,000\n")
+    assert "250,000 / 1,000,000" not in mc._lbl_progress_meta.text()  # throttled (< 1.0 s)
+    mc._update_progress_widgets(force=True)
+    assert "250,000 / 1,000,000" in mc._lbl_progress_meta.text()  # force=True immediate
+
+    mc._on_sim_finished(0)
+    assert mc._lbl_state_badge.text() == "Completed"
+    assert "Completed in " in mc._lbl_progress_meta.text()
+    assert "1,000,000 histories" in mc._lbl_progress_meta.text()

@@ -31,6 +31,10 @@ _THREADS_INT_RE = re.compile(
     r"^[ \t]*ic?:[ \t]*Ts/NumberOfThreads[ \t]*=[ \t]*(\d+)",
     re.MULTILINE,
 )
+_HISTORY_INTERVAL_RE = re.compile(
+    r"^[ \t]*ic?:[ \t]*Ts/ShowHistoryCountAtInterval[ \t]*=[ \t]*(\d+)",
+    re.MULTILINE,
+)
 _APERTURE_TYPE_RE = re.compile(
     r'^[ \t]*sc?:[ \t]*Ge/([^\s=/]+)/Type[ \t]*=[ \t]*"TsAperture"',
     re.MULTILINE,
@@ -137,11 +141,23 @@ def _format_elapsed(seconds: float) -> str:
 format_elapsed = _format_elapsed
 
 
+def format_display_rate(rate: float) -> str:
+    """Format a particle throughput rate (histories/s) with anti-jitter rounding."""
+    if rate >= 1000.0:
+        return f"{round(rate, -2):,.0f}/s"
+    if rate >= 100.0:
+        return f"{round(rate, -1):,.0f}/s"
+    if rate >= 10.0:
+        return f"{rate:,.0f}/s"
+    return f"{rate:.1f}/s"
+
+
 def format_throughput_eta(
     current_history: int,
     target_histories: int | None,
     elapsed_s: float,
     rate_hps: float | None = None,
+    eta_s: float | None = None,
 ) -> str:
     """Format compact ``(<rate>/s · ETA MM:SS)`` suffix when throughput is measurable."""
     if current_history <= 0 or elapsed_s < 0.5:
@@ -149,10 +165,14 @@ def format_throughput_eta(
     rate = float(rate_hps) if rate_hps is not None and rate_hps > 0 else (current_history / elapsed_s)
     if not math.isfinite(rate) or rate <= 0.0:
         return ""
-    rate_txt = f"{rate:,.0f}/s" if rate >= 10.0 else f"{rate:.1f}/s"
+    rate_txt = format_display_rate(rate)
     if target_histories is not None and target_histories > current_history:
-        eta_s = (target_histories - current_history) / rate
-        return f" ({rate_txt} · ETA {_format_elapsed(eta_s)})"
+        rem_s = (
+            float(eta_s)
+            if eta_s is not None and math.isfinite(eta_s)
+            else (target_histories - current_history) / rate
+        )
+        return f" ({rate_txt} · ETA {_format_elapsed(max(0.0, rem_s))})"
     return f" ({rate_txt})"
 
 
@@ -367,7 +387,7 @@ def clamp_show_specific_slices(
         rest = tokens[1 + vec_len :]
         new_rhs = " ".join([str(len(deduped)), *(str(v) for v in deduped), *rest])
         notes.append(
-            f"Ge/{comp}/ShowSpecificSlices{axis}: {vals} → {deduped} (CT {axis}={n_axis})"
+            f"Ge/{comp}/ShowSpecificSlices{axis}: {vals} clamped to {deduped} (CT {axis}={n_axis})"
         )
         return f"{lhs}{eq_sep}{new_rhs}{comment}"
 
@@ -469,6 +489,40 @@ def replace_source_histories(content: str, count: int) -> str:
     return _set_topas(
         content, f"i:So/{src_name}/NumberOfHistoriesInRun", str(int(count))
     )
+
+
+def adaptive_history_count_interval(total_histories: int | None) -> int | None:
+    """Return a clean ``1-2-5 * 10^k`` progress interval (~1% of ``total_histories``) for large runs."""
+    if total_histories is None or int(total_histories) < 20_000:
+        return None
+    raw = max(100.0, int(total_histories) / 100.0)
+    exp = int(math.floor(math.log10(raw)))
+    base = 10 ** exp
+    best = min(
+        (1 * base, 2 * base, 5 * base, 10 * base),
+        key=lambda cand: abs(math.log10(cand) - math.log10(raw)),
+    )
+    return int(best)
+
+
+def apply_adaptive_history_interval(
+    content: str,
+    total_histories: int | None,
+) -> tuple[str, int | None]:
+    """Scale overly chatty ``Ts/ShowHistoryCountAtInterval`` up to ~1% steps on ``>= 20,000`` runs."""
+    if total_histories is None or int(total_histories) < 20_000:
+        return content, None
+    total = int(total_histories)
+    m = _HISTORY_INTERVAL_RE.search(content)
+    if not m:
+        return content, None
+    cur_interval = int(m.group(1))
+    if cur_interval <= 0 or cur_interval >= total // 200:
+        return content, None
+    step = adaptive_history_count_interval(total)
+    if step is None or step <= cur_interval:
+        return content, None
+    return _set_topas(content, "i:Ts/ShowHistoryCountAtInterval", str(step)), step
 
 
 def extract_total_histories(

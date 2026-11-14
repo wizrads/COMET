@@ -196,7 +196,7 @@ class ContouringMixin:
         name = self._contour_active
         if not name or name not in self.contour_volumes:
             self.app.statusBar().showMessage(
-                "Create or select a structure first (Contouring → New…)"
+                "Create or select a structure first (Contouring, New…)"
             )
             return False
         view_name = next(
@@ -675,7 +675,7 @@ class ContouringMixin:
         except Exception as exc:
             QMessageBox.critical(self, "Export Failed", f"Could not write:\n{exc}")
             return
-        self.app.statusBar().showMessage(f"Exported mask '{name}' → {path}")
+        self.app.statusBar().showMessage(f"Exported mask '{name}' to {path}")
         QMessageBox.information(
             self, "Export Complete",
             f"'{name}' saved as a binary mask:\n{path}\n\n"
@@ -734,7 +734,7 @@ class ContouringMixin:
             QApplication.restoreOverrideCursor()
 
         self.app.statusBar().showMessage(
-            f"Exported {len(targets)} structure(s) → {path}"
+            f"Exported {len(targets)} structure(s) to {path}"
         )
         QMessageBox.information(
             self, "Export Complete",

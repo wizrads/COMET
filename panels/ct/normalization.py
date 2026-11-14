@@ -596,7 +596,7 @@ class NormalizationMixin:
             )
             self.ref_point_lbl.setText(
                 f"{coord}{summary}\n"
-                f"Raw {self.ref_point_anchor_value:.6g} Gy → "
+                f"Raw {self.ref_point_anchor_value:.6g} Gy, scaled to "
                 f"{target_dose:.2f} Gy "
                 f"({self.ref_target_pct:.1f}% × Rx, ×{eff_scale:.3f})"
             )
