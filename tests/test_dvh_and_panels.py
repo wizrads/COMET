@@ -40,7 +40,14 @@ from panels.collimator import (
     cross_section_polygon_from_mask,
 )
 from panels.dvh import DOSE_THRESHOLD_GY, adaptive_dose_floor
-from panels.figures import export_dvh_pdf, format_dose_stat
+from panels.figures import (
+    DVH_X_PAD_FRAC,
+    DVH_Y_BOTTOM_PCT,
+    _build_drvh_figure,
+    _build_dvh_figure,
+    export_dvh_pdf,
+    format_dose_stat,
+)
 from panels.profile_window import ProfileWindow
 
 
@@ -451,9 +458,9 @@ def test_dvh_and_drvh_visual_craft_reactivity_and_interactions(win):
     assert dvh.load_from_ct() is True
 
     ax = dvh.figure.axes[0]
-    assert ax.get_ylim() == pytest.approx((0.0, 103.5))
+    assert ax.get_ylim() == pytest.approx((DVH_Y_BOTTOM_PCT, 103.5))
     assert list(ax.get_yticks()) == [0, 20, 40, 60, 80, 100]
-    assert ax.get_xlim()[0] == pytest.approx(0.0)
+    assert ax.get_xlim()[0] == pytest.approx(-DVH_X_PAD_FRAC * ax.get_xlim()[1])
     assert not ax.spines["top"].get_visible()
     assert not ax.spines["right"].get_visible()
     leg = ax.get_legend()
@@ -464,7 +471,8 @@ def test_dvh_and_drvh_visual_craft_reactivity_and_interactions(win):
     dvh._right_tabs.setCurrentIndex(1)
     assert set(dvh._drvhs) == {"PTV", "Lung"}
     ax_dr = dvh.drvh_figure.axes[0]
-    assert ax_dr.get_ylim() == pytest.approx((0.0, 103.5))
+    assert ax_dr.get_ylim() == pytest.approx((DVH_Y_BOTTOM_PCT, 103.5))
+    assert ax_dr.get_xlim()[0] == pytest.approx(-DVH_X_PAD_FRAC * ax_dr.get_xlim()[1])
     assert list(ax_dr.get_yticks()) == [0, 20, 40, 60, 80, 100]
 
     # Changing pulse count live-updates DRVH metrics
@@ -508,6 +516,161 @@ def test_dvh_and_drvh_visual_craft_reactivity_and_interactions(win):
         "dvh",
     )
     assert ax.get_xlim() == pytest.approx(full_xlim)
+
+
+def test_dvh_drvh_spine_clearance_and_zero_dose_step(win, tmp_path):
+    """Partial zero-dose ROIs step crisply at x=0 with unclipped spine clearance, >=0 ticks, zoom preservation, and PDF export."""
+    import matplotlib.pyplot as plt
+
+    ct = win.ct_panel
+    dvh = win.dvh_panel
+
+    dims = (10, 10, 10)
+    spacing = (0.5, 0.5, 1.0)
+    origin = (0.0, 0.0, 0.0)
+    # Two 100-voxel ROIs: CyanROI has 58% positive dose (42% exact 0), RedROI has 28% positive dose (72% exact 0)
+    ct.structures = {
+        "CyanROI": {
+            "vtk_mask": _make_vtk_mask(dims, spacing, origin, slice(0, 10), slice(0, 10), slice(0, 1)),
+            "color": (0.0, 0.95, 1.0),
+        },
+        "RedROI": {
+            "vtk_mask": _make_vtk_mask(dims, spacing, origin, slice(0, 10), slice(0, 10), slice(2, 3)),
+            "color": (1.0, 0.15, 0.15),
+        },
+    }
+    dose_raw = np.zeros((dims[2], dims[1], dims[0]), dtype=np.float32)
+    cyan_slice = np.zeros(100, dtype=np.float32)
+    cyan_slice[:58] = np.linspace(2.0, 18.0, 58, dtype=np.float32)
+    red_slice = np.zeros(100, dtype=np.float32)
+    red_slice[:28] = np.linspace(1.5, 14.0, 28, dtype=np.float32)
+    dose_raw[0] = cyan_slice.reshape(10, 10)
+    dose_raw[2] = red_slice.reshape(10, 10)
+
+    ct._dose_raw = dose_raw
+    ct._dose_origin_lps = origin
+    ct._dose_spacing = spacing
+    ct._dose_dims = dims
+    ct.prescription_dose = 20.0
+    ct.dose_scale_spin.blockSignals(True)
+    ct.dose_scale_spin.setValue(1.0)
+    ct.dose_scale_spin.blockSignals(False)
+
+    win.navigate_to("dvh")
+    assert dvh.load_from_ct() is True
+    dvh._recompute_drvh(switch_tab=False)
+
+    # 1. Crisp vertical zero-dose & zero-rate step at 0.0 with ICRU 83 100% total-volume normalization
+    for name, expected_pos_pct in (("CyanROI", 58.0), ("RedROI", 28.0)):
+        c_dvh = dvh._dvhs[name]
+        assert c_dvh["dose"][0] == 0.0
+        assert 0.0 < c_dvh["dose"][1] <= c_dvh["max"] * 1e-7
+        assert c_dvh["volume_pct"][0] == pytest.approx(100.0)
+        assert c_dvh["volume_pct"][1] == pytest.approx(expected_pos_pct)
+        assert c_dvh["volume_pct"][-1] == pytest.approx(0.0)
+
+        c_drvh = dvh._drvhs[name]
+        assert c_drvh["dr"][0] == 0.0
+        assert 0.0 < c_drvh["dr"][1] <= c_drvh["max_mdr"] * 1e-7
+        assert c_drvh["volume_pct"][0] == pytest.approx(100.0)
+        assert c_drvh["volume_pct"][1] == pytest.approx(expected_pos_pct)
+        assert c_drvh["volume_pct"][-1] == pytest.approx(0.0)
+
+    def _assert_visible_ticks_nonnegative(axis_obj):
+        x0, x1 = axis_obj.get_xlim()
+        y0, y1 = axis_obj.get_ylim()
+        vis_x = [t for t in axis_obj.get_xticks() if x0 - 1e-12 <= t <= x1 + 1e-12]
+        vis_y = [t for t in axis_obj.get_yticks() if y0 - 1e-12 <= t <= y1 + 1e-12]
+        assert vis_x and all(t >= -1e-12 for t in vis_x), f"negative visible xtick in {vis_x}"
+        assert vis_y and all(t >= -1e-12 for t in vis_y), f"negative visible ytick in {vis_y}"
+
+    # 2. Relative cumulative DVH & DRVH spine clearance and visible ticks >= 0
+    ax = dvh.figure.axes[0]
+    assert ax.get_xlim()[0] == pytest.approx(-DVH_X_PAD_FRAC * ax.get_xlim()[1])
+    assert ax.get_ylim() == pytest.approx((DVH_Y_BOTTOM_PCT, 103.5))
+    _assert_visible_ticks_nonnegative(ax)
+
+    ax_dr = dvh.drvh_figure.axes[0]
+    assert ax_dr.get_xlim()[0] == pytest.approx(-DVH_X_PAD_FRAC * ax_dr.get_xlim()[1])
+    assert ax_dr.get_ylim() == pytest.approx((DVH_Y_BOTTOM_PCT, 103.5))
+    _assert_visible_ticks_nonnegative(ax_dr)
+
+    # 3. Wheel-zoom preserves exact 1.8% left spine clearance and restores home[0] on full zoom-out
+    home_xlim = ax.get_xlim()
+    for _ in range(4):
+        dvh._on_plot_scroll(
+            SimpleNamespace(inaxes=ax, xdata=0.0, button="up"),
+            dvh.figure,
+            dvh.canvas,
+            "dvh",
+        )
+        zx0, zx1 = ax.get_xlim()
+        assert zx0 == pytest.approx(-DVH_X_PAD_FRAC * zx1)
+        _assert_visible_ticks_nonnegative(ax)
+    for _ in range(8):
+        dvh._on_plot_scroll(
+            SimpleNamespace(inaxes=ax, xdata=0.0, button="down"),
+            dvh.figure,
+            dvh.canvas,
+            "dvh",
+        )
+    assert ax.get_xlim() == pytest.approx(home_xlim)
+
+    # 4. Absolute volume & Differential modes: spine clearance, >=0 ticks, no 0->eps gradient spike
+    dvh.vol_axis_combo.setCurrentIndex(1)  # Absolute (cm³)
+    ax_abs = dvh.figure.axes[0]
+    assert ax_abs.get_xlim()[0] == pytest.approx(-DVH_X_PAD_FRAC * ax_abs.get_xlim()[1])
+    assert ax_abs.get_ylim()[0] == pytest.approx(-DVH_X_PAD_FRAC * ax_abs.get_ylim()[1])
+    _assert_visible_ticks_nonnegative(ax_abs)
+
+    dvh.dvh_type_combo.setCurrentIndex(1)  # Differential
+    ax_diff = dvh.figure.axes[0]
+    assert ax_diff.get_xlim()[0] == pytest.approx(-DVH_X_PAD_FRAC * ax_diff.get_xlim()[1])
+    assert ax_diff.get_ylim()[0] == pytest.approx(-DVH_X_PAD_FRAC * ax_diff.get_ylim()[1])
+    _assert_visible_ticks_nonnegative(ax_diff)
+    for curve in dvh._plot_data:
+        assert curve["x"][0] >= DOSE_THRESHOLD_GY
+        assert np.all(np.isfinite(curve["y"])) and float(np.max(np.abs(curve["y"]))) < 100.0
+
+    # Restore relative cumulative mode and verify PDF builders + export_dvh_pdf
+    dvh.vol_axis_combo.setCurrentIndex(0)
+    dvh.dvh_type_combo.setCurrentIndex(0)
+
+    fig_dvh = _build_dvh_figure(dvh._dvhs, dvh._plot_data, ylabel="Volume (%)")
+    try:
+        ax_pdf_dvh = fig_dvh.axes[0]
+        assert ax_pdf_dvh.get_xlim()[0] == pytest.approx(-DVH_X_PAD_FRAC * ax_pdf_dvh.get_xlim()[1])
+        assert ax_pdf_dvh.get_ylim() == pytest.approx((DVH_Y_BOTTOM_PCT, 103.5))
+    finally:
+        plt.close(fig_dvh)
+
+    fig_dvh_abs = _build_dvh_figure(dvh._dvhs, dvh._plot_data, ylabel="Volume (cm³)")
+    try:
+        ax_pdf_abs = fig_dvh_abs.axes[0]
+        assert ax_pdf_abs.get_xlim()[0] == pytest.approx(-DVH_X_PAD_FRAC * ax_pdf_abs.get_xlim()[1])
+        assert ax_pdf_abs.get_ylim()[0] == pytest.approx(-DVH_X_PAD_FRAC * ax_pdf_abs.get_ylim()[1])
+    finally:
+        plt.close(fig_dvh_abs)
+
+    fig_drvh = _build_drvh_figure(dvh._drvhs, dvh._drvh_plot_data, uhdr_threshold=40.0)
+    try:
+        ax_pdf_dr = fig_drvh.axes[0]
+        assert ax_pdf_dr.get_xlim()[0] == pytest.approx(-DVH_X_PAD_FRAC * ax_pdf_dr.get_xlim()[1])
+        assert ax_pdf_dr.get_ylim() == pytest.approx((DVH_Y_BOTTOM_PCT, 103.5))
+    finally:
+        plt.close(fig_drvh)
+
+    pdf_out = tmp_path / "spine_clearance_dvh_drvh.pdf"
+    export_dvh_pdf(
+        str(pdf_out),
+        dvh._dvhs,
+        dvh._plot_data,
+        drvhs=dvh._drvhs,
+        drvh_plot_data=dvh._drvh_plot_data,
+        uhdr_threshold=40.0,
+        title="Spine Clearance QA",
+    )
+    assert pdf_out.exists() and pdf_out.stat().st_size > 2000
 
 
 def test_collimator_rdp_vw_multiloop_and_bev_portal_interactions(win):

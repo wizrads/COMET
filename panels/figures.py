@@ -26,8 +26,10 @@ from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 
 import theme
 
-# Shared with panels/dvh.py — UHDR (FLASH) zone marker colour.
+# Shared with panels/dvh.py — UHDR (FLASH) zone marker colour and spine-clearance padding.
 UHDR_GREEN = "#16a34a"
+DVH_X_PAD_FRAC = 0.018
+DVH_Y_BOTTOM_PCT = -2.0
 
 CLINICAL_FONT_STACK = ["Arial", "Helvetica", "Helvetica Neue", "DejaVu Sans"]
 
@@ -331,6 +333,7 @@ def _build_dvh_figure(
     ax_tbl = fig.add_subplot(gs[1])
 
     max_x = 0.0
+    max_y = 0.0
     for curve in plot_data:
         xs = np.asarray(curve["x_disp"], dtype=float)
         ys = np.asarray(curve["y"], dtype=float)
@@ -344,18 +347,22 @@ def _build_dvh_figure(
             color=color,
             linewidth=2.1,
             solid_capstyle="round",
+            solid_joinstyle="round",
             label=curve["name"],
         )
         max_x = max(max_x, float(xs[mask].max()))
+        max_y = max(max_y, float(ys[mask].max()))
 
     ax_dvh.set_xlabel(xlabel)
     ax_dvh.set_ylabel(ylabel)
-    ax_dvh.set_xlim(0.0, max_x * 1.05 if max_x > 0 else 1.0)
+    x_top = max_x * 1.05 if max_x > 0 else 1.0
+    ax_dvh.set_xlim(-DVH_X_PAD_FRAC * x_top, x_top)
     if ylabel == "Volume (%)":
-        ax_dvh.set_ylim(0.0, 103.5)
+        ax_dvh.set_ylim(DVH_Y_BOTTOM_PCT, 103.5)
         ax_dvh.set_yticks([0, 20, 40, 60, 80, 100])
     else:
-        ax_dvh.set_ylim(bottom=0.0)
+        y_top = max(max_y * 1.06, 1e-6)
+        ax_dvh.set_ylim(-DVH_X_PAD_FRAC * y_top, y_top)
     ax_dvh.spines["top"].set_visible(False)
     ax_dvh.spines["right"].set_visible(False)
     ax_dvh.grid(False)
@@ -410,6 +417,7 @@ def _build_drvh_figure(drvhs, drvh_plot_data, uhdr_threshold=40.0, title=""):
             color=color,
             linewidth=2.1,
             solid_capstyle="round",
+            solid_joinstyle="round",
             label=f"{name} ({uhdr_pct:.0f}% ≥ UHDR)",
         )
         max_x = max(max_x, float(xs.max()))
@@ -419,8 +427,9 @@ def _build_drvh_figure(drvhs, drvh_plot_data, uhdr_threshold=40.0, title=""):
         if max_x >= uhdr_threshold * 0.25
         else (max_x * 1.05 if max_x > 0 else uhdr_threshold * 1.2)
     )
-    ax_dr.set_xlim(0.0, x_top)
-    ax_dr.set_ylim(0.0, 103.5)
+    x_top = x_top if x_top > 0 else 1.0
+    ax_dr.set_xlim(-DVH_X_PAD_FRAC * x_top, x_top)
+    ax_dr.set_ylim(DVH_Y_BOTTOM_PCT, 103.5)
     ax_dr.set_yticks([0, 20, 40, 60, 80, 100])
 
     if drvh_plot_data and x_top >= uhdr_threshold:

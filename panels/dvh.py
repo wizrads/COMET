@@ -47,6 +47,8 @@ import utils
 from panels.base import BasePanel, NoScrollDoubleSpinBox, NoScrollSpinBox
 from panels.figures import (
     CLINICAL_FONT_STACK,
+    DVH_X_PAD_FRAC,
+    DVH_Y_BOTTOM_PCT,
     UHDR_GREEN,
     apply_mpl_theme,
     export_dvh_pdf,
@@ -679,14 +681,17 @@ class DVHPanel(BasePanel):
             }
 
         n_bins = 1024
-        bin_edges = np.linspace(0.0, v_max * 1.02, n_bins + 1)
-        diff_counts, _ = np.histogram(values, bins=bin_edges)
-        cum_counts = np.concatenate([np.cumsum(diff_counts[::-1])[::-1], [0.0]])
-        volume_pct = 100.0 * cum_counts / max(n_voxels, 1)
+        pos_vals = values[values > 0.0]
+        eps = min(v_max * 1e-7, 0.5 * float(pos_vals.min()))
+        pos_edges = np.linspace(eps, v_max * 1.02, n_bins + 1)
+        diff_counts, _ = np.histogram(pos_vals, bins=pos_edges)
+        pos_cum = np.concatenate([np.cumsum(diff_counts[::-1])[::-1], [0]])
+        dose = np.concatenate([[0.0], pos_edges])
+        volume_pct = 100.0 * np.concatenate([[n_voxels], pos_cum]) / max(n_voxels, 1)
 
         d95, d50, d5 = (float(v) for v in np.percentile(values, [5.0, 50.0, 95.0]))
         return {
-            "dose": bin_edges,
+            "dose": dose,
             "volume_pct": volume_pct,
             "volume_cc": volume_cc,
             "mean": v_mean, "max": v_max, "min": v_min,
@@ -785,26 +790,21 @@ class DVHPanel(BasePanel):
                 continue
             x = d["dose"]
             if differential:
-                if x.size < 2:
-                    continue
-                y = -np.gradient(d["volume_pct"], x)
-                if not rel_vol:
-                    y = y * d["volume_cc"] / 100.0
-            else:
-                y = d["volume_pct"]
-                if not rel_vol:
-                    y = y * d["volume_cc"] / 100.0
-
-            if differential:
                 mask = x >= dose_floor
-                xp, yp = x[mask], y[mask]
-                if xp.size == 0:
+                xp = x[mask]
+                if xp.size < 2:
                     continue
+                yp = -np.gradient(d["volume_pct"][mask], xp)
+                if not rel_vol:
+                    yp = yp * d["volume_cc"] / 100.0
                 max_meaningful_dose = max(max_meaningful_dose, float(xp.max()))
             else:
                 if d["max"] < dose_floor:
                     continue
-                xp, yp = x, y
+                xp = x
+                yp = d["volume_pct"]
+                if not rel_vol:
+                    yp = yp * d["volume_cc"] / 100.0
                 above = x[x >= dose_floor]
                 if above.size > 0:
                     max_meaningful_dose = max(max_meaningful_dose, float(above.max()))
@@ -855,15 +855,17 @@ class DVHPanel(BasePanel):
             x_max = x_ref * 1.05
             if use_rel_dose:
                 x_max = max(100.0 * max_meaningful_dose / rx, 100.0 if show_rx else 0.0) * 1.05
-            x_lim = (0.0, x_max if x_max > 0 else 1.0)
+            x_top = x_max if x_max > 0 else 1.0
+            x_lim = (-DVH_X_PAD_FRAC * x_top, x_top)
             ax.set_xlim(*x_lim)
 
             if rel_vol and not differential:
-                y_lim = (0.0, 103.5)
+                y_lim = (DVH_Y_BOTTOM_PCT, 103.5)
                 ax.set_ylim(*y_lim)
                 ax.set_yticks([0, 20, 40, 60, 80, 100])
             else:
-                y_lim = (0.0, max(max_y_val * 1.06, 1e-6))
+                y_top = max(max_y_val * 1.06, 1e-6)
+                y_lim = (-DVH_X_PAD_FRAC * y_top, y_top)
                 ax.set_ylim(*y_lim)
             self._home_limits["dvh"] = (x_lim, y_lim)
 
@@ -1058,17 +1060,20 @@ class DVHPanel(BasePanel):
         if v_max <= 0.0:
             return None
 
-        bins = np.linspace(0.0, v_max * 1.02, 1025)
-        counts, _ = np.histogram(mdr_values, bins=bins)
-        cum = np.cumsum(counts[::-1])[::-1]
-        volume_pct = cum / max(int(cum[0]), 1) * 100.0
+        pos_dr = mdr_values[mdr_values > 0.0]
+        eps = min(v_max * 1e-7, 0.5 * float(pos_dr.min()))
+        pos_edges = np.linspace(eps, v_max * 1.02, 1025)
+        counts, _ = np.histogram(pos_dr, bins=pos_edges)
+        pos_cum = np.concatenate([np.cumsum(counts[::-1])[::-1], [0]])
+        dr = np.concatenate([[0.0], pos_edges])
+        volume_pct = 100.0 * np.concatenate([[mdr_values.size], pos_cum]) / max(mdr_values.size, 1)
         v_uhdr_pct = float((mdr_values >= uhdr_threshold).sum()) / mdr_values.size * 100.0
         mdr95, mdr50, mdr5 = (
             float(v) for v in np.percentile(mdr_values, [5.0, 50.0, 95.0])
         )
 
         return {
-            "dr": bins[:-1],
+            "dr": dr,
             "volume_pct": volume_pct,
             "volume_cc": volume_cc,
             "mean_mdr": float(mdr_values.mean()),
@@ -1136,8 +1141,9 @@ class DVHPanel(BasePanel):
                 if max_dr >= uhdr * 0.25
                 else (max_dr * 1.05 if max_dr > 0 else uhdr * 1.2)
             )
-            x_lim = (0.0, x_top)
-            y_lim = (0.0, 103.5)
+            x_top = x_top if x_top > 0 else 1.0
+            x_lim = (-DVH_X_PAD_FRAC * x_top, x_top)
+            y_lim = (DVH_Y_BOTTOM_PCT, 103.5)
             ax.set_xlim(*x_lim)
             ax.set_ylim(*y_lim)
             ax.set_yticks([0, 20, 40, 60, 80, 100])
@@ -1253,10 +1259,11 @@ class DVHPanel(BasePanel):
             return
         factor = 0.84 if event.button == "up" else (1.0 / 0.84)
         new_span = min(max(span * factor, full_span * 0.03), full_span)
+        min_x0 = -(DVH_X_PAD_FRAC / (1.0 + DVH_X_PAD_FRAC)) * new_span
         rel = (event.xdata - x0) / span
-        nx0 = max(0.0, event.xdata - rel * new_span)
+        nx0 = max(min_x0, event.xdata - rel * new_span)
         nx1 = min(full_x1, nx0 + new_span)
-        nx0 = max(0.0, nx1 - new_span)
+        nx0 = max(min_x0, nx1 - new_span)
         ax.set_xlim(nx0, nx1)
         canvas.draw_idle()
 
