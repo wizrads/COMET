@@ -58,7 +58,7 @@ panels/
   ct/                    CTViewerPanel, split into mixins by job:
     panel.py               CTViewerPanel — state, sidebar, VTK layout
     loading.py             Data section: CT / RTSTRUCT / NIfTI seg / RTDose loaders, export
-    views.py               View section: MPR, 3D, presets, crosshairs; Flip/Rotate
+    views.py               View section: MPR, 3D, presets, crosshairs; Flip
     interaction.py         Mouse / key handling
     structures.py          Structures section; Trim Contours
     contouring.py          Interactive contouring
@@ -147,12 +147,14 @@ Five accordion sections (one open at a time); loading something opens its
 section.
 
 - **Data**: Load CT / RTStruct / NIfTI Seg / RTDose
-- **View**: Window/Level + presets, slice sliders, 3D Surface ISO + opacity,
-  rulers
+- **View**: Window/Level, 3D Surface ISO + opacity, rulers
 - **Structures**: structure list, opacity, fill, contouring
 - **Dose**: dose overlay + opacity, isodose, **Dose Normalization** (below)
 - **More**: independent collapsibles — RCF Film Overlay (see below), Trim
-  Contours, Flip / Rotate, Export (Save NIfTI / DICOM)
+  Contours, Flip, Export (Save NIfTI / DICOM)
+
+Window presets and zoom are in the viewer toolbar; slice sliders are on each
+MPR view.
 
 CT, RTSTRUCT, NIfTI seg and RTDose reads run off the UI thread
 (`run_off_ui`, `panels/ct/background.py`) with a busy strip above the
