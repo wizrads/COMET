@@ -93,6 +93,7 @@ class HomePanel(BasePanel):
             ("CT Volume",    "_ct_status",     "Not loaded"),
             ("Structures",   "_struct_status", "Not loaded"),
             ("Target (PTV)", "_ptv_status",    "Not selected"),
+            ("Monte Carlo",  "_mc_status",     "Not configured"),
             ("RT Dose",      "_dose_status",   "Not loaded"),
         )
         for r, (caption, attr, default_text) in enumerate(rows):
@@ -226,6 +227,8 @@ class HomePanel(BasePanel):
             self._struct_status.setText("Not loaded")
             _set_state_object_name(self._struct_status, "statusEmpty")
 
+        self._refresh_mc_status()
+
         for category, btns in self._recent_btn_lists.items():
             entries = self.app.recents.get(category)
             self._recent_empty_labels[category].setVisible(not entries)
@@ -237,6 +240,63 @@ class HomePanel(BasePanel):
                     btn.setVisible(True)
                 else:
                     btn.setVisible(False)
+
+    def _refresh_mc_status(self):
+        """Update the Monte Carlo workspace status row without triggering recursion."""
+        if not hasattr(self, "_mc_status"):
+            return
+        mc = getattr(self.app, "mc_panel", None)
+        if mc is None:
+            self._mc_status.setText("Not configured")
+            _set_state_object_name(self._mc_status, "statusEmpty")
+            return
+
+        if hasattr(mc, "is_running"):
+            running = bool(mc.is_running())
+        else:
+            proc = getattr(mc, "topas_process", None)
+            running = bool(proc is not None and proc.poll() is None)
+
+        if running:
+            self._mc_status.setText("Simulation running…")
+            _set_state_object_name(self._mc_status, "statusReady")
+            return
+
+        mode = getattr(mc, "beam_source_mode", "param")
+        ap_file = getattr(mc, "aperture_file", None)
+        ap_ready = bool(ap_file and Path(ap_file).is_file()) or bool(
+            getattr(mc, "aperture_sent", False)
+        )
+
+        if mode == "phsp":
+            tpl = getattr(mc, "template_file", None)
+            phsp = getattr(mc, "phsp_file", None)
+            if tpl and Path(tpl).is_file() and phsp and Path(phsp).is_file():
+                text = f"Phase Space · {Path(phsp).name}"
+                if ap_ready:
+                    text += " · Aperture ready"
+                self._mc_status.setText(text)
+                _set_state_object_name(self._mc_status, "statusReady")
+            elif ap_ready:
+                self._mc_status.setText("Phase Space · Aperture ready")
+                _set_state_object_name(self._mc_status, "statusReady")
+            else:
+                self._mc_status.setText("Not configured")
+                _set_state_object_name(self._mc_status, "statusEmpty")
+        else:
+            prm = getattr(mc, "parameter_file", None)
+            if prm and Path(prm).is_file():
+                text = f"Parameter · {Path(prm).name}"
+                if ap_ready:
+                    text += " · Aperture ready"
+                self._mc_status.setText(text)
+                _set_state_object_name(self._mc_status, "statusReady")
+            elif ap_ready:
+                self._mc_status.setText("Aperture ready")
+                _set_state_object_name(self._mc_status, "statusReady")
+            else:
+                self._mc_status.setText("Not configured")
+                _set_state_object_name(self._mc_status, "statusEmpty")
 
     def update_stepper(self, state):
         """Update workflow stepper chips via QSS object names."""

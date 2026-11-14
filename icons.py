@@ -381,6 +381,15 @@ def _glyph_target(p: QPainter, col: QColor) -> None:
     _dot(p, col, 8.0, 8.0, 1.05)
 
 
+def _glyph_crosshair(p: QPainter, col: QColor) -> None:
+    p.drawEllipse(QPointF(8.0, 8.0), 4.6, 4.6)
+    p.drawLine(QPointF(8.0, 1.8), QPointF(8.0, 5.6))
+    p.drawLine(QPointF(8.0, 10.4), QPointF(8.0, 14.2))
+    p.drawLine(QPointF(1.8, 8.0), QPointF(5.6, 8.0))
+    p.drawLine(QPointF(10.4, 8.0), QPointF(14.2, 8.0))
+    _dot(p, col, 8.0, 8.0, 0.95)
+
+
 def _glyph_aperture(p: QPainter, _col: QColor) -> None:
     p.drawRoundedRect(QRectF(2.3, 2.3, 11.4, 11.4), 2.0, 2.0)
     pts = [
@@ -497,6 +506,7 @@ def _glyph_moon(p: QPainter, _col: QColor) -> None:
 _GLYPHS: dict[str, Callable[[QPainter, QColor], None]] = {
     # Study & File I/O
     "save": _glyph_save,
+    "folder": _glyph_folder_open,
     "folder_open": _glyph_folder_open,
     "upload": _glyph_upload,
     "import_file": _glyph_import_file,
@@ -524,6 +534,7 @@ _GLYPHS: dict[str, Callable[[QPainter, QColor], None]] = {
     "clear": _glyph_clear,
     "normalize": _glyph_normalize,
     "target": _glyph_target,
+    "crosshair": _glyph_crosshair,
     # Collimator, Monte Carlo, DVH & Theme
     "aperture": _glyph_aperture,
     "send": _glyph_send,
@@ -670,15 +681,21 @@ BUTTON_ICON_MAP: dict[str, str] = {
     "Send to Monte Carlo": "send",
     # Monte Carlo
     "Load Template…": "import_file",
+    "Use Default Template": "refresh",
     "Load Parameter File…": "import_file",
     "Open in Editor": "edit",
     "Load Phase Space…": "upload",
     "Load Aperture…": "aperture",
+    "Sync from Target (PTV)": "crosshair",
+    "Output Folder…": "folder",
+    "Open Output Folder": "folder",
     "Preview Geometry (Qt)": "preview",
     "Run Simulation": "play",
     "Stop": "stop",
     "Inspect Run File…": "edit",
     "Load Dose Output…": "dose",
+    "Load into CT & DVH": "dose",
+    "Load into CT DVH": "dose",
     "Clear Console": "clear",
     # DVH & Dialogs
     "Refresh": "refresh",

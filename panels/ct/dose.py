@@ -283,6 +283,8 @@ class DoseMixin:
         self._update_dose_3d()
         _render_panel(self)
         self._sync_dvh_panel()
+        if hasattr(self, "_refresh_rcf_gamma_window"):
+            self._refresh_rcf_gamma_window()
         if hasattr(self.app, "home_panel"):
             self.app.home_panel.refresh_status()
         self.app.statusBar().showMessage(

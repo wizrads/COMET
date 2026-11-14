@@ -784,6 +784,8 @@ class LoadingMixin:
         self.app.home_panel.refresh_status()
 
         n_dvhs = self._sync_dvh_panel(force=True)
+        if hasattr(self, "_refresh_rcf_gamma_window"):
+            self._refresh_rcf_gamma_window()
         if n_dvhs:
             dvh_msg = f"  ·  {n_dvhs} DVH(s) ready"
         elif not self.structures:

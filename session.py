@@ -7,6 +7,8 @@ UI controls. Every section is optional so partial restores still succeed.
 
 import logging
 import re
+import shutil
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -186,18 +188,69 @@ def save_study(title: str, app) -> Path:
         except Exception:
             pass
 
+    studies_dir = get_studies_dir()
+    studies_dir.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9_\-]", "_", title) or "study"
+    out_path = studies_dir / f"{safe}.yaml"
+
     mc = getattr(app, "mc_panel", None)
     if mc is not None:
         try:
-            data["mc"] = {
+            ap_file = getattr(mc, "aperture_file", None)
+            ap_sent = bool(getattr(mc, "aperture_sent", False))
+            ap_sidecar_name = f"{safe}_aperture.ap"
+            ap_sidecar_path = studies_dir / ap_sidecar_name
+
+            mc_data = {
                 "beam_source": getattr(mc, "beam_source_mode", "param"),
                 "parameter_file": getattr(mc, "parameter_file", None),
                 "phsp_file": getattr(mc, "phsp_file", None),
                 "template_file": getattr(mc, "template_file", None),
-                "histories": getattr(mc, "num_histories", 1_000_000),
+                "histories": int(getattr(mc, "num_histories", 1_000_000)),
+                "override_histories": (
+                    bool(mc._override_hist_cb.isChecked())
+                    if hasattr(mc, "_override_hist_cb")
+                    else bool(getattr(mc, "override_histories", False))
+                ),
+                "num_threads": getattr(mc, "num_threads", 0),
+                "apply_position": (
+                    bool(mc._apply_pos_cb.isChecked())
+                    if hasattr(mc, "_apply_pos_cb")
+                    else bool(getattr(mc, "apply_position", True))
+                ),
+                "trans_x": (
+                    float(mc._trans_x_spin.value())
+                    if hasattr(mc, "_trans_x_spin")
+                    else float(getattr(mc, "trans_x", 0.0))
+                ),
+                "trans_y": (
+                    float(mc._trans_y_spin.value())
+                    if hasattr(mc, "_trans_y_spin")
+                    else float(getattr(mc, "trans_y", 0.0))
+                ),
+                "output_dir": getattr(mc, "output_dir", None),
+                "auto_load_dose": bool(getattr(mc, "auto_load_dose", False)),
+                "aperture_sent": ap_sent,
+                "aperture_file": ap_file,
             }
-        except Exception:
-            pass
+
+            if ap_file and Path(ap_file).is_file():
+                try:
+                    if Path(ap_file).resolve() != ap_sidecar_path.resolve():
+                        shutil.copyfile(ap_file, ap_sidecar_path)
+                    if _is_temp_aperture_path(ap_file) or ap_sent:
+                        mc_data["aperture_sidecar"] = ap_sidecar_name
+                except OSError as exc:
+                    log.warning("Study: could not write aperture sidecar: %s", exc)
+            elif not ap_file and ap_sidecar_path.exists():
+                try:
+                    ap_sidecar_path.unlink()
+                except OSError:
+                    pass
+
+            data["mc"] = mc_data
+        except Exception as exc:
+            log.warning("Study: MC state save error: %s", exc)
 
     dvh = getattr(app, "dvh_panel", None)
     if dvh is not None:
@@ -216,11 +269,6 @@ def save_study(title: str, app) -> Path:
             }
         except Exception:
             pass
-
-    studies_dir = get_studies_dir()
-    studies_dir.mkdir(parents=True, exist_ok=True)
-    safe = re.sub(r"[^A-Za-z0-9_\-]", "_", title) or "study"
-    out_path = studies_dir / f"{safe}.yaml"
 
     contours = _save_contours(ct, studies_dir / f"{safe}_contours.npz")
     if contours:
@@ -403,7 +451,7 @@ def _restore_study(path, app) -> None:
     )
     _step(
         "monte carlo",
-        lambda: _apply_mc_state(getattr(app, "mc_panel", None), data.get("mc", {})),
+        lambda: _apply_mc_state(getattr(app, "mc_panel", None), data.get("mc", {}), path),
         problems,
     )
     _step(
@@ -594,29 +642,176 @@ def _apply_cc_state(cc, d: dict) -> None:
     _set(cc.push_cax_cb, "setChecked", d.get("push_cax"))
 
 
-def _apply_mc_state(mc, d: dict) -> None:
+def _is_temp_aperture_path(path_str: str | Path) -> bool:
+    """Return True if ``path_str`` resides under the OS temporary directory."""
+    raw = str(path_str)
+    if raw.startswith("/tmp/") or raw.startswith("/private/tmp/"):
+        return True
+    try:
+        resolved = Path(raw).resolve()
+    except OSError:
+        return False
+    for tmp_root in {Path(tempfile.gettempdir()), Path("/tmp")}:
+        try:
+            if resolved.is_relative_to(tmp_root.resolve()):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _call_mc_setter(mc, method_name: str, value) -> bool:
+    """Invoke ``mc.<method_name>(value, save=False)`` if available, falling back to 1-arg."""
+    fn = getattr(mc, method_name, None)
+    if not callable(fn):
+        return False
+    try:
+        fn(value, save=False)
+    except TypeError:
+        fn(value)
+    return True
+
+
+def _apply_mc_state(mc, d: dict, study_path: Path | None = None) -> None:
     if mc is None or not d:
         return
     try:
+        # Restore output_dir first so _update_labels() always sees a valid string path.
+        if "output_dir" in d or getattr(mc, "output_dir", None) is None:
+            out_dir = d.get("output_dir") or ""
+            if not _call_mc_setter(mc, "set_output_dir", out_dir):
+                default_out = str(getattr(mc, "_DEFAULT_OUTPUT_DIR", ""))
+                mc.output_dir = str(out_dir) if out_dir else default_out
+
         mode = d.get("beam_source", "param")
-        if mode == "phsp":
+        if mode == "phsp" and hasattr(mc, "_rb_phsp_mode"):
             mc._rb_phsp_mode.setChecked(True)
-        else:
+        elif hasattr(mc, "_rb_param_mode"):
             mc._rb_param_mode.setChecked(True)
-        if d.get("parameter_file"):
-            mc.parameter_file = d["parameter_file"]
-            mc._lbl_param.setText(Path(d["parameter_file"]).name)
-        if d.get("phsp_file"):
-            mc.phsp_file = d["phsp_file"]
-            mc._lbl_phsp.setText(Path(d["phsp_file"]).name)
-        if d.get("template_file"):
-            mc.template_file = d["template_file"]
-            mc._lbl_template.setText(Path(d["template_file"]).name)
-        if d.get("histories") is not None:
-            if hasattr(mc, "set_num_histories"):
-                mc.set_num_histories(int(d["histories"]), save=False)
+        mc.beam_source_mode = "phsp" if mode == "phsp" else "param"
+        if hasattr(mc, "_apply_beam_source_visibility"):
+            mc._apply_beam_source_visibility()
+
+        if "parameter_file" in d:
+            pf = d.get("parameter_file")
+            if pf:
+                if not _call_mc_setter(mc, "set_parameter_file", pf):
+                    mc.parameter_file = pf
+                    if hasattr(mc, "_lbl_param"):
+                        mc._lbl_param.setText(Path(pf).name)
             else:
+                mc.parameter_file = None
+
+        if "template_file" in d and d.get("template_file"):
+            tf = d["template_file"]
+            if not _call_mc_setter(mc, "set_template_file", tf):
+                mc.template_file = tf
+                if hasattr(mc, "_lbl_template"):
+                    mc._lbl_template.setText(Path(tf).name)
+
+        if "phsp_file" in d:
+            phsp = d.get("phsp_file")
+            if phsp:
+                if not _call_mc_setter(mc, "set_phsp_file", phsp):
+                    mc.phsp_file = phsp
+                    if hasattr(mc, "_lbl_phsp"):
+                        mc._lbl_phsp.setText(Path(phsp).name)
+            else:
+                mc.phsp_file = None
+
+        if "override_histories" in d and d["override_histories"] is not None:
+            ov_hist = bool(d["override_histories"])
+            mc.override_histories = ov_hist
+            if hasattr(mc, "_override_hist_cb"):
+                mc._override_hist_cb.blockSignals(True)
+                mc._override_hist_cb.setChecked(ov_hist)
+                mc._override_hist_cb.blockSignals(False)
+
+        if d.get("histories") is not None:
+            if not _call_mc_setter(mc, "set_num_histories", int(d["histories"])):
                 mc.num_histories = int(d["histories"])
+
+        if "num_threads" in d:
+            thr = d.get("num_threads")
+            thr_val = None if thr is None else int(thr)
+            if not _call_mc_setter(mc, "set_num_threads", thr_val):
+                mc.num_threads = thr_val
+                if hasattr(mc, "_sync_threads_ui"):
+                    mc._sync_threads_ui()
+
+        if "auto_load_dose" in d and d["auto_load_dose"] is not None:
+            ald = bool(d["auto_load_dose"])
+            if not _call_mc_setter(mc, "set_auto_load_dose", ald):
+                mc.auto_load_dose = ald
+                for cb_attr in ("_auto_load_dose_cb", "_cb_auto_load_dose", "auto_load_dose_cb"):
+                    cb = getattr(mc, cb_attr, None)
+                    if cb is not None and hasattr(cb, "setChecked"):
+                        cb.blockSignals(True)
+                        cb.setChecked(ald)
+                        cb.blockSignals(False)
+
+        if "trans_x" in d and d["trans_x"] is not None:
+            tx = float(d["trans_x"])
+            mc.trans_x = tx
+            if hasattr(mc, "_trans_x_spin"):
+                mc._trans_x_spin.blockSignals(True)
+                mc._trans_x_spin.setValue(tx)
+                mc._trans_x_spin.blockSignals(False)
+
+        if "trans_y" in d and d["trans_y"] is not None:
+            ty = float(d["trans_y"])
+            mc.trans_y = ty
+            if hasattr(mc, "_trans_y_spin"):
+                mc._trans_y_spin.blockSignals(True)
+                mc._trans_y_spin.setValue(ty)
+                mc._trans_y_spin.blockSignals(False)
+
+        if "apply_position" in d and d["apply_position"] is not None:
+            ap_pos = bool(d["apply_position"])
+            mc.apply_position = ap_pos
+            if hasattr(mc, "_apply_pos_cb"):
+                mc._apply_pos_cb.blockSignals(True)
+                mc._apply_pos_cb.setChecked(ap_pos)
+                mc._apply_pos_cb.blockSignals(False)
+            if hasattr(mc, "_pos_form_widget"):
+                mc._pos_form_widget.setEnabled(ap_pos)
+        if hasattr(mc, "_refresh_position_state"):
+            mc._refresh_position_state()
+
+        # Restore custom / library aperture (preferring sidecar next to study YAML)
+        ap_resolved: str | None = None
+        sidecar_rel = d.get("aperture_sidecar")
+        if study_path is not None and sidecar_rel:
+            sc_path = Path(study_path).parent / str(sidecar_rel)
+            if sc_path.is_file():
+                ap_resolved = str(sc_path)
+        if ap_resolved is None and d.get("aperture_file"):
+            orig_ap = Path(str(d["aperture_file"]))
+            if orig_ap.is_file():
+                ap_resolved = str(orig_ap)
+            elif study_path is not None:
+                fallback_sc = Path(study_path).parent / f"{Path(study_path).stem}_aperture.ap"
+                if fallback_sc.is_file():
+                    ap_resolved = str(fallback_sc)
+
+        if ap_resolved is not None:
+            if hasattr(mc, "set_aperture_file"):
+                try:
+                    mc.set_aperture_file(ap_resolved, silent=True, save=False)
+                except TypeError:
+                    mc.set_aperture_file(ap_resolved, silent=True)
+            else:
+                mc.aperture_file = ap_resolved
+            if "aperture_sent" in d:
+                mc.aperture_sent = bool(d["aperture_sent"])
+        elif "aperture_file" in d or "aperture_sent" in d:
+            if d.get("aperture_file") is None and not sidecar_rel:
+                mc.aperture_file = None
+                if hasattr(mc, "aperture_radius_cm"):
+                    mc.aperture_radius_cm = None
+            if "aperture_sent" in d:
+                mc.aperture_sent = bool(d["aperture_sent"])
+
         if hasattr(mc, "_update_labels"):
             mc._update_labels()
         if hasattr(mc, "_refresh_run_state"):

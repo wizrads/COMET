@@ -276,17 +276,53 @@ class MainWindow(QMainWindow):
         else:
             cc_hint = ""
 
+        mc_mode = getattr(mc, "beam_source_mode", "param") if mc is not None else "param"
+        topas_p = getattr(mc, "topas_path", None) if mc is not None else None
+        topas_ok = bool(topas_p and Path(topas_p).is_file())
+        tpl_ok = False
+        phsp_ok = False
+        prm_ok = False
+        if mc is not None:
+            if mc_mode == "phsp":
+                tpl_p = getattr(mc, "template_file", None)
+                phsp_p = getattr(mc, "phsp_file", None)
+                tpl_ok = bool(tpl_p and Path(tpl_p).is_file())
+                phsp_ok = bool(phsp_p and Path(phsp_p).is_file())
+                src_ok = tpl_ok and phsp_ok
+            else:
+                prm_p = getattr(mc, "parameter_file", None)
+                prm_ok = bool(prm_p and Path(prm_p).is_file())
+                src_ok = prm_ok
+        else:
+            src_ok = False
+
+        if mc is not None and hasattr(mc, "is_ready_to_run"):
+            mc_ready = bool(mc.is_ready_to_run()) or aperture_sent
+        else:
+            mc_ready = (has_ct and topas_ok and src_ok) or aperture_sent
+
+        if not has_ct:
+            mc_hint = "Load a CT volume in the CT tab"
+        elif mc_mode == "phsp" and not tpl_ok:
+            mc_hint = "Select a TOPAS template file in the Monte Carlo tab"
+        elif mc_mode == "phsp" and not phsp_ok:
+            mc_hint = "Select a phase space (.phsp) file in the Monte Carlo tab"
+        elif mc_mode != "phsp" and not prm_ok:
+            mc_hint = "Select a TOPAS parameter file in the Monte Carlo tab"
+        elif not topas_ok:
+            mc_hint = "Configure the TOPAS executable in the Monte Carlo tab"
+        elif has_bev:
+            mc_hint = "Send the BEV aperture to Monte Carlo from the Collimator tab"
+        else:
+            mc_hint = "Generate a BEV aperture in the Collimator tab, then send to Monte Carlo"
+
         readiness = {
-            "ct":  (has_ct, "Load a CT volume to begin"),
-            "cc":  (has_struct and has_ptv, cc_hint),
-            "mc":  (
-                aperture_sent,
-                "Send the BEV aperture to Monte Carlo from the Collimator tab"
-                if has_bev
-                else "Generate a BEV aperture in the Collimator tab, then send to Monte Carlo",
-            ),
+            "ct":  (has_ct, "Ready", "Load a CT volume to begin"),
+            "cc":  (has_struct and has_ptv, "Ready", cc_hint),
+            "mc":  (mc_ready, "Ready to simulate", mc_hint),
             "dvh": (
                 has_dose and has_struct,
+                "Ready",
                 "Requires RT Dose and Structures"
                 if not (has_dose or has_struct)
                 else ("Requires Structures" if has_dose else "Requires RT Dose"),
@@ -294,7 +330,7 @@ class MainWindow(QMainWindow):
         }
 
         self._tab_ready = {}
-        for key, (ok, hint) in readiness.items():
+        for key, (ok, ready_tip, hint) in readiness.items():
             idx = self._tab_index.get(key)
             if idx is None:
                 continue
@@ -302,15 +338,18 @@ class MainWindow(QMainWindow):
             label = self._NAV_LABELS.get(key, key.upper())
             if ok:
                 self.tabs.setTabText(idx, f"✓ {label}")
-                self.tabs.setTabToolTip(idx, "Ready")
+                self.tabs.setTabToolTip(idx, ready_tip)
             else:
                 self.tabs.setTabText(idx, label)
                 self.tabs.setTabToolTip(idx, hint)
         self._sync_tab_text_colors()
 
         home = getattr(self, "home_panel", None)
-        if home is not None and hasattr(home, "update_stepper"):
-            home.update_stepper(self.workflow_state)
+        if home is not None:
+            if hasattr(home, "update_stepper"):
+                home.update_stepper(self.workflow_state)
+            if hasattr(home, "_refresh_mc_status"):
+                home._refresh_mc_status()
 
     def _sync_tab_text_colors(self):
         if not hasattr(self, "_tab_index"):
@@ -402,6 +441,44 @@ class MainWindow(QMainWindow):
         if getattr(self.ct_panel, "busy", False):
             event.ignore()
             return
+
+        mc = getattr(self, "mc_panel", None)
+        topas_proc = getattr(mc, "topas_process", None) if mc is not None else None
+        mc_running = bool(
+            (topas_proc is not None and topas_proc.poll() is None)
+            or (mc is not None and hasattr(mc, "is_running") and mc.is_running())
+        )
+        if mc_running:
+            ans = QMessageBox.question(
+                self,
+                "Simulation Running",
+                "A TOPAS Monte Carlo simulation is currently running.\n\n"
+                "Stop the simulation and quit FLASH TPS?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                event.ignore()
+                return
+
+        if mc is not None:
+            if hasattr(mc, "stop_all_processes"):
+                try:
+                    mc.stop_all_processes()
+                except Exception:
+                    pass
+            for proc_attr in ("topas_process", "preview_process"):
+                proc = getattr(mc, proc_attr, None)
+                if proc is not None and proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1.5)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+
         try:
             self.ct_panel.cleanup()
         except Exception:

@@ -550,6 +550,8 @@ class NormalizationMixin:
         if hasattr(self.app, "home_panel"):
             self.app.home_panel.refresh_status()
         self._sync_dvh_panel()
+        if hasattr(self, "_refresh_rcf_gamma_window"):
+            self._refresh_rcf_gamma_window()
         self.app.statusBar().showMessage(
             f"Dose normalized: {summary} — ×{new_scale:.3f} so anchor = "
             f"{target_dose:.2f} Gy."

@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from test_ui_smooth import _app, _settle  # sets QT_API / QVTKRWIBase first
 
-from PySide6.QtCore import QSize
+from PySide6.QtCore import QSettings, QSize
 from PySide6.QtGui import QColor, QIcon, QImage
 from PySide6.QtWidgets import QPushButton, QVBoxLayout, QWidget
 
@@ -61,6 +61,7 @@ def main_win():
     _settle(app)
     yield w, app
     theme.apply_theme(app, orig)
+    QSettings("FLASH_TPS", "CTViewer").setValue("theme_mode", orig)
     w.ct_panel.cleanup()
     w.close()
 
@@ -70,10 +71,10 @@ def test_all_vector_glyphs_render_hidpi_and_cache():
     icons.clear_icon_cache()
 
     required = {
-        "save", "folder_open", "upload", "import_file", "export", "pdf", "csv", "edit",
+        "save", "folder_open", "folder", "upload", "import_file", "export", "pdf", "csv", "edit",
         "ct", "structures", "dose", "film", "gamma", "ruler", "line_profile", "fit",
         "reset", "pin", "goto", "draw", "undo", "interpolate", "trash", "clear",
-        "normalize", "target", "aperture", "send", "preview", "play", "stop",
+        "normalize", "target", "crosshair", "aperture", "send", "preview", "play", "stop",
         "refresh", "compute", "pulse", "sun", "moon",
     }
     assert required.issubset(set(icons.ICON_NAMES))
@@ -228,6 +229,11 @@ def test_common_buttons_menus_and_theme_toggle_have_icons(main_win):
         "Load Dose Output…",
         "Start Drawing",
         "Stop Drawing",
+        "Sync from Target (PTV)",
+        "Output Folder…",
+        "Open Output Folder",
+        "Use Default Template",
+        "Load into CT & DVH",
     )
     dyn_btns = [QPushButton(lbl) for lbl in dynamic_labels]
     for b in dyn_btns:
@@ -235,6 +241,12 @@ def test_common_buttons_menus_and_theme_toggle_have_icons(main_win):
     icons.apply_dialog_icons(dlg)
     for b in dyn_btns:
         assert not b.icon().isNull(), f"Dialog button {b.text()!r} missing icon"
+    by_lbl = {b.text(): b for b in dyn_btns}
+    assert by_lbl["Sync from Target (PTV)"].property("_icon_name") == "crosshair"
+    assert by_lbl["Output Folder…"].property("_icon_name") == "folder"
+    assert by_lbl["Open Output Folder"].property("_icon_name") == "folder"
+    assert by_lbl["Use Default Template"].property("_icon_name") == "refresh"
+    assert by_lbl["Load into CT & DVH"].property("_icon_name") == "dose"
 
 
 def test_theme_toggle_retints_secondary_icons_and_keeps_primary_white(main_win):

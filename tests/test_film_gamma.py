@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import time
 
 from matplotlib.backend_bases import MouseEvent
@@ -38,8 +39,10 @@ from panels.gamma_window import (  # noqa: E402
     PROFILE_X,
     PROFILE_Y,
     GammaWindow,
+    _robust_ref_dose,
     extract_coronal_reference_dose,
 )
+import session  # noqa: E402
 from test_tps_terminology import FORBIDDEN_UI_SUBSTRINGS  # noqa: E402
 
 
@@ -426,3 +429,256 @@ def test_click_updates_1d_crosshair_theme_exports_and_terminology(film_ct_env):
             if tip:
                 for bad in FORBIDDEN_UI_SUBSTRINGS:
                     assert bad not in tip
+
+
+def test_robust_ref_dose_exact_on_noiseless_and_rejects_air_spikes():
+    """Verify _robust_ref_dose matches noiseless plateaus/peaks < 1% and rejects 75 Gy spikes."""
+    yy, xx = np.meshgrid(
+        np.linspace(-8.0, 8.0, 129),
+        np.linspace(-8.0, 8.0, 129),
+        indexing="ij",
+    )
+    # 1) Noiseless flat 2.00 Gy plateau
+    flat = np.where((np.abs(xx) <= 3.5) & (np.abs(yy) <= 3.5), 2.00, 0.0)
+    assert _robust_ref_dose(flat, 0.125, 0.125) == pytest.approx(2.00, rel=0.01)
+
+    # 2) Noiseless 10.00 Gy 2D Gaussian beam
+    gauss = 10.0 * np.exp(-((xx**2 + yy**2) / (2.0 * 2.2**2)))
+    assert _robust_ref_dose(gauss, 0.125, 0.125) == pytest.approx(10.00, rel=0.01)
+
+    # 3) Preclinical 2.00 Gy plateau corrupted by a 75.83 Gy out-of-body air spike
+    #    and a 29.71 Gy single-voxel MC hit inside the field
+    spiked = flat.copy()
+    spiked[6, 120] = 75.83
+    spiked[64, 64] = 29.71
+    rob = _robust_ref_dose(spiked, 0.125, 0.125)
+    assert 1.85 <= rob <= 2.25, f"Expected ~2.0 Gy robust reference dose, got {rob:.3f} Gy"
+
+
+def _synthesize_rational_ebt3_film_from_dose_map(
+    x_ref_mm: np.ndarray,
+    y_ref_mm: np.ndarray,
+    dose_clean_gy: np.ndarray,
+    center_x: float,
+    center_y: float,
+    out_path,
+    *,
+    pixel_size: float = 0.12,
+    width: int = 121,
+    height: int = 121,
+) -> str:
+    """Synthesize a nonlinear rational-OD Gafchromic EBT3 film (od_r = 1.02*d/(2.5+d))."""
+    rgi = RegularGridInterpolator(
+        (y_ref_mm, x_ref_mm), dose_clean_gy, bounds_error=False, fill_value=0.0
+    )
+    u = (np.arange(width, dtype=np.float64) - 0.5 * (width - 1)) * pixel_size
+    v = (np.arange(height, dtype=np.float64) - 0.5 * (height - 1)) * pixel_size
+    vv, uu = np.meshgrid(v, u, indexing="ij")
+    d_film = np.maximum(rgi((center_y + vv, center_x + uu)), 0.0)
+    peak = max(float(np.max(d_film)), 1e-6)
+    d_eq = 7.4 * (d_film / peak)
+
+    od_r = 1.02 * d_eq / (2.5 + d_eq)
+    od_g = 0.36 * d_eq / (3.7 + d_eq)
+    od_b = 0.052 * d_eq / (5.5 + d_eq)
+
+    red = np.clip(np.round(234.0 * np.power(10.0, -od_r)), 1, 255).astype(np.uint8)
+    green = np.clip(np.round(212.0 * np.power(10.0, -od_g)), 1, 255).astype(np.uint8)
+    blue = np.clip(np.round(144.0 * np.power(10.0, -od_b)), 1, 255).astype(np.uint8)
+    alpha = np.full_like(red, 255, dtype=np.uint8)
+    return _save_rgba_bottom_up_png(np.stack([red, green, blue, alpha], axis=-1), out_path)
+
+
+def test_preclinical_noisy_mc_air_spike_body_mask_smoothing_and_spinbox_widths(film_ct_env):
+    """Regression for #70: 75.83 Gy air DoseToMedium spike on a 2.0 Gy preclinical mouse plan."""
+    app, _win, ct, tmp_path = film_ct_env
+
+    # Register a canonical body contour mask (excluding peripheral low-density air)
+    dims = ct.image.GetDimensions()  # (64, 24, 64)
+    body_vol = np.zeros((dims[2], dims[1], dims[0]), dtype=np.uint8)
+    body_vol[10:54, 4:20, 10:54] = 1
+    seg_path = tmp_path / "mouse_body_seg.nii.gz"
+    seg_img = sitk.GetImageFromArray(body_vol)
+    seg_img.SetSpacing(ct.image.GetSpacing())
+    seg_img.SetOrigin(ct.image.GetOrigin())
+    sitk.WriteImage(seg_img, str(seg_path))
+    ct._on_load_nifti_seg_path(str(seg_path))
+    _settle(app, 4)
+    body_name = next(iter(ct.structures.keys()))
+
+    # Scale clean physical beam to ~2.0 Gy Rx plateau and synthesize nonlinear EBT3 film
+    _install_asymmetric_flash_beam_dose(ct, peak_gy=2.0)
+    clean_ref = extract_coronal_reference_dose(ct)
+    from scipy import ndimage as _ndi
+
+    physical_film_dose = _ndi.gaussian_filter(clean_ref["dose_ref"], sigma=2.4, mode="nearest")
+    film_png = _synthesize_rational_ebt3_film_from_dose_map(
+        clean_ref["x_ref_mm"],
+        clean_ref["y_ref_mm"],
+        physical_film_dose,
+        clean_ref["center_x"],
+        clean_ref["center_y"],
+        tmp_path / "mouse_ebt3_rational.png",
+        pixel_size=0.12,
+    )
+
+    # Corrupt _dose_raw with realistic low-history MC speckle + 75.83 Gy air spike outside body
+    rng = np.random.default_rng(12345)
+    scale = float(ct.dose_scale_spin.value())
+    clean_3d_gy = ct._dose_raw.astype(np.float64).reshape(dims[2], dims[1], dims[0]) * scale
+    noisy_3d_gy = rng.gamma(
+        shape=np.maximum(clean_3d_gy * 25.0, 1e-6),
+        scale=1.0 / 25.0,
+    )
+    noisy_3d_gy = np.where(clean_3d_gy > 0.02, noisy_3d_gy, 0.0)
+    cor_idx = int(ct._slice_index_for_view("Coronal"))
+    # Inject 75.83 Gy and 52.40 Gy single-electron air spikes OUTSIDE body mask on Coronal slice
+    noisy_3d_gy[4, cor_idx, 59] = 75.83
+    noisy_3d_gy[58, cor_idx, 6] = 52.40
+
+    ct._dose_raw = (noisy_3d_gy.ravel() / scale).astype(np.float32)
+    ct.prescription_dose_spin.setValue(2.0)
+    ct.prescription_dose = 2.0
+    ct.ref_point_anchor_value = 2.0 / scale
+    ct.isodose_body_combo.setCurrentText(body_name)
+    ct.isodose_smooth_slider.setValue(24)
+    ct._rebuild_dose_vtk()
+    ct._setup_dose_overlays()
+
+    ct._on_load_rcf_image_path(film_png)
+    ct.rcf_pixel_size_spin.setValue(0.12)
+    ct.rcf_offset_x_spin.setValue(0.0)
+    ct.rcf_offset_y_spin.setValue(0.0)
+    ct._set_rcf_film_depth()
+    _settle(app, 4)
+
+    gw: GammaWindow = ct._on_open_rcf_gamma()
+    _settle(app, 3)
+
+    # 1) Spinbox clipping fix: all numeric criteria & conditioning spinboxes >= 78 px wide
+    for spin in (gw.dd_spin, gw.dta_spin, gw.cutoff_spin, gw.smooth_mm_spin):
+        assert spin.minimumWidth() >= 78
+        assert spin.width() >= 78
+
+    # 2) Synced from CT: body mask auto-checked and MC Gaussian smoothing > 0 mm
+    assert gw.body_mask_cb.isChecked() is True
+    assert gw.smooth_mm_spin.value() > 0.5
+    assert gw.last_result is not None
+    assert gw.last_result.use_body_mask is True
+    assert gw.last_result.body_structure_name == body_name
+
+    # Out-of-body 75.83 Gy air spike is completely eliminated and pass rate > 85%
+    assert float(np.nanmax(gw.last_result.dose_ref)) < 4.0
+    assert 1.8 <= gw.vmax_dose <= 4.0
+    assert gw.pass_rate > 85.0, f"Expected > 85% conditioned MC pass rate, got {gw.pass_rate:.2f}%"
+    # Initial crosshair landed inside central irradiated field (within 3.5 mm of phantom center)
+    assert abs(gw.crosshair_xy[0] - clean_ref["center_x"]) < 3.5
+    assert abs(gw.crosshair_xy[1] - clean_ref["center_y"]) < 3.5
+
+    # 3) Even when unmasked & unsmoothed, global_norm, vmax_dose, and crosshair resist the 75.83 Gy spike!
+    gw._crosshair_user_set = False
+    gw.body_mask_cb.setChecked(False)
+    gw.smooth_mm_spin.setValue(0.0)
+    _settle(app, 2)
+
+    assert float(np.nanmax(gw.last_result.dose_ref)) == pytest.approx(75.83, rel=0.02)
+    assert gw.last_result.global_norm < 4.0, (
+        f"Expected spike-resistant global_norm < 4 Gy, got {gw.last_result.global_norm:.2f} Gy"
+    )
+    assert gw.vmax_dose < 4.0, (
+        f"Expected spike-resistant colorbar vmax_dose < 4 Gy, got {gw.vmax_dose:.2f} Gy"
+    )
+    for ax_2d in gw._2d_axes[:2]:
+        assert ax_2d.get_images()[0].get_clim()[1] == pytest.approx(gw.vmax_dose)
+    assert abs(gw.crosshair_xy[0] - clean_ref["center_x"]) < 3.5
+    assert abs(gw.crosshair_xy[1] - clean_ref["center_y"]) < 3.5
+
+
+_MOUSE_STUDY = Path(__file__).resolve().parent.parent / "studies" / "MousePhantomCT_test1.yaml"
+_MOUSE_CT = Path(__file__).resolve().parent.parent / "data" / "MousePhantomCT"
+_MOUSE_DOSE = Path(__file__).resolve().parent.parent / "data" / "dose_20260504_155516.dcm"
+_MOUSE_SEG = Path(__file__).resolve().parent.parent / "data" / "testContours.nii.gz"
+_SCRATCH_FILM = Path(
+    "/Users/joeys/.gemini/antigravity-cli/brain/"
+    "0934ba1d-1832-4b5b-b0fd-28875ab06f0d/scratch/mouse_rcf_film_example.png"
+)
+
+
+@pytest.mark.skipif(
+    not (_MOUSE_STUDY.is_file() and _MOUSE_CT.exists() and _MOUSE_DOSE.is_file() and _MOUSE_SEG.is_file()),
+    reason="Local MousePhantomCT TOPAS study data not present in data/",
+)
+def test_mouse_phantom_study_real_noisy_topas_dose_regression(tmp_path):
+    """End-to-end regression on studies/MousePhantomCT_test1.yaml + 300 DPI EBT3 film."""
+    app = _app()
+    win = MainWindow()
+    win.resize(1360, 860)
+    win.show()
+    _settle(app, 4)
+    ct = win.ct_panel
+
+    try:
+        session.load_study(str(_MOUSE_STUDY), win)
+        _settle(app, 8)
+
+        ct.slice_coronal.blockSignals(True)
+        ct.slice_coronal.setValue(256)
+        ct.slice_coronal.blockSignals(False)
+        if hasattr(ct, "_sync_ovl_slice"):
+            ct._sync_ovl_slice("Coronal", 256)
+        ct._on_slice_slider("Coronal", 256)
+        _settle(app, 3)
+
+        if _SCRATCH_FILM.is_file():
+            film_path = str(_SCRATCH_FILM)
+            px_mm = 0.0847
+        else:
+            ref = extract_coronal_reference_dose(ct)
+            from panels.gamma_window import condition_coronal_reference_dose, extract_coronal_body_mask
+
+            bmask, _ = extract_coronal_body_mask(ct, ref)
+            cond = condition_coronal_reference_dose(
+                ref["dose_ref"], ref["x_ref_mm"], ref["y_ref_mm"], body_mask=bmask, smooth_mm=1.8
+            )
+            px_mm = 0.15
+            film_path = _synthesize_rational_ebt3_film_from_dose_map(
+                ref["x_ref_mm"],
+                ref["y_ref_mm"],
+                cond,
+                ref["center_x"],
+                ref["center_y"],
+                tmp_path / "mouse_study_ebt3.png",
+                pixel_size=px_mm,
+                width=321,
+                height=521,
+            )
+
+        ct._on_load_rcf_image_path(film_path)
+        ct.rcf_pixel_size_spin.setValue(px_mm)
+        ct.rcf_offset_x_spin.setValue(0.0)
+        ct.rcf_offset_y_spin.setValue(0.0)
+        ct.rcf_rotation_spin.setValue(0.0)
+        ct._set_rcf_film_depth()
+        _settle(app, 4)
+
+        gw: GammaWindow = ct._on_open_rcf_gamma()
+        _settle(app, 4)
+
+        assert gw.body_mask_cb.isChecked() is True
+        assert gw.last_result.body_structure_name == "testContours_L1"
+        assert gw.smooth_mm_spin.value() >= 1.0
+        assert 2.0 <= gw.vmax_dose <= 4.0, (
+            f"Expected 2-4 Gy display colorbar max on 2.0 Gy Rx mouse study, got {gw.vmax_dose:.2f} Gy"
+        )
+        assert gw.evaluated_points > 2000
+        assert gw.pass_rate > 85.0, (
+            f"Expected > 85% gamma pass rate on MousePhantomCT_test1, got {gw.pass_rate:.2f}%"
+        )
+        assert gw.mean_gamma < 0.65
+    finally:
+        if getattr(ct, "_gamma_window", None) is not None:
+            ct._gamma_window.close()
+        ct.cleanup()
+        win.close()
+        theme.apply_theme(app, "dark")
+        _settle(app, 2)

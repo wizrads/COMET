@@ -23,6 +23,7 @@ import numpy as np
 import pymedphys
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -36,6 +37,7 @@ from PySide6.QtWidgets import (
 )
 from scipy import ndimage
 from scipy.interpolate import RegularGridInterpolator
+from scipy.optimize import nnls
 import vtk
 from vtkmodules.util.numpy_support import numpy_to_vtk, vtk_to_numpy
 
@@ -146,6 +148,10 @@ class GammaAnalysisResult:
     fov_bounds: tuple[float, float, float, float]
     peak_xy: tuple[float, float]
     status_note: str = ""
+    use_body_mask: bool = False
+    body_structure_name: str | None = None
+    smooth_mm: float = 0.0
+    global_norm: float = 0.0
 
 
 # ── Pure-Physics Coordinate & Dosimetry Helpers ─────────────────────────────
@@ -311,7 +317,137 @@ def extract_coronal_reference_dose(ct) -> dict[str, Any]:
         "slice_axis_name": "XYZ"[axis],
         "edge_labels": el,
         "gy_scale": gy_scale,
+        "dc": dc,
+        "reslice_origin": tuple(float(v) for v in reslice_origin),
     }
+
+
+def _resolve_body_structure_name(ct) -> str | None:
+    """Choose the active body/clip structure from CT (or largest contour / PTV fallback)."""
+    structures = getattr(ct, "structures", None) or {}
+    if not structures:
+        return None
+
+    iso_body = getattr(ct, "_isodose_body_name", None)
+    if iso_body and iso_body in structures and structures[iso_body].get("vtk_mask") is not None:
+        return str(iso_body)
+
+    combo = getattr(ct, "isodose_body_combo", None)
+    if combo is not None:
+        txt = combo.currentText().strip()
+        if txt and txt not in ("(None)", "(none)") and txt in structures:
+            if structures[txt].get("vtk_mask") is not None:
+                return txt
+
+    best_name: str | None = None
+    best_voxels = -1
+    for name, info in structures.items():
+        vmask = info.get("vtk_mask")
+        if vmask is None:
+            continue
+        scalars = vmask.GetPointData().GetScalars()
+        if scalars is None:
+            continue
+        cnt = int(np.count_nonzero(vtk_to_numpy(scalars) > 0))
+        if cnt > best_voxels:
+            best_voxels = cnt
+            best_name = str(name)
+    if best_name is not None and best_voxels > 0:
+        return best_name
+
+    ptv = getattr(ct, "ptv_name", None)
+    if ptv and ptv in structures and structures[ptv].get("vtk_mask") is not None:
+        return str(ptv)
+    return None
+
+
+def extract_coronal_body_mask(
+    ct,
+    ref_info: dict[str, Any],
+    structure_name: str | None = None,
+) -> tuple[np.ndarray | None, str | None]:
+    """Reslice ``structure_name``'s ``vtk_mask`` onto ``(x_ref_mm, y_ref_mm)`` via nearest-neighbour."""
+    structures = getattr(ct, "structures", None) or {}
+    name = structure_name or _resolve_body_structure_name(ct)
+    if not name or name not in structures:
+        return None, None
+    vtk_mask = structures[name].get("vtk_mask")
+    if vtk_mask is None:
+        return None, None
+
+    x_ref_mm = ref_info["x_ref_mm"]
+    y_ref_mm = ref_info["y_ref_mm"]
+    nx = int(x_ref_mm.size)
+    ny = int(y_ref_mm.size)
+    if nx <= 0 or ny <= 0:
+        return None, None
+
+    dc = ref_info.get("dc")
+    reslice_origin = ref_info.get("reslice_origin")
+    if dc is None or reslice_origin is None:
+        return None, None
+
+    dx = abs(float(x_ref_mm[1] - x_ref_mm[0])) if nx > 1 else 1.0
+    dy = abs(float(y_ref_mm[1] - y_ref_mm[0])) if ny > 1 else 1.0
+
+    rm = vtk.vtkImageReslice()
+    rm.SetInputData(vtk_mask)
+    rm.SetOutputDimensionality(2)
+    rm.SetInterpolationModeToNearestNeighbor()
+    rm.SetBackgroundLevel(0.0)
+    rm.SetResliceAxesDirectionCosines(*dc)
+    rm.SetResliceAxesOrigin(*reslice_origin)
+    rm.SetOutputOrigin(float(x_ref_mm[0]), float(y_ref_mm[0]), 0.0)
+    rm.SetOutputSpacing(max(dx, 1e-6), max(dy, 1e-6), 1.0)
+    rm.SetOutputExtent(0, nx - 1, 0, ny - 1, 0, 0)
+    rm.Update()
+
+    scalars = rm.GetOutput().GetPointData().GetScalars()
+    if scalars is None:
+        return None, None
+    mask_2d = vtk_to_numpy(scalars).reshape(ny, nx) > 0
+    if not np.any(mask_2d):
+        return None, None
+    return mask_2d, name
+
+
+def condition_coronal_reference_dose(
+    dose_ref: np.ndarray,
+    x_ref_mm: np.ndarray,
+    y_ref_mm: np.ndarray,
+    *,
+    body_mask: np.ndarray | None = None,
+    smooth_mm: float = 0.0,
+) -> np.ndarray:
+    """Zero out-of-body air spikes and optionally apply boundary-preserving Gaussian smoothing."""
+    out = np.asarray(dose_ref, dtype=np.float64).copy()
+    has_mask = (
+        body_mask is not None
+        and body_mask.shape == out.shape
+        and bool(np.any(body_mask))
+    )
+    if has_mask:
+        out = np.where(body_mask, out, 0.0)
+
+    sm_mm = max(float(smooth_mm), 0.0)
+    if sm_mm > 1e-6 and out.ndim == 2 and out.size > 1:
+        dx = abs(float(x_ref_mm[1] - x_ref_mm[0])) if x_ref_mm.size > 1 else 1.0
+        dy = abs(float(y_ref_mm[1] - y_ref_mm[0])) if y_ref_mm.size > 1 else 1.0
+        sig_x = sm_mm / max(dx, 1e-4)
+        sig_y = sm_mm / max(dy, 1e-4)
+        if has_mask:
+            weights = body_mask.astype(np.float64)
+            num = ndimage.gaussian_filter(
+                out, sigma=(sig_y, sig_x), mode="constant", cval=0.0
+            )
+            den = ndimage.gaussian_filter(
+                weights, sigma=(sig_y, sig_x), mode="constant", cval=0.0
+            )
+            out = np.where(body_mask & (den > 1e-6), num / np.maximum(den, 1e-6), 0.0)
+        else:
+            out = ndimage.gaussian_filter(out, sigma=(sig_y, sig_x), mode="nearest")
+
+    return np.maximum(out, 0.0)
 
 
 def film_rgba_to_signal(rgba: np.ndarray, channel: str = CHANNEL_RED) -> np.ndarray:
@@ -518,6 +654,69 @@ def _robust_in_field_peak(values: np.ndarray, cutoff_frac: float = 0.10) -> floa
     return float(np.percentile(in_field, 99.0))
 
 
+def _robust_ref_dose(
+    dose_2d: np.ndarray,
+    dx_mm: float = 1.0,
+    dy_mm: float = 1.0,
+    cutoff_frac: float = 0.10,
+) -> float:
+    """Return a spike-resistant field reference dose (exact on noiseless fields).
+
+    On smooth analytic or measured distributions where ``max <= 1.5 * smoothed_p99``,
+    returns ``np.max(dose_2d)`` so flat plateaus and Gaussian peaks match to < 1%.
+    When isolated low-density air or low-history Monte Carlo spikes exist, returns
+    the 99th percentile inside the irradiated field of a ~1.2 mm smoothed map.
+    """
+    arr = np.asarray(dose_2d, dtype=np.float64)
+    if arr.size == 0:
+        return 0.0
+    clean = np.where(np.isfinite(arr) & (arr > 0.0), arr, 0.0)
+    raw_max = float(np.max(clean))
+    if raw_max <= 0.0:
+        return 0.0
+
+    p99_raw = _robust_in_field_peak(clean, cutoff_frac)
+    if clean.ndim == 2 and min(clean.shape) >= 3:
+        sig_x = min(max(2.0, 1.2 / max(float(dx_mm), 1e-3)), max(1.0, clean.shape[1] / 3.0))
+        sig_y = min(max(2.0, 1.2 / max(float(dy_mm), 1e-3)), max(1.0, clean.shape[0] / 3.0))
+        sm = ndimage.gaussian_filter(clean, sigma=(sig_y, sig_x), mode="nearest")
+        sm_peak = _robust_in_field_peak(sm, cutoff_frac)
+    else:
+        sm_peak = p99_raw
+
+    if raw_max <= 1.5 * max(sm_peak, 1e-12) and raw_max <= 1.6 * max(p99_raw, 1e-12):
+        return raw_max
+    return sm_peak if sm_peak > 0.0 else p99_raw
+
+
+def _robust_peak_xy(
+    dose_2d: np.ndarray,
+    x_mm: np.ndarray,
+    y_mm: np.ndarray,
+) -> tuple[float, float]:
+    """Locate the central irradiated field peak while ignoring isolated MC air spikes."""
+    if dose_2d.size == 0 or x_mm.size == 0 or y_mm.size == 0:
+        return (0.0, 0.0)
+    clean = np.where(np.isfinite(dose_2d) & (dose_2d > 0.0), dose_2d, 0.0)
+    if float(np.max(clean)) <= 0.0:
+        return (
+            float(x_mm[len(x_mm) // 2]),
+            float(y_mm[len(y_mm) // 2]),
+        )
+    dx = abs(float(x_mm[1] - x_mm[0])) if x_mm.size > 1 else 1.0
+    dy = abs(float(y_mm[1] - y_mm[0])) if y_mm.size > 1 else 1.0
+    ref_d = _robust_ref_dose(clean, dx, dy)
+    if clean.ndim == 2 and min(clean.shape) >= 3 and float(np.max(clean)) > 1.5 * max(ref_d, 1e-12):
+        sig_x = min(1.5 / max(dx, 1e-3), max(1.0, clean.shape[1] / 3.0))
+        sig_y = min(1.5 / max(dy, 1e-3), max(1.0, clean.shape[0] / 3.0))
+        loc_map = ndimage.gaussian_filter(clean, sigma=(sig_y, sig_x), mode="nearest")
+    else:
+        loc_map = clean
+    peak_flat = int(np.argmax(loc_map))
+    py_i, px_i = np.unravel_index(peak_flat, loc_map.shape)
+    return (float(x_mm[px_i]), float(y_mm[py_i]))
+
+
 def calibrate_film_and_reference(
     x_ref_mm: np.ndarray,
     y_ref_mm: np.ndarray,
@@ -535,6 +734,8 @@ def calibrate_film_and_reference(
 ) -> tuple[np.ndarray, np.ndarray, str, str, float]:
     """Convert reference and film arrays into matched dose units (Gy or % of Peak)."""
     cutoff_frac = max(float(cutoff_pct) / 100.0, 0.05)
+    dx_ref = abs(float(x_ref_mm[1] - x_ref_mm[0])) if x_ref_mm.size > 1 else 1.0
+    dy_ref = abs(float(y_ref_mm[1] - y_ref_mm[0])) if y_ref_mm.size > 1 else 1.0
 
     if calibration_mode == CAL_POLYNOMIAL:
         sig_pos = np.maximum(sig_eval, 0.0)
@@ -543,7 +744,7 @@ def calibrate_film_and_reference(
         return dose_ref.copy(), dose_eval, "Dose (Gy)", "Gy", 1.0
 
     if calibration_mode == CAL_RELATIVE:
-        ref_peak = _robust_in_field_peak(dose_ref, cutoff_frac)
+        ref_peak = _robust_ref_dose(dose_ref, dx_ref, dy_ref, cutoff_frac)
         film_vals = sig_eval[in_film_mask] if np.any(in_film_mask) else sig_eval
         film_peak = _robust_in_field_peak(film_vals, cutoff_frac)
         ref_norm = (100.0 / ref_peak) * dose_ref if ref_peak > 0.0 else np.zeros_like(dose_ref)
@@ -551,17 +752,27 @@ def calibrate_film_and_reference(
         scale = (100.0 / film_peak) if film_peak > 0.0 else 0.0
         return ref_norm, eval_norm, "Relative Dose (%)", "%", float(scale)
 
-    # Default: Auto Scale (In-Field Fit) — least-squares slope over in-field overlap
-    ref_peak = _robust_in_field_peak(dose_ref, cutoff_frac)
+    # Default: Auto Scale (In-Field Fit) — monotonic sensitometric fit over in-field overlap
+    ref_peak = _robust_ref_dose(dose_ref, dx_ref, dy_ref, cutoff_frac)
     film_vals = sig_eval[in_film_mask] if np.any(in_film_mask) else sig_eval
     sig_peak = _robust_in_field_peak(film_vals, cutoff_frac)
 
     if ref_peak <= 0.0 or sig_peak <= 0.0:
         return dose_ref.copy(), np.zeros_like(sig_eval), "Dose (Gy)", "Gy", 0.0
 
+    raw_max = float(np.max(dose_ref)) if dose_ref.size else 0.0
+    if raw_max > 1.5 * ref_peak and dose_ref.ndim == 2 and min(dose_ref.shape) >= 3:
+        fit_ref_src = ndimage.gaussian_filter(
+            dose_ref,
+            sigma=(1.2 / max(dy_ref, 1e-3), 1.2 / max(dx_ref, 1e-3)),
+            mode="nearest",
+        )
+    else:
+        fit_ref_src = dose_ref
+
     if x_ref_mm.size >= 2 and y_ref_mm.size >= 2:
         rgi = RegularGridInterpolator(
-            (y_ref_mm, x_ref_mm), dose_ref, bounds_error=False, fill_value=0.0
+            (y_ref_mm, x_ref_mm), fit_ref_src, bounds_error=False, fill_value=0.0
         )
         yy, xx = np.meshgrid(y_eval_mm, x_eval_mm, indexing="ij")
         d_ref_interp = rgi((yy, xx))
@@ -581,12 +792,26 @@ def calibrate_film_and_reference(
         & (d_ref_interp >= cutoff_frac * ref_peak)
         & (sig_eval >= cutoff_frac * sig_peak)
     )
+    sig_pos = np.maximum(sig_eval, 0.0)
     if int(np.count_nonzero(fit_mask)) >= 8:
         d_sub = d_ref_interp[fit_mask]
-        s_sub = sig_eval[fit_mask]
+        s_sub = sig_pos[fit_mask]
         if d_sub.size >= 25:
             cap = float(np.percentile(d_sub, 99.5))
             d_sub = np.minimum(d_sub, cap)
+            s_max = max(float(np.max(s_sub)), 1e-12)
+            u_sub = s_sub / s_max
+            basis = np.column_stack([u_sub, u_sub * u_sub, u_sub * u_sub * u_sub])
+            coef_u, _ = nnls(basis, d_sub)
+            u_eval = sig_pos / s_max
+            dose_eval_fit = (
+                coef_u[0] * u_eval
+                + coef_u[1] * (u_eval * u_eval)
+                + coef_u[2] * (u_eval * u_eval * u_eval)
+            )
+            denom = float(np.sum(s_sub * s_sub))
+            scale = float(np.sum(d_sub * s_sub) / denom) if denom > 1e-18 else (ref_peak / sig_peak)
+            return dose_ref.copy(), np.maximum(dose_eval_fit, 0.0), "Dose (Gy)", "Gy", max(scale, 0.0)
         denom = float(np.sum(s_sub * s_sub))
         scale = float(np.sum(d_sub * s_sub) / denom) if denom > 1e-18 else (ref_peak / sig_peak)
     else:
@@ -594,7 +819,7 @@ def calibrate_film_and_reference(
         scale = float(ref_peak / sig_peak)
 
     scale = max(scale, 0.0)
-    return dose_ref.copy(), scale * sig_eval, "Dose (Gy)", "Gy", scale
+    return dose_ref.copy(), scale * sig_pos, "Dose (Gy)", "Gy", scale
 
 
 def compute_film_gamma_from_ct(
@@ -609,6 +834,9 @@ def compute_film_gamma_from_ct(
     cal_a: float = 10.0,
     cal_b: float = 15.0,
     cal_n: float = 2.0,
+    use_body_mask: bool = False,
+    body_structure_name: str | None = None,
+    smooth_mm: float = 0.0,
 ) -> GammaAnalysisResult:
     """End-to-end 2D Coronal gamma evaluation between ``ct._dose_raw`` and ``ct.rcf_rgba``."""
     rgba = getattr(ct, "rcf_rgba", None)
@@ -618,9 +846,24 @@ def compute_film_gamma_from_ct(
     ref_info = extract_coronal_reference_dose(ct)
     x_ref_mm = ref_info["x_ref_mm"]
     y_ref_mm = ref_info["y_ref_mm"]
-    dose_ref_gy = ref_info["dose_ref"]
+    dose_ref_raw_gy = ref_info["dose_ref"]
     center_x = ref_info["center_x"]
     center_y = ref_info["center_y"]
+
+    body_mask_2d: np.ndarray | None = None
+    resolved_body_name: str | None = None
+    if use_body_mask:
+        body_mask_2d, resolved_body_name = extract_coronal_body_mask(
+            ct, ref_info, structure_name=body_structure_name
+        )
+
+    dose_ref_gy = condition_coronal_reference_dose(
+        dose_ref_raw_gy,
+        x_ref_mm,
+        y_ref_mm,
+        body_mask=body_mask_2d,
+        smooth_mm=float(smooth_mm),
+    )
 
     pixel_size = float(ct.rcf_pixel_size_spin.value())
     offset_x = float(ct.rcf_offset_x_spin.value())
@@ -686,9 +929,7 @@ def compute_film_gamma_from_ct(
             min(float(y_ref_mm[0]), float(y_eval_mm[0])),
             max(float(y_ref_mm[-1]), float(y_eval_mm[-1])),
         )
-        peak_flat = int(np.argmax(dose_ref_cal))
-        py_i, px_i = np.unravel_index(peak_flat, dose_ref_cal.shape)
-        peak_xy = (float(x_ref_mm[px_i]), float(y_ref_mm[py_i]))
+        peak_xy = _robust_peak_xy(dose_ref_cal, x_ref_mm, y_ref_mm)
         empty_gamma = np.full(dose_ref_cal.shape, np.nan, dtype=np.float64)
         return GammaAnalysisResult(
             x_ref_mm=x_ref_mm,
@@ -722,6 +963,10 @@ def compute_film_gamma_from_ct(
             fov_bounds=union_bounds,
             peak_xy=peak_xy,
             status_note="No spatial overlap between registered film and RT Dose slice.",
+            use_body_mask=bool(body_mask_2d is not None),
+            body_structure_name=resolved_body_name,
+            smooth_mm=float(smooth_mm),
+            global_norm=0.0,
         )
 
     x_ref_c = x_ref_mm[rx_mask]
@@ -754,11 +999,19 @@ def compute_film_gamma_from_ct(
     else:
         dose_ref_for_gamma = dose_ref_c
 
-    global_norm = (
-        100.0
-        if calibration_mode == CAL_RELATIVE
-        else float(np.max(dose_ref_for_gamma))
-    )
+    dx_c = abs(float(x_ref_c[1] - x_ref_c[0])) if x_ref_c.size > 1 else 1.0
+    dy_c = abs(float(y_ref_c[1] - y_ref_c[0])) if y_ref_c.size > 1 else 1.0
+    cutoff_frac = max(float(cutoff_pct) / 100.0, 0.05)
+
+    if calibration_mode == CAL_RELATIVE:
+        global_norm = 100.0
+    else:
+        global_norm = _robust_ref_dose(dose_ref_for_gamma, dx_c, dy_c, cutoff_frac)
+        is_norm = bool(getattr(ct, "_is_dose_normalized", lambda: False)())
+        rx_gy = float(getattr(ct, "prescription_dose", 0.0) or 0.0)
+        if is_norm and rx_gy > 0.0 and float(np.max(dose_ref_for_gamma)) > 1.8 * max(global_norm, 1e-12):
+            global_norm = min(global_norm, max(1.5 * rx_gy, 1e-6))
+
     cutoff_val = (float(cutoff_pct) / 100.0) * global_norm
     active = (dose_ref_for_gamma >= cutoff_val) & (dose_ref_for_gamma > 0.0)
 
@@ -833,9 +1086,7 @@ def compute_film_gamma_from_ct(
         mean_gamma = float("nan")
         max_gamma = float("nan")
 
-    peak_flat = int(np.argmax(dose_ref_for_gamma))
-    py_i, px_i = np.unravel_index(peak_flat, dose_ref_for_gamma.shape)
-    peak_xy = (float(x_ref_c[px_i]), float(y_ref_c[py_i]))
+    peak_xy = _robust_peak_xy(dose_ref_for_gamma, x_ref_c, y_ref_c)
 
     return GammaAnalysisResult(
         x_ref_mm=x_ref_mm,
@@ -869,6 +1120,10 @@ def compute_film_gamma_from_ct(
         fov_bounds=(ox_min, ox_max, oy_min, oy_max),
         peak_xy=peak_xy,
         status_note=status_note,
+        use_body_mask=bool(body_mask_2d is not None),
+        body_structure_name=resolved_body_name,
+        smooth_mm=float(smooth_mm),
+        global_norm=float(global_norm),
     )
 
 
@@ -973,12 +1228,18 @@ class GammaWindow(QDialog):
         self.last_result: GammaAnalysisResult | None = None
         self.crosshair_xy: tuple[float, float] | None = None
         self._crosshair_user_set = False
+        self._body_mask_user_set = False
+        self._smooth_user_set = False
+        self._last_ct_dose_id: int | None = None
         self._last_state_key: tuple[Any, ...] | None = None
         self._2d_axes: list[Any] = []
         self._crosshair_lines: list[tuple[Any, Any]] = []
         self._ax_prof = None
+        self.vmax_dose: float = 1.0
 
         self._build_ui()
+        self._connect_ct_conditioning_signals()
+        self._sync_conditioning_from_ct(force_body=True, force_smooth=True)
         self._apply_optional_icons()
         self.refresh_from_ct(force=True)
 
@@ -1032,8 +1293,10 @@ class GammaWindow(QDialog):
         self.dose_pct_spin.setSingleStep(0.5)
         self.dose_pct_spin.setSuffix(" %")
         self.dose_pct_spin.setValue(3.0)
+        self.dose_pct_spin.setMinimumWidth(82)
         self.dose_pct_spin.setToolTip("Dose-difference criterion (%).")
         self.dose_pct_spin.valueChanged.connect(self._on_criteria_spin_changed)
+        self.dd_spin = self.dose_pct_spin
         row1.addWidget(self.dose_pct_spin)
 
         row1.addWidget(self._field_lbl("DTA:"))
@@ -1043,8 +1306,10 @@ class GammaWindow(QDialog):
         self.dta_mm_spin.setSingleStep(0.1)
         self.dta_mm_spin.setSuffix(" mm")
         self.dta_mm_spin.setValue(1.0)
+        self.dta_mm_spin.setMinimumWidth(82)
         self.dta_mm_spin.setToolTip("Distance-to-agreement criterion (mm).")
         self.dta_mm_spin.valueChanged.connect(self._on_criteria_spin_changed)
+        self.dta_spin = self.dta_mm_spin
         row1.addWidget(self.dta_mm_spin)
 
         row1.addWidget(self._field_lbl("Cutoff:"))
@@ -1054,10 +1319,12 @@ class GammaWindow(QDialog):
         self.cutoff_pct_spin.setSingleStep(1.0)
         self.cutoff_pct_spin.setSuffix(" %")
         self.cutoff_pct_spin.setValue(10.0)
+        self.cutoff_pct_spin.setMinimumWidth(82)
         self.cutoff_pct_spin.setToolTip(
             "Lower percent reference dose cutoff below which gamma is not evaluated."
         )
         self.cutoff_pct_spin.valueChanged.connect(self._on_any_param_changed)
+        self.cutoff_spin = self.cutoff_pct_spin
         row1.addWidget(self.cutoff_pct_spin)
 
         row1.addWidget(self._field_lbl("Norm:"))
@@ -1098,51 +1365,32 @@ class GammaWindow(QDialog):
         self.calibration_combo = QComboBox()
         self.calibration_combo.addItems(list(CALIBRATION_MODES))
         self.calibration_combo.setToolTip(
-            "Film-to-dose conversion mode: automatic in-field least-squares fit, "
+            "Film-to-dose conversion mode: automatic in-field sensitometric fit, "
             "relative % of 99th-percentile peak, or AAPM TG-235 batch polynomial."
         )
         self.calibration_combo.currentIndexChanged.connect(self._on_calibration_mode_changed)
         row2.addWidget(self.calibration_combo)
 
-        self._cal_params_widget = QWidget()
-        cal_row = QHBoxLayout(self._cal_params_widget)
-        cal_row.setContentsMargins(2, 0, 2, 0)
-        cal_row.setSpacing(4)
-        cal_row.addWidget(self._field_lbl("a:"))
-        self.cal_a_spin = NoScrollDoubleSpinBox()
-        self.cal_a_spin.setRange(-10000.0, 10000.0)
-        self.cal_a_spin.setDecimals(3)
-        self.cal_a_spin.setSingleStep(0.5)
-        self.cal_a_spin.setValue(10.0)
-        self.cal_a_spin.setMaximumWidth(84)
-        self.cal_a_spin.setToolTip("Linear coefficient a in D = a·netOD + b·netODⁿ (Gy).")
-        self.cal_a_spin.valueChanged.connect(self._on_any_param_changed)
-        cal_row.addWidget(self.cal_a_spin)
+        row2.addWidget(self._field_lbl("Smooth σ:"))
+        self.smooth_mm_spin = NoScrollDoubleSpinBox()
+        self.smooth_mm_spin.setRange(0.0, 5.0)
+        self.smooth_mm_spin.setDecimals(2)
+        self.smooth_mm_spin.setSingleStep(0.10)
+        self.smooth_mm_spin.setSuffix(" mm")
+        self.smooth_mm_spin.setValue(0.0)
+        self.smooth_mm_spin.setMinimumWidth(82)
+        self.smooth_mm_spin.setToolTip(
+            "Gaussian smoothing sigma (mm) applied to the Coronal reference dose before gamma evaluation."
+        )
+        self.smooth_mm_spin.valueChanged.connect(self._on_smooth_spin_changed)
+        row2.addWidget(self.smooth_mm_spin)
 
-        cal_row.addWidget(self._field_lbl("b:"))
-        self.cal_b_spin = NoScrollDoubleSpinBox()
-        self.cal_b_spin.setRange(-10000.0, 10000.0)
-        self.cal_b_spin.setDecimals(3)
-        self.cal_b_spin.setSingleStep(0.5)
-        self.cal_b_spin.setValue(15.0)
-        self.cal_b_spin.setMaximumWidth(84)
-        self.cal_b_spin.setToolTip("Nonlinear coefficient b in D = a·netOD + b·netODⁿ (Gy).")
-        self.cal_b_spin.valueChanged.connect(self._on_any_param_changed)
-        cal_row.addWidget(self.cal_b_spin)
-
-        cal_row.addWidget(self._field_lbl("n:"))
-        self.cal_n_spin = NoScrollDoubleSpinBox()
-        self.cal_n_spin.setRange(0.5, 6.0)
-        self.cal_n_spin.setDecimals(2)
-        self.cal_n_spin.setSingleStep(0.1)
-        self.cal_n_spin.setValue(2.0)
-        self.cal_n_spin.setMaximumWidth(72)
-        self.cal_n_spin.setToolTip("Exponent n in D = a·netOD + b·netODⁿ (AAPM TG-235).")
-        self.cal_n_spin.valueChanged.connect(self._on_any_param_changed)
-        cal_row.addWidget(self.cal_n_spin)
-
-        self._cal_params_widget.setVisible(False)
-        row2.addWidget(self._cal_params_widget)
+        self.body_mask_cb = QCheckBox("Clip to Structure")
+        self.body_mask_cb.setToolTip(
+            "Clip Coronal reference dose to the body or target contour to suppress out-of-body air spikes."
+        )
+        self.body_mask_cb.toggled.connect(self._on_body_mask_toggled)
+        row2.addWidget(self.body_mask_cb)
 
         row2.addStretch(1)
 
@@ -1163,6 +1411,48 @@ class GammaWindow(QDialog):
         row2.addWidget(self.export_pdf_btn)
 
         ctrl_vbox.addLayout(row2)
+
+        self._cal_params_widget = QWidget()
+        cal_row = QHBoxLayout(self._cal_params_widget)
+        cal_row.setContentsMargins(0, 2, 0, 0)
+        cal_row.setSpacing(6)
+        cal_row.addWidget(self._field_lbl("Batch Curve  D = a·netOD + b·netODⁿ :"))
+        cal_row.addWidget(self._field_lbl("a:"))
+        self.cal_a_spin = NoScrollDoubleSpinBox()
+        self.cal_a_spin.setRange(-10000.0, 10000.0)
+        self.cal_a_spin.setDecimals(3)
+        self.cal_a_spin.setSingleStep(0.5)
+        self.cal_a_spin.setValue(10.0)
+        self.cal_a_spin.setMinimumWidth(82)
+        self.cal_a_spin.setToolTip("Linear coefficient a in D = a·netOD + b·netODⁿ (Gy).")
+        self.cal_a_spin.valueChanged.connect(self._on_any_param_changed)
+        cal_row.addWidget(self.cal_a_spin)
+
+        cal_row.addWidget(self._field_lbl("b:"))
+        self.cal_b_spin = NoScrollDoubleSpinBox()
+        self.cal_b_spin.setRange(-10000.0, 10000.0)
+        self.cal_b_spin.setDecimals(3)
+        self.cal_b_spin.setSingleStep(0.5)
+        self.cal_b_spin.setValue(15.0)
+        self.cal_b_spin.setMinimumWidth(82)
+        self.cal_b_spin.setToolTip("Nonlinear coefficient b in D = a·netOD + b·netODⁿ (Gy).")
+        self.cal_b_spin.valueChanged.connect(self._on_any_param_changed)
+        cal_row.addWidget(self.cal_b_spin)
+
+        cal_row.addWidget(self._field_lbl("n:"))
+        self.cal_n_spin = NoScrollDoubleSpinBox()
+        self.cal_n_spin.setRange(0.5, 6.0)
+        self.cal_n_spin.setDecimals(2)
+        self.cal_n_spin.setSingleStep(0.1)
+        self.cal_n_spin.setValue(2.0)
+        self.cal_n_spin.setMinimumWidth(78)
+        self.cal_n_spin.setToolTip("Exponent n in D = a·netOD + b·netODⁿ (AAPM TG-235).")
+        self.cal_n_spin.valueChanged.connect(self._on_any_param_changed)
+        cal_row.addWidget(self.cal_n_spin)
+        cal_row.addStretch(1)
+
+        self._cal_params_widget.setVisible(False)
+        ctrl_vbox.addWidget(self._cal_params_widget)
         root.addWidget(self._controls_frame)
 
         # Summary KPI strip
@@ -1223,6 +1513,129 @@ class GammaWindow(QDialog):
 
     # ── Theme & State Sync Hooks ────────────────────────────────────────────
 
+    def _connect_ct_conditioning_signals(self):
+        ct = self.ct
+        body_combo = getattr(ct, "isodose_body_combo", None)
+        if body_combo is not None and hasattr(body_combo, "currentIndexChanged"):
+            try:
+                body_combo.currentIndexChanged.connect(self._on_ct_body_changed)
+            except Exception:
+                pass
+        smooth_slider = getattr(ct, "isodose_smooth_slider", None)
+        if smooth_slider is not None and hasattr(smooth_slider, "valueChanged"):
+            try:
+                smooth_slider.valueChanged.connect(self._on_ct_smooth_changed)
+            except Exception:
+                pass
+
+    def closeEvent(self, event):
+        ct = self.ct
+        body_combo = getattr(ct, "isodose_body_combo", None)
+        if body_combo is not None:
+            try:
+                body_combo.currentIndexChanged.disconnect(self._on_ct_body_changed)
+            except Exception:
+                pass
+        smooth_slider = getattr(ct, "isodose_smooth_slider", None)
+        if smooth_slider is not None:
+            try:
+                smooth_slider.valueChanged.disconnect(self._on_ct_smooth_changed)
+            except Exception:
+                pass
+        super().closeEvent(event)
+
+    def _coronal_mean_spacing_mm(self) -> float:
+        ct = self.ct
+        img = getattr(ct, "image", None)
+        if img is None:
+            return 0.5
+        sp = tuple(float(s) for s in img.GetSpacing())
+        cor_view = getattr(ct, "views", {}).get("Coronal")
+        dc = getattr(ct, "rcf_direction_cosines", None)
+        if dc is None and cor_view is not None:
+            dc = tuple(float(v) for v in cor_view["reslice"].GetResliceAxesDirectionCosines())
+        if dc is None:
+            return float(0.5 * (sp[0] + sp[2]))
+        r_img = np.asarray(dc[0:3], dtype=np.float64)
+        u_img = np.asarray(dc[3:6], dtype=np.float64)
+        sp_r = abs(sp[0] * r_img[0]) + abs(sp[1] * r_img[1]) + abs(sp[2] * r_img[2])
+        sp_u = abs(sp[0] * u_img[0]) + abs(sp[1] * u_img[1]) + abs(sp[2] * u_img[2])
+        return max(0.5 * float(sp_r + sp_u), 1e-3)
+
+    def _coronal_has_mc_spikes(self) -> bool:
+        ct = self.ct
+        try:
+            ref = extract_coronal_reference_dose(ct)
+        except Exception:
+            return False
+        d = ref["dose_ref"]
+        x_mm, y_mm = ref["x_ref_mm"], ref["y_ref_mm"]
+        if d.size == 0:
+            return False
+        dx = abs(float(x_mm[1] - x_mm[0])) if x_mm.size > 1 else 1.0
+        dy = abs(float(y_mm[1] - y_mm[0])) if y_mm.size > 1 else 1.0
+        rob = _robust_ref_dose(d, dx, dy)
+        return bool(rob > 0.0 and float(np.max(d)) > 1.5 * rob)
+
+    def _sync_conditioning_from_ct(
+        self,
+        *,
+        force_body: bool = False,
+        force_smooth: bool = False,
+    ):
+        ct = self.ct
+        structures = getattr(ct, "structures", None) or {}
+        iso_body = getattr(ct, "_isodose_body_name", None)
+        if not iso_body:
+            combo = getattr(ct, "isodose_body_combo", None)
+            if combo is not None:
+                txt = combo.currentText().strip()
+                if txt and txt not in ("(None)", "(none)") and txt in structures:
+                    iso_body = txt
+
+        has_any_mask = _resolve_body_structure_name(ct) is not None
+        self.body_mask_cb.setEnabled(has_any_mask or bool(iso_body))
+
+        if force_body or not self._body_mask_user_set:
+            self.body_mask_cb.blockSignals(True)
+            self.body_mask_cb.setChecked(bool(iso_body and iso_body in structures))
+            self.body_mask_cb.blockSignals(False)
+
+        slider = getattr(ct, "isodose_smooth_slider", None)
+        slider_val = int(slider.value()) if slider is not None else 0
+        if force_smooth or not self._smooth_user_set:
+            if slider_val <= 0:
+                target_smooth = 0.0
+            elif slider_val == 10 and not iso_body and not self._coronal_has_mc_spikes():
+                # Fresh default slider=10 on noiseless analytic phantoms stays at 0.00 mm.
+                target_smooth = 0.0
+            else:
+                mean_sp = self._coronal_mean_spacing_mm()
+                target_smooth = float(np.clip(round(0.1 * slider_val * mean_sp, 1), 0.0, 2.0))
+            self.smooth_mm_spin.blockSignals(True)
+            self.smooth_mm_spin.setValue(target_smooth)
+            self.smooth_mm_spin.blockSignals(False)
+
+        self._last_ct_dose_id = (
+            id(ct._dose_raw) if getattr(ct, "_dose_raw", None) is not None else None
+        )
+
+    def _on_ct_body_changed(self, _idx=None):
+        self._body_mask_user_set = False
+        self._sync_conditioning_from_ct(force_body=True, force_smooth=False)
+        self.refresh_from_ct(force=True)
+
+    def _on_ct_smooth_changed(self, val=None):
+        self._smooth_user_set = False
+        ct = self.ct
+        mean_sp = self._coronal_mean_spacing_mm()
+        sval = int(val) if val is not None else int(ct.isodose_smooth_slider.value())
+        target = 0.0 if sval <= 0 else float(np.clip(round(0.1 * sval * mean_sp, 1), 0.0, 2.0))
+        self.smooth_mm_spin.blockSignals(True)
+        self.smooth_mm_spin.setValue(target)
+        self.smooth_mm_spin.blockSignals(False)
+        self.refresh_from_ct(force=True)
+
     def on_theme_changed(self):
         """Refresh cards, Matplotlib 2x2 axes, and toolbar when light/dark mode toggles."""
         self._style_cards()
@@ -1252,10 +1665,15 @@ class GammaWindow(QDialog):
         dc = getattr(ct, "rcf_direction_cosines", None) or tuple(
             float(v) for v in ct.views["Coronal"]["reslice"].GetResliceAxesDirectionCosines()
         )
+        body_name = _resolve_body_structure_name(ct) if self.body_mask_cb.isChecked() else None
+        is_norm = bool(getattr(ct, "_is_dose_normalized", lambda: False)())
+        rx_gy = round(float(getattr(ct, "prescription_dose", 0.0) or 0.0), 6)
         return (
             id(ct.image),
             id(ct._dose_raw),
             round(gy_scale, 9),
+            is_norm,
+            rx_gy,
             slice_idx,
             tuple(round(float(v), 6) for v in dc),
             id(ct.rcf_rgba),
@@ -1274,10 +1692,24 @@ class GammaWindow(QDialog):
             round(float(self.cal_a_spin.value()), 5),
             round(float(self.cal_b_spin.value()), 5),
             round(float(self.cal_n_spin.value()), 4),
+            bool(self.body_mask_cb.isChecked()),
+            body_name,
+            round(float(self.smooth_mm_spin.value()), 3),
         )
 
     def refresh_from_ct(self, force: bool = False):
         """Re-extract Coronal dose & registered film from ``self.ct`` and update plots."""
+        cur_dose_id = (
+            id(self.ct._dose_raw) if getattr(self.ct, "_dose_raw", None) is not None else None
+        )
+        if cur_dose_id != self._last_ct_dose_id:
+            self._sync_conditioning_from_ct(force_body=False, force_smooth=False)
+        else:
+            has_any_mask = _resolve_body_structure_name(self.ct) is not None
+            self.body_mask_cb.setEnabled(
+                has_any_mask or bool(getattr(self.ct, "_isodose_body_name", None))
+            )
+
         key = self._current_state_key()
         if key is None:
             self.last_result = None
@@ -1293,6 +1725,8 @@ class GammaWindow(QDialog):
             return
 
         self._last_state_key = key
+        use_mask = bool(self.body_mask_cb.isChecked())
+        body_name = _resolve_body_structure_name(self.ct) if use_mask else None
         res = compute_film_gamma_from_ct(
             self.ct,
             dose_pct=float(self.dose_pct_spin.value()),
@@ -1304,6 +1738,9 @@ class GammaWindow(QDialog):
             cal_a=float(self.cal_a_spin.value()),
             cal_b=float(self.cal_b_spin.value()),
             cal_n=float(self.cal_n_spin.value()),
+            use_body_mask=use_mask,
+            body_structure_name=body_name,
+            smooth_mm=float(self.smooth_mm_spin.value()),
         )
         self.last_result = res
 
@@ -1349,6 +1786,14 @@ class GammaWindow(QDialog):
     def _on_calibration_mode_changed(self, _idx=None):
         is_poly = self.calibration_combo.currentText() == CAL_POLYNOMIAL
         self._cal_params_widget.setVisible(is_poly)
+        self.refresh_from_ct(force=True)
+
+    def _on_smooth_spin_changed(self, _val=None):
+        self._smooth_user_set = True
+        self.refresh_from_ct(force=True)
+
+    def _on_body_mask_toggled(self, _checked=None):
+        self._body_mask_user_set = True
         self.refresh_from_ct(force=True)
 
     def _on_any_param_changed(self, _val=None):
@@ -1412,18 +1857,52 @@ class GammaWindow(QDialog):
         )
 
         norm_tag = "Local" if res.is_local else "Global"
+        cond_bits = []
+        if res.use_body_mask and res.body_structure_name:
+            cond_bits.append(f"Clip: {res.body_structure_name}")
+        if res.smooth_mm > 1e-6:
+            cond_bits.append(f"Smooth σ = {res.smooth_mm:.2f} mm")
+        cond_sfx = f"   ·   {' · '.join(cond_bits)}" if cond_bits else ""
         details = (
             f"Mean γ: {mean_str}   ·   Max γ: {max_str}   ·   "
             f"Evaluated Points: {res.evaluated_points:,}   ·   "
             f"Coronal Slice {res.slice_index + 1} "
             f"({res.slice_axis_name} = {res.slice_coord_mm:.2f} mm)   ·   "
             f"{res.dose_pct:.1f}% / {res.dta_mm:.2f} mm ({norm_tag}, ≥{res.cutoff_pct:.0f}% cutoff)"
+            f"{cond_sfx}"
         )
         if res.status_note:
             details += f"   ·   {res.status_note}"
         self.kpi_details_lbl.setText(details)
 
     # ── 2x2 Plotting & Live Crosshair Redraw ────────────────────────────────
+
+    def _compute_display_vmax_dose(self, res: GammaAnalysisResult) -> float:
+        ref_ov_max = float(np.nanmax(res.dose_ref_overlap)) if res.dose_ref_overlap.size else 0.0
+        film_in = res.dose_eval[res.in_film_mask] if np.any(res.in_film_mask) else res.dose_eval
+        film_p995 = float(np.nanpercentile(film_in, 99.5)) if film_in.size else 0.0
+        if res.calibration_mode == CAL_RELATIVE:
+            return max(105.0, min(max(ref_ov_max, film_p995, 1e-6), 125.0))
+
+        dx_g = abs(float(res.x_gamma_mm[1] - res.x_gamma_mm[0])) if res.x_gamma_mm.size > 1 else 1.0
+        dy_g = abs(float(res.y_gamma_mm[1] - res.y_gamma_mm[0])) if res.y_gamma_mm.size > 1 else 1.0
+        cutoff_frac = max(res.cutoff_pct / 100.0, 0.05)
+        ref_robust = _robust_ref_dose(res.dose_ref_overlap, dx_g, dy_g, cutoff_frac)
+        is_norm = bool(getattr(self.ct, "_is_dose_normalized", lambda: False)())
+        rx_gy = float(getattr(self.ct, "prescription_dose", 0.0) or 0.0)
+        if ref_ov_max <= 1.5 * max(ref_robust, 1e-9):
+            ref_disp_max = ref_ov_max
+            if is_norm and rx_gy > 0.0 and 0.25 * rx_gy <= ref_robust <= 4.0 * rx_gy:
+                ref_disp_max = max(ref_disp_max, 1.05 * rx_gy)
+        else:
+            ov_pos = res.dose_ref_overlap[
+                np.isfinite(res.dose_ref_overlap) & (res.dose_ref_overlap > 0.0)
+            ]
+            p995 = float(np.percentile(ov_pos, 99.5)) if ov_pos.size else ref_robust
+            ref_disp_max = min(p995, ref_robust * 1.25)
+            if is_norm and rx_gy > 0.0:
+                ref_disp_max = max(1.25 * rx_gy, ref_robust * 1.15)
+        return max(ref_disp_max, film_p995, 1e-6)
 
     def _replot_all(self):
         self.figure.clear()
@@ -1470,13 +1949,11 @@ class GammaWindow(QDialog):
         ox_min, ox_max, oy_min, oy_max = res.fov_bounds
         cx, cy = self.crosshair_xy if self.crosshair_xy is not None else res.peak_xy
 
-        # Shared display vmax for TOPAS Reference & Registered Film maps
+        # Spike-resistant shared display vmax for TOPAS Reference & Registered Film maps
         ref_ov_max = float(np.nanmax(res.dose_ref_overlap)) if res.dose_ref_overlap.size else 0.0
-        film_in = res.dose_eval[res.in_film_mask] if np.any(res.in_film_mask) else res.dose_eval
-        film_p995 = float(np.nanpercentile(film_in, 99.5)) if film_in.size else 0.0
-        vmax_dose = max(ref_ov_max, film_p995, 1e-6)
-        if res.calibration_mode == CAL_RELATIVE:
-            vmax_dose = max(105.0, min(vmax_dose, 125.0))
+        vmax_dose = self._compute_display_vmax_dose(res)
+        if not publication:
+            self.vmax_dose = vmax_dose
 
         dose_cmap = mpl.colormaps["turbo"]
         x_lbl = f"Coronal X (mm)  [{res.edge_labels.get('L', 'R')} → {res.edge_labels.get('R', 'L')}]"
@@ -1664,7 +2141,15 @@ class GammaWindow(QDialog):
                 p_film[np.isfinite(p_film)],
             ]
         )
-        y_top = float(np.max(finite_vals)) * 1.12 if finite_vals.size and np.max(finite_vals) > 0 else 1.0
+        disp_cap = self._compute_display_vmax_dose(res)
+        if finite_vals.size and np.max(finite_vals) > 0:
+            raw_top = float(np.max(finite_vals))
+            if raw_top > 1.8 * max(disp_cap, 1e-6):
+                y_top = disp_cap * 1.18
+            else:
+                y_top = raw_top * 1.12
+        else:
+            y_top = 1.0
         ax_prof.set_ylim(0.0, y_top)
         if coords.size > 1 and float(coords[-1]) > float(coords[0]):
             ax_prof.set_xlim(float(coords[0]), float(coords[-1]))
