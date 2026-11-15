@@ -377,7 +377,7 @@ def test_disabled_icon_mode_renders_with_reduced_alpha(main_win):
 
 def test_top_navigation_tabs_have_theme_aware_icons(main_win):
     w, app = main_win
-    assert w.tabs.count() == 5
+    assert w.tabs.count() == 6
     assert w.tabs.iconSize() == QSize(16, 16)
 
     orig_idx = w.tabs.currentIndex()
@@ -412,6 +412,7 @@ def test_all_collapsible_section_headers_have_real_icons(main_win):
         ("cc", w.cc_panel, 4),
         ("mc", w.mc_panel, 6),
         ("dvh", w.dvh_panel, 4),
+        ("seg", w.extension_panels["seg"], 5),
     )
 
     for target_mode in ("dark", "light", "dark"):

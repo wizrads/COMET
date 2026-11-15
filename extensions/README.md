@@ -57,6 +57,7 @@ prescription and reference-point normalization:
 | `mc_records` | AAPM TG-268 RECORDS simulation dictionary if present, or `None` |
 | `structure_names()`, `ptv_name`, `structure_color(name)` | Loaded ROI names, selected Target (PTV), and `(r, g, b)` color in `[0, 1]` |
 | `structure_dose(name)` | `{"name", "doses_gy", "sigmas_gy", "volume_cc", "coverage", "color"}` resampled onto the dose grid via `utils.resample_mask_to_dose` |
+| `import_structures(masks_by_name, *, colors=None, replace_existing=True, set_ptv=None)` | Registers `(Z, Y, X)` binary masks on the canonical LPS CT grid, updating `CT`, `Collimator`, `DVH`, and `Home` |
 | `uhdr_params()` | `{"prf_hz", "pulse_width_us", "n_pulses", "delivery_time_s", "uhdr_threshold_gy_s"}` |
 | `navigate_to(key)`, `show_status(msg, timeout_ms=5000)` | Switch tabs or post a message to the bottom status bar |
 
@@ -79,6 +80,16 @@ Override only the methods your panel needs:
 | `panels/figures.py` | Clinical Arial Matplotlib styling (`apply_mpl_theme`, `style_mpl_toolbar`, `legible_color`, `safe_tight_layout`) and number formatters (`format_dose_stat`, `format_volume_cc`) |
 | `icons.py` | Vector clinical icons (`ICON_NAMES`) applied automatically to tabs, section headers, menus, and buttons |
 | `session.py` | Study `.yaml` save and restore, including `extensions:<key>` state dictionaries |
+| `panels/auto_seg_engine.py` | CPU-first 3D preclinical mouse segmentation engine (PyTorch/TorchScript, MONAI `state_dict`, ONNX Runtime, nnU-Net/CLI, and built-in mouse HU segmenter) |
+
+## Auto-Mounted Extension: `extensions/auto_segmentation.py`
+
+`AutoSegmentationPanel` (`key = "seg"`, `title = "Segmentation"`, `auto_mount = True`)
+mounts automatically in the main tab bar and provides CPU-first preclinical mouse
+organ segmentation with voxel resampling, HU normalization, mouse cradle removal,
+3D sliding-window patch inference, connected-component postprocessing, interactive
+2D slice contour preview, NIfTI labelmap + `.labels.csv` export, and one-click
+import into `CT` and `DVH` via `self.workspace.import_structures()`.
 
 ## Bundled Example: `extensions/example_flash_biology.py`
 

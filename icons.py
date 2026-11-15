@@ -226,6 +226,12 @@ def _glyph_structures(p: QPainter, _col: QColor) -> None:
     p.drawEllipse(QPointF(5.2, 8.4), 1.2, 1.2)
 
 
+def _glyph_contours(p: QPainter, _col: QColor) -> None:
+    p.drawEllipse(QPointF(8.0, 8.2), 5.7, 4.7)
+    p.drawEllipse(QPointF(5.7, 8.1), 1.65, 2.25)
+    p.drawEllipse(QPointF(10.3, 8.1), 1.65, 2.25)
+
+
 def _glyph_dose(p: QPainter, col: QColor) -> None:
     p.drawEllipse(QPointF(8.0, 8.0), 5.5, 5.5)
     p.drawEllipse(QPointF(8.0, 8.0), 3.1, 3.1)
@@ -665,6 +671,7 @@ _GLYPHS: dict[str, Callable[[QPainter, QColor], None]] = {
     # Imaging & TPS Anatomy
     "ct": _glyph_ct,
     "structures": _glyph_structures,
+    "contours": _glyph_contours,
     "dose": _glyph_dose,
     "film": _glyph_film,
     "gamma": _glyph_gamma,
@@ -951,11 +958,13 @@ TAB_ICON_MAP: dict[str, str] = {
     "cc": "aperture",
     "mc": "beam",
     "dvh": "chart",
+    "seg": "contours",
     "Home": "home",
     "CT": "ct",
     "Collimator": "aperture",
     "Monte Carlo": "beam",
     "DVH": "chart",
+    "Segmentation": "contours",
 }
 
 SECTION_ICON_MAP: dict[str, str] = {
@@ -988,6 +997,14 @@ SECTION_ICON_MAP: dict[str, str] = {
     "Dose Rate (DRVH)": "pulse",
     "Radiobiology": "dose",
     "FLASH Model": "dose",
+    # Auto-Segmentation extension panel
+    "Model": "data",
+    "Preprocessing": "sliders",
+    "CPU & Patch Inference": "compute",
+    "CPU Patch Inference": "compute",
+    "Postprocessing": "polygon",
+    "Import & Export": "send",
+    "Import Export": "send",
 }
 
 BUTTON_ICON_MAP: dict[str, str] = {
@@ -1057,6 +1074,14 @@ BUTTON_ICON_MAP: dict[str, str] = {
     "Export CSV…": "csv",
     "Export PDF…": "pdf",
     "Export DRVH CSV…": "csv",
+    # Auto-Segmentation
+    "Run Segmentation": "play",
+    "Load Model…": "folder_open",
+    "Load Labels…": "csv",
+    "Mouse Organ Preset": "contours",
+    "Re-apply Postprocessing": "refresh",
+    "Import to CT & DVH": "send",
+    "Import to CT DVH": "send",
 }
 
 MENU_ICON_MAP: dict[str, str] = {
@@ -1129,7 +1154,7 @@ def _resolve_button_color(btn: QPushButton, label: str, colors: dict) -> str:
         return PRIMARY_ICON_HEX
     if btn.isCheckable() and btn.isChecked():
         return PRIMARY_ICON_HEX
-    if label == "Stop":
+    if label == "Stop" or btn.objectName() == "dangerButton":
         return STOP_ICON_HEX
     return colors["text"]
 

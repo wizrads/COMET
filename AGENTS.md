@@ -60,7 +60,8 @@ utils.py                 Pure-Python / SimpleITK array readers (read_dicom_array
 panels/
   base.py                BasePanel — _build(), self.workspace, lifecycle hooks,
                          _collapsible_section, _make_sidebar_splitter, NoScrollSpinBox
-  workspace.py           WorkspaceAPI — plain NumPy / Python study access for panels
+  workspace.py           WorkspaceAPI — plain NumPy / Python study access + import_structures()
+  auto_seg_engine.py     CPU-first preclinical mouse 3D auto-segmentation & postprocessing engine
   home.py                HomePanel — workflow stepper, workspace status, recents, actions
   ct_viewer.py           Shim re-exporting panels/ct/panel.py
   contouring.py          Pure-NumPy brush, polygon rasterization, slice interpolation, export
@@ -82,6 +83,7 @@ panels/
   dvh.py                 DVHPanel — cached DVH & DRVH plots, metrics tables, CSV / PDF export
   ai.py                  AIPanel — placeholder (not mounted in _TAB_ORDER)
 extensions/              Auto-discovered contributor extension tabs (see extensions/README.md)
+  auto_segmentation.py      Preclinical mouse CPU auto-segmentation tab (auto_mount = True)
   example_flash_biology.py  Bundled LQ BED / EQD2 + FMF radiobiology example (View > Extensions)
 to_refactor/             Legacy wxPython source reference
 archive/                 Old gui.py and pure-VTK fallback implementations
