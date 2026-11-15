@@ -53,7 +53,22 @@ PROTECTED_INTERNAL_OAR_IDS: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
 _SOLID_NO_FILL_NAMES = frozenset({"trachea", "airway", "bone", "skeleton", "skull", "spine"})
 _BILATERAL_OR_MULTILOBAR_NAMES = frozenset({"lung", "lungs", "kidney", "kidneys", "thigh_muscle", "bone", "skeleton"})
 _PROTECTED_OAR_NAMES = frozenset(
-    {"bladder", "lung", "lungs", "heart", "liver", "intestine", "kidney", "kidneys", "spleen", "stomach", "trachea", "bone", "skeleton"}
+    {
+        "bladder",
+        "lung",
+        "lungs",
+        "heart",
+        "liver",
+        "intestine",
+        "kidney",
+        "kidneys",
+        "spleen",
+        "stomach",
+        "trachea",
+        "bone",
+        "skeleton",
+        "brain",
+    }
 )
 _TUMOR_NAMES = frozenset({"subcutaneous_tumor", "tumor", "gtv", "ptv", "tumor_ptv"})
 
@@ -512,7 +527,7 @@ def _resolve_organ_profile(
             eff_sigma_mm=0.0,
             fill_holes=False if no_fill else cfg.fill_holes,
             max_hole_fill_mm3=max_hole,
-            min_island_mm3=min(cfg.min_island_mm3, 0.15) if (norm in ("bone", "skeleton") or cid == 10) else cfg.min_island_mm3,
+            min_island_mm3=min(cfg.min_island_mm3, 0.15) if (norm in ("bone", "skeleton", "skull", "spine") or (norm.startswith("class_") and cid == 10)) else cfg.min_island_mm3,
             calibrate_volume=False,
         )
     if cfg.mode == "gaussian":

@@ -200,6 +200,93 @@ class WorkspaceAPI:
             )
         return payload
 
+    def target_seed_zyx(self) -> tuple[int, int, int] | None:
+        """Resolve an active physical LPS target seed or beam isocenter into CT ``(iz, iy, ix)``."""
+        ct = self._ct
+        img = getattr(ct, "image", None) if ct is not None else None
+        if ct is None or img is None:
+            return None
+        nx, ny, nz = (int(v) for v in img.GetDimensions())
+        sx, sy, sz = (float(v) for v in img.GetSpacing())
+        ox, oy, oz = (float(v) for v in img.GetOrigin())
+        if min(nx, ny, nz) <= 0 or min(abs(sx), abs(sy), abs(sz)) <= 0.0:
+            return None
+
+        def _clamp_zyx(ix_f: float, iy_f: float, iz_f: float) -> tuple[int, int, int]:
+            return (
+                max(0, min(nz - 1, int(round(iz_f)))),
+                max(0, min(ny - 1, int(round(iy_f)))),
+                max(0, min(nx - 1, int(round(ix_f)))),
+            )
+
+        f_vec = np.asarray(getattr(ct, "F", (1.0, 0.0, 0.0)), dtype=np.float64)
+        g_vec = np.asarray(getattr(ct, "G", (0.0, 1.0, 0.0)), dtype=np.float64)
+        n_vec = np.asarray(getattr(ct, "N", (0.0, 0.0, 1.0)), dtype=np.float64)
+        mat = np.column_stack((f_vec, g_vec, n_vec))
+        try:
+            mat_inv = np.linalg.inv(mat)
+        except np.linalg.LinAlgError:
+            mat_inv = mat.T
+
+        def _lps_to_zyx(wx: float, wy: float, wz: float) -> tuple[int, int, int]:
+            delta_lps = np.array([float(wx) - ox, float(wy) - oy, float(wz) - oz], dtype=np.float64)
+            ijk_mm = mat_inv @ delta_lps
+            return _clamp_zyx(ijk_mm[0] / sx, ijk_mm[1] / sy, ijk_mm[2] / sz)
+
+        # 1. Explicit CT reference point (physical LPS first, then VTK world)
+        ref_lps = getattr(ct, "_ref_point_lps", None)
+        if ref_lps is not None and len(ref_lps) >= 3:
+            return _lps_to_zyx(float(ref_lps[0]), float(ref_lps[1]), float(ref_lps[2]))
+
+        ref_world = getattr(ct, "ref_point_world", None)
+        if ref_world is not None and len(ref_world) >= 3:
+            wx, wy, wz = (float(ref_world[0]), float(ref_world[1]), float(ref_world[2]))
+            return _clamp_zyx((wx - ox) / sx, (wy - oy) / sy, (wz - oz) / sz)
+
+        # 2. Centroid of currently selected Target (PTV)
+        ptv = self.ptv_name
+        if ptv:
+            structs = getattr(ct, "structures", None) or {}
+            mask_vtk = (structs.get(ptv) or {}).get("vtk_mask")
+            if mask_vtk is not None:
+                m_dims = mask_vtk.GetDimensions()
+                m_scalars = mask_vtk.GetPointData().GetScalars()
+                if m_scalars is not None and min(m_dims) > 0:
+                    m_arr = np.reshape(vtk_to_numpy(m_scalars), (m_dims[2], m_dims[1], m_dims[0]))
+                    nz_idx = np.argwhere(m_arr > 0)
+                    if nz_idx.size > 0:
+                        cz, cy, cx = nz_idx.mean(axis=0)
+                        if tuple(int(v) for v in m_dims) == (nx, ny, nz):
+                            return _clamp_zyx(float(cx), float(cy), float(cz))
+                        m_ox, m_oy, m_oz = (float(v) for v in mask_vtk.GetOrigin())
+                        m_sx, m_sy, m_sz = (float(v) for v in mask_vtk.GetSpacing())
+                        wx = m_ox + float(cx) * m_sx
+                        wy = m_oy + float(cy) * m_sy
+                        wz = m_oz + float(cz) * m_sz
+                        return _clamp_zyx((wx - ox) / sx, (wy - oy) / sy, (wz - oz) / sz)
+
+        # 3. Active Collimator CAX shift
+        cc = None
+        if self._app is not None:
+            cc = getattr(self._app, "cc_panel", None) or getattr(self._app, "collimator_panel", None)
+        if cc is not None:
+            shift = getattr(cc, "last_dicom_shift_mm", None)
+            has_bev = bool(getattr(cc, "last_roi_name", None) or getattr(cc, "bev_points", None))
+            if shift is not None and len(shift) >= 2 and (
+                has_bev or abs(float(shift[0])) > 1e-6 or abs(float(shift[1])) > 1e-6
+            ):
+                dx_mm, dy_mm = float(shift[0]), float(shift[1])
+                r_img = mat_inv @ np.array([1.0, 0.0, 0.0], dtype=np.float64)
+                u_img = mat_inv @ np.array([0.0, 0.0, 1.0], dtype=np.float64)
+                center_mm = np.array(
+                    [(nx - 1.0) * 0.5 * sx, (ny - 1.0) * 0.5 * sy, (nz - 1.0) * 0.5 * sz],
+                    dtype=np.float64,
+                )
+                pt_mm = center_mm + dx_mm * r_img + (-dy_mm) * u_img
+                return _clamp_zyx(pt_mm[0] / sx, pt_mm[1] / sy, pt_mm[2] / sz)
+
+        return None
+
     def dose_array(self) -> np.ndarray | None:
         """Return the ``(Z, Y, X)`` dose array in Gy scaled by active normalization."""
         ct = self._ct

@@ -47,9 +47,16 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 _MOUSESEG_BACKEND_LABEL = "MouseSeg CPU (12 OAR + GTV + kV)"
 _MOUSESEG_VARIANTS: tuple[tuple[str, str], ...] = (
     ("Clean 2.5D INT8", "clean_int8"),
-    ("Clean 2.5D FP32", "clean_fp32"),
     ("Low-Dose 2D INT8", "degraded_int8"),
+    ("Clean 2.5D FP32", "clean_fp32"),
     ("Custom (.onnx)", "custom"),
+)
+_MOUSESEG_TUMOR_PRESETS: tuple[tuple[str, str, float | None, float | None, bool | None], ...] = (
+    ("GTV Sensitivity", "gtv_sensitivity", 0.010, 15.0, True),
+    ("GTV Small Lesion", "gtv_small_lesion", 0.010, 5.0, True),
+    ("GTV Conformal", "gtv_conformal", 0.900, 15.0, None),
+    ("Healthy Screening", "healthy_screening", 0.995, 30.0, None),
+    ("Custom", "custom", None, None, None),
 )
 _POSTPROCESS_MODES: tuple[tuple[str, str], ...] = (
     ("Calibrated Smooth", "calibrated"),
@@ -115,6 +122,21 @@ def _sanitize_ui_text(text: str) -> str:
     """Ensure dynamic QC strings never introduce forbidden UI tokens."""
     out = str(text or "")
     out = out.replace("...", "…").replace("->", ":").replace("→", ":")
+    return out
+
+
+def _format_qc_warning(text: str) -> str:
+    """Strip CLI flag hints and forbidden UI tokens from QC warnings for GUI display."""
+    out = _sanitize_ui_text(text)
+    out = re.sub(
+        r"\s*[;.]?\s*\b[Uu]se\s+--[\w-]+(?:\s+[A-Za-z0-9_]+)?(?:\s+or\s+--[\w-]+(?:\s+[A-Za-z0-9_]+)?)*\.?",
+        "",
+        out,
+    )
+    out = re.sub(r"\s*--[\w-]+(?:\s+[A-Za-z0-9_]+)?", "", out)
+    out = re.sub(r"\s{2,}", " ", out).strip(" ;,")
+    if out and out[-1] not in ".!?":
+        out += "."
     return out
 
 
@@ -239,6 +261,8 @@ class AutoSegmentationPanel(BasePanel):
         self._postprocess_report: dict[str, Any] | None = None
         self._study_dir: Path | None = None
         self._suppress_post_signals: bool = False
+        self._suppress_preset_signals: bool = False
+        self._tumor_seed_zyx: tuple[int, int, int] | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -287,6 +311,7 @@ class AutoSegmentationPanel(BasePanel):
 
         self.figure = Figure(figsize=(7.6, 4.6))
         self.canvas = FigureCanvasQTAgg(self.figure)
+        self.canvas.mpl_connect("button_press_event", self._on_canvas_click)
         self.toolbar = NavigationToolbar2QT(self.canvas, preview_box)
         preview_lay.addWidget(self.canvas, 1)
         preview_lay.addWidget(self.toolbar)
@@ -479,7 +504,11 @@ class AutoSegmentationPanel(BasePanel):
                 cli_item.setEnabled(False)
         self.ms_orient_combo = QComboBox()
         self.ms_orient_combo.addItems(["auto", "header"])
-        self.ms_tumor_thresh_spin = self._dspin(0.05, 0.95, 0.50, 2, 0.05)
+        self.ms_preset_combo = QComboBox()
+        self.ms_preset_combo.addItems([label for label, _, _, _, _ in _MOUSESEG_TUMOR_PRESETS])
+        self.ms_preset_combo.currentIndexChanged.connect(self._on_ms_preset_changed)
+        self.ms_tumor_thresh_spin = self._dspin(0.001, 0.999, 0.010, 3, 0.01)
+        self.ms_tumor_thresh_spin.valueChanged.connect(self._on_ms_tumor_params_edited)
         self.ms_conflict_combo = QComboBox()
         self.ms_conflict_combo.addItems([
             "protect_internal_oars",
@@ -487,14 +516,40 @@ class AutoSegmentationPanel(BasePanel):
             "oar_priority",
             "tumor_priority",
         ])
-        self.ms_min_tumor_spin = self._dspin(0.0, 5000.0, 0.0, 1, 1.0)
+        self.ms_min_tumor_spin = self._dspin(0.0, 5000.0, 15.0, 1, 1.0)
         self.ms_min_tumor_spin.setSuffix(" mm³")
+        self.ms_min_tumor_spin.valueChanged.connect(self._on_ms_tumor_params_edited)
         ms_f2.addRow("Mode:", self.ms_exec_combo)
         ms_f2.addRow("Orientation:", self.ms_orient_combo)
+        ms_f2.addRow("Preset:", self.ms_preset_combo)
         ms_f2.addRow("Tumor Thresh:", self.ms_tumor_thresh_spin)
         ms_f2.addRow("Conflict:", self.ms_conflict_combo)
         ms_f2.addRow("Min Tumor:", self.ms_min_tumor_spin)
         ms_lay.addLayout(ms_f2)
+
+        self.ms_single_gtv_cb = QCheckBox("Single flank lesion", checked=True)
+        self.ms_single_gtv_cb.setToolTip("Keep only the seeded or largest connected subcutaneous tumor lesion.")
+        ms_lay.addWidget(self.ms_single_gtv_cb)
+
+        seed_row = QHBoxLayout()
+        seed_row.setContentsMargins(0, 0, 0, 0)
+        seed_row.setSpacing(4)
+        self.btn_pick_seed = QPushButton("Pick Seed")
+        self.btn_pick_seed.setCheckable(True)
+        self.btn_pick_seed.setToolTip("Click a slice in the preview to place a target tumor seed.")
+        self.btn_pick_seed.toggled.connect(self._on_pick_seed_toggled)
+        self.btn_iso_seed = QPushButton("Isocenter")
+        self.btn_iso_seed.setToolTip("Set tumor seed from CT reference point, PTV centroid, or collimator CAX.")
+        self.btn_iso_seed.clicked.connect(self._on_use_isocenter_seed)
+        self.btn_clear_seed = QPushButton("Clear")
+        self.btn_clear_seed.setToolTip("Reset tumor seed to largest GTV component.")
+        self.btn_clear_seed.clicked.connect(self._on_clear_seed)
+        seed_row.addWidget(self.btn_pick_seed, 1)
+        seed_row.addWidget(self.btn_iso_seed, 1)
+        seed_row.addWidget(self.btn_clear_seed, 0)
+        ms_lay.addLayout(seed_row)
+        self.seed_lbl = QLabel("Seed: Largest GTV", wordWrap=True, objectName="mutedLabel")
+        ms_lay.addWidget(self.seed_lbl)
 
         self.ms_include_body_cb = QCheckBox("Include Body contour", checked=True)
         self.ms_write_rois_cb = QCheckBox("Write ROI masks (01-12)", checked=True)
@@ -627,7 +682,7 @@ class AutoSegmentationPanel(BasePanel):
         sec_inf.addLayout(ax_f)
 
         # 4. Contour Post-Processing
-        _, sec_post = self._amp_section("Contour Post-Processing", sb, expanded=False)
+        _, sec_post = self._amp_section("Contour Post-Processing", sb, expanded=True)
         post_f = QFormLayout()
         post_f.setContentsMargins(0, 0, 0, 0)
         self.postprocess_mode_combo = QComboBox()
@@ -720,7 +775,117 @@ class AutoSegmentationPanel(BasePanel):
         for label, key in _MOUSESEG_VARIANTS:
             if label == txt:
                 return key
-        return "clean_2p5d_int8"
+        return "clean_int8"
+
+    def _mouseseg_preset_key(self) -> str:
+        txt = self.ms_preset_combo.currentText()
+        for label, key, _, _, _ in _MOUSESEG_TUMOR_PRESETS:
+            if label == txt:
+                return key
+        return "gtv_sensitivity"
+
+    def _on_ms_preset_changed(self) -> None:
+        if self._suppress_preset_signals:
+            return
+        txt = self.ms_preset_combo.currentText()
+        for label, key, thresh, min_vol, single_gtv in _MOUSESEG_TUMOR_PRESETS:
+            if label == txt:
+                self._suppress_preset_signals = True
+                try:
+                    if thresh is not None:
+                        self.ms_tumor_thresh_spin.blockSignals(True)
+                        self.ms_tumor_thresh_spin.setValue(float(thresh))
+                        self.ms_tumor_thresh_spin.blockSignals(False)
+                    if min_vol is not None:
+                        self.ms_min_tumor_spin.blockSignals(True)
+                        self.ms_min_tumor_spin.setValue(float(min_vol))
+                        self.ms_min_tumor_spin.blockSignals(False)
+                    if single_gtv is not None:
+                        self.ms_single_gtv_cb.setChecked(bool(single_gtv))
+                finally:
+                    self._suppress_preset_signals = False
+                return
+
+    def _on_ms_tumor_params_edited(self) -> None:
+        if self._suppress_preset_signals:
+            return
+        cur_t = float(self.ms_tumor_thresh_spin.value())
+        cur_v = float(self.ms_min_tumor_spin.value())
+        matched = "Custom"
+        for label, _, thresh, min_vol, _ in _MOUSESEG_TUMOR_PRESETS:
+            if thresh is not None and min_vol is not None:
+                if abs(cur_t - float(thresh)) < 1e-4 and abs(cur_v - float(min_vol)) < 0.05:
+                    matched = label
+                    break
+        self._suppress_preset_signals = True
+        try:
+            self.ms_preset_combo.blockSignals(True)
+            self.ms_preset_combo.setCurrentText(matched)
+            self.ms_preset_combo.blockSignals(False)
+        finally:
+            self._suppress_preset_signals = False
+
+    def _update_seed_label(self) -> None:
+        if self._tumor_seed_zyx is None:
+            self.seed_lbl.setText("Seed: Largest GTV")
+        else:
+            iz, iy, ix = self._tumor_seed_zyx
+            self.seed_lbl.setText(f"Seed: ({ix}, {iy}, {iz})")
+
+    def _on_pick_seed_toggled(self, checked: bool) -> None:
+        if checked:
+            self.canvas.setCursor(Qt.CrossCursor)
+            self.workspace.show_status("Click on the 2D CT preview slice to set the tumor seed.")
+        else:
+            self.canvas.unsetCursor()
+
+    def _on_use_isocenter_seed(self) -> None:
+        seed = self.workspace.target_seed_zyx()
+        if seed is None:
+            QMessageBox.information(
+                self,
+                "Target Seed",
+                "No CT reference point, selected Target (PTV), or collimator CAX shift is active.",
+            )
+            return
+        self.btn_pick_seed.setChecked(False)
+        self._tumor_seed_zyx = (int(seed[0]), int(seed[1]), int(seed[2]))
+        self._update_seed_label()
+        axis = self.orient_combo.currentIndex()
+        self.slice_slider.setValue(int(self._tumor_seed_zyx[axis]))
+        self._redraw_preview()
+
+    def _on_clear_seed(self) -> None:
+        self.btn_pick_seed.setChecked(False)
+        self._tumor_seed_zyx = None
+        self._update_seed_label()
+        self._redraw_preview()
+
+    def _on_canvas_click(self, event) -> None:
+        if not self.btn_pick_seed.isChecked() or self._ct_hu is None:
+            return
+        if event.button != 1 or event.inaxes is None or event.xdata is None or event.ydata is None:
+            return
+        sx, sy, sz = (max(abs(float(v)), 1e-6) for v in self._ct_spacing)
+        z_dim, y_dim, x_dim = self._ct_hu.shape
+        axis = self.orient_combo.currentIndex()
+        idx = max(0, min(int(self._ct_hu.shape[axis]) - 1, int(self.slice_slider.value())))
+        if axis == 0:
+            ix = max(0, min(x_dim - 1, int(float(event.xdata) / sx)))
+            iy = max(0, min(y_dim - 1, int(float(event.ydata) / sy)))
+            iz = idx
+        elif axis == 1:
+            ix = max(0, min(x_dim - 1, int(float(event.xdata) / sx)))
+            iy = idx
+            iz = max(0, min(z_dim - 1, int(float(event.ydata) / sz)))
+        else:
+            ix = idx
+            iy = max(0, min(y_dim - 1, int(float(event.xdata) / sy)))
+            iz = max(0, min(z_dim - 1, int(float(event.ydata) / sz)))
+        self._tumor_seed_zyx = (iz, iy, ix)
+        self.btn_pick_seed.setChecked(False)
+        self._update_seed_label()
+        self._redraw_preview()
 
     def _postprocess_mode_key(self) -> str:
         txt = self.postprocess_mode_combo.currentText()
@@ -914,9 +1079,12 @@ class AutoSegmentationPanel(BasePanel):
             mouseseg_variant=ms_var,
             mouseseg_exec_mode="cli" if self.ms_exec_combo.currentText() == "Subprocess CLI" else "direct",
             mouseseg_orientation_mode=self.ms_orient_combo.currentText(),
+            mouseseg_tumor_preset=self._mouseseg_preset_key(),
             mouseseg_tumor_threshold=float(self.ms_tumor_thresh_spin.value()),
             mouseseg_conflict_policy=self.ms_conflict_combo.currentText(),
             mouseseg_min_tumor_vol_mm3=float(self.ms_min_tumor_spin.value()),
+            mouseseg_keep_single_gtv=bool(self.ms_single_gtv_cb.isChecked()),
+            mouseseg_seed_zyx=tuple(self._tumor_seed_zyx) if self._tumor_seed_zyx is not None else None,
             mouseseg_include_body=bool(self.ms_include_body_cb.isChecked()),
             mouseseg_write_rois=bool(self.ms_write_rois_cb.isChecked()),
             mouseseg_prepare_kv_dose=bool(self.ms_prepare_kv_cb.isChecked()),
@@ -994,7 +1162,13 @@ class AutoSegmentationPanel(BasePanel):
         cancel_event: threading.Event | None = None,
     ) -> tuple[dict[int, np.ndarray], dict[int, dict[str, Any]], dict[str, Any]]:
         """Run inference once (without postprocess) and compute initial contour post-processing."""
-        run_cfg = dataclasses.replace(cfg, postprocess_mode="off")
+        t_wall0 = time.monotonic()
+        skip_dup_rois = cfg.backend == "mouseseg" and cfg.postprocess_mode != "off" and cfg.mouseseg_write_rois
+        run_cfg = (
+            dataclasses.replace(cfg, postprocess_mode="off", mouseseg_write_rois=False)
+            if skip_dup_rois
+            else dataclasses.replace(cfg, postprocess_mode="off")
+        )
         raw_masks, labels = seg_engine.run_auto_segmentation(
             hu_zyx,
             spacing_xyz,
@@ -1005,6 +1179,8 @@ class AutoSegmentationPanel(BasePanel):
         )
         raw_masks = {int(k): np.asarray(v, dtype=np.uint8) for k, v in raw_masks.items()}
         ms_out = run_cfg.last_mouseseg_output if cfg.backend == "mouseseg" else None
+        if ms_out is not None and skip_dup_rois:
+            ms_out.per_structure_dir = Path(ms_out.case_dir) / "rois"
         raw_body_zyx = (
             np.asarray(ms_out.body_mask_zyx, dtype=np.uint8).copy()
             if (ms_out is not None and ms_out.body_mask_zyx is not None)
@@ -1028,18 +1204,28 @@ class AutoSegmentationPanel(BasePanel):
             body_mask_zyx=raw_body_zyx,
             body_lid=body_lid,
         )
-        if ms_out is not None and cfg.postprocess_mode != "off":
-            sync_res = self._sync_case_files_for_bundle(
-                ms_out,
-                cfg,
-                post_masks,
-                upd_body_zyx,
-                spacing_xyz,
-                pp_report,
-            )
-            if isinstance(sync_res, dict) and "body_contour" in sync_res:
-                ms_out.dose_prep_summary = sync_res
-            ms_out.postprocess_report = pp_report
+        if ms_out is not None:
+            if cfg.postprocess_mode != "off":
+                sync_res = self._sync_case_files_for_bundle(
+                    ms_out,
+                    cfg,
+                    post_masks,
+                    upd_body_zyx,
+                    spacing_xyz,
+                    pp_report,
+                )
+                if isinstance(sync_res, dict) and "body_contour" in sync_res:
+                    ms_out.dose_prep_summary = sync_res
+                ms_out.postprocess_report = pp_report
+            if not cfg.ct_nifti_unmodified:
+                for tmp_name in ("planning_ct.nii", "planning_ct.nii.gz"):
+                    tmp_ct = Path(ms_out.case_dir) / tmp_name
+                    if tmp_ct.is_file():
+                        try:
+                            tmp_ct.unlink()
+                        except OSError:
+                            pass
+            ms_out.total_latency_s = float(time.monotonic() - t_wall0)
         meta = {
             "backend": cfg.backend,
             "mouseseg_output": ms_out,
@@ -1087,9 +1273,17 @@ class AutoSegmentationPanel(BasePanel):
 
         use_native = bool(unmod and src_nii and Path(src_nii).is_file())
         flip_z = bool(use_native and qfac < 0.0)
-        ct_nii_p = Path(src_nii) if use_native else (Path(ms_out.case_dir) / "planning_ct.nii.gz")
-        if not ct_nii_p.is_file():
-            ct_nii_p = None
+        ct_nii_p: Path | None = None
+        if use_native:
+            ct_nii_p = Path(src_nii)
+        else:
+            candidates = [
+                Path(ms_out.case_dir) / "planning_ct.nii",
+                Path(ms_out.case_dir) / "planning_ct.nii.gz",
+            ]
+            if ms_out.dose_ready_dir is not None:
+                candidates.append(Path(ms_out.dose_ready_dir) / "ct_hu_body_masked.nii.gz")
+            ct_nii_p = next((p for p in candidates if p.is_file()), None)
 
         raw_sp = (ms_out.report or {}).get("input_spacing_mm") if isinstance(ms_out.report, dict) else None
         sp_xyz = (
@@ -1103,6 +1297,11 @@ class AutoSegmentationPanel(BasePanel):
             if body_mask_zyx is not None
             else None
         )
+        dyn_labels = (
+            {int(k): dict(v) for k, v in ms_out.labels.items() if 1 <= int(k) <= 12}
+            if isinstance(getattr(ms_out, "labels", None), dict) and ms_out.labels
+            else seg_engine.MOUSESEG_12CLASS_LABELS
+        )
         return cpp.sync_postprocessed_case_files(
             seg_u8,
             body_native,
@@ -1113,7 +1312,7 @@ class AutoSegmentationPanel(BasePanel):
             dose_ready_dir=ms_out.dose_ready_dir,
             ct_nifti_path=ct_nii_p,
             postprocess_report=pp_report,
-            labels=seg_engine.MOUSESEG_12CLASS_LABELS,
+            labels=dyn_labels,
         )
 
     def run_segmentation_sync(self) -> dict[str, np.ndarray]:
@@ -1258,7 +1457,9 @@ class AutoSegmentationPanel(BasePanel):
                 has_warn = True
             for w in (ori_qc.get("warnings") or []):
                 has_warn = True
-                qc_parts.append(str(w))
+                cleaned = _format_qc_warning(str(w))
+                if cleaned:
+                    qc_parts.append(cleaned)
 
         summary = self._dose_prep_summary
         if isinstance(summary, dict) and summary:
@@ -1278,7 +1479,7 @@ class AutoSegmentationPanel(BasePanel):
             if hu_cal.get("plausible") is False or hu_warns:
                 has_warn = True
                 if hu_warns:
-                    qc_parts.extend(str(w) for w in hu_warns)
+                    qc_parts.extend(_format_qc_warning(str(w)) for w in hu_warns if _format_qc_warning(str(w)))
                 else:
                     qc_parts.append("HU calibration warning")
 
@@ -1622,6 +1823,11 @@ class AutoSegmentationPanel(BasePanel):
         self._orientation_qc = None
         self._dose_prep_summary = None
         self._postprocess_report = None
+        self._tumor_seed_zyx = None
+        if hasattr(self, "btn_pick_seed") and self.btn_pick_seed.isChecked():
+            self.btn_pick_seed.setChecked(False)
+        if hasattr(self, "seed_lbl"):
+            self._update_seed_label()
         self.progress_bar.setValue(0)
         self._update_qc_and_postprocess_labels()
         self._update_kv_action_buttons()
@@ -1773,6 +1979,18 @@ class AutoSegmentationPanel(BasePanel):
             if handles:
                 ax.legend(handles=handles, loc="upper right", frameon=True, facecolor=c["card"], edgecolor=c["border"], labelcolor=c["text"])
 
+        if self._tumor_seed_zyx is not None:
+            sz_i, sy_i, sx_i = self._tumor_seed_zyx
+            if abs(int(self._tumor_seed_zyx[axis]) - idx) <= 1:
+                if axis == 0:
+                    mx, my = (sx_i + 0.5) * sx, (sy_i + 0.5) * sy
+                elif axis == 1:
+                    mx, my = (sx_i + 0.5) * sx, (sz_i + 0.5) * sz
+                else:
+                    mx, my = (sy_i + 0.5) * sy, (sz_i + 0.5) * sz
+                ax.plot([mx], [my], marker="+", color="#fbbf24", markersize=13, markeredgewidth=2.8, zorder=10)
+                ax.plot([mx], [my], marker="+", color="#22d3ee", markersize=11, markeredgewidth=1.6, zorder=11)
+
         ax.set_xlabel(xlab)
         ax.set_ylabel(ylab)
         ax.set_title(f"{self.orient_combo.currentText()} Slice {idx + 1} / {self._axis_dim()}", pad=6)
@@ -1825,6 +2043,9 @@ class AutoSegmentationPanel(BasePanel):
             "mouseseg_variant": self.ms_variant_combo.currentText(),
             "mouseseg_exec_mode": self.ms_exec_combo.currentText(),
             "mouseseg_orientation_mode": self.ms_orient_combo.currentText(),
+            "ms_preset": self.ms_preset_combo.currentText(),
+            "ms_keep_single_gtv": bool(self.ms_single_gtv_cb.isChecked()),
+            "ms_seed_zyx": list(self._tumor_seed_zyx) if self._tumor_seed_zyx is not None else None,
             "mouseseg_tumor_threshold": float(self.ms_tumor_thresh_spin.value()),
             "mouseseg_conflict_policy": self.ms_conflict_combo.currentText(),
             "mouseseg_min_tumor_vol_mm3": float(self.ms_min_tumor_spin.value()),
@@ -1898,12 +2119,15 @@ class AutoSegmentationPanel(BasePanel):
         self._model_path = str(state.get("model_path") or "")
         self._ms_custom_model_path = str(state.get("mouseseg_custom_model_path") or "")
         self._suppress_post_signals = True
+        self._suppress_preset_signals = True
         try:
             pairs = (
                 (self.backend_combo, "setCurrentText", "backend"),
                 (self.ms_variant_combo, "setCurrentText", "mouseseg_variant"),
                 (self.ms_exec_combo, "setCurrentText", "mouseseg_exec_mode"),
                 (self.ms_orient_combo, "setCurrentText", "mouseseg_orientation_mode"),
+                (self.ms_preset_combo, "setCurrentText", "ms_preset"),
+                (self.ms_single_gtv_cb, "setChecked", "ms_keep_single_gtv"),
                 (self.ms_tumor_thresh_spin, "setValue", "mouseseg_tumor_threshold"),
                 (self.ms_conflict_combo, "setCurrentText", "mouseseg_conflict_policy"),
                 (self.ms_min_tumor_spin, "setValue", "mouseseg_min_tumor_vol_mm3"),
@@ -1955,6 +2179,7 @@ class AutoSegmentationPanel(BasePanel):
             self._on_postprocess_ctrl_changed()
         finally:
             self._suppress_post_signals = False
+            self._suppress_preset_signals = False
 
         self._clear_segmentation_outputs()
         self._last_case_dir = str(state.get("last_case_dir") or "")
@@ -1985,6 +2210,12 @@ class AutoSegmentationPanel(BasePanel):
         self._orientation_qc = saved_oqc
         self._dose_prep_summary = saved_dps
         self._postprocess_report = saved_ppr
+        raw_seed = state.get("ms_seed_zyx")
+        if isinstance(raw_seed, (list, tuple)) and len(raw_seed) == 3:
+            self._tumor_seed_zyx = (int(raw_seed[0]), int(raw_seed[1]), int(raw_seed[2]))
+        else:
+            self._tumor_seed_zyx = None
+        self._update_seed_label()
 
         seg_npz = state.get("seg_npz")
         if study_dir is not None and seg_npz and self._ct_hu is not None:

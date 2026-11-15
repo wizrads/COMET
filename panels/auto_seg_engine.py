@@ -84,9 +84,12 @@ class SegmentationConfig:
     mouseseg_variant: str = "clean_int8"
     mouseseg_exec_mode: str = "engine"  # "engine" or "cli"
     mouseseg_orientation_mode: str = "auto"  # "auto" or "header"
-    mouseseg_tumor_threshold: float = 0.50
+    mouseseg_tumor_preset: str = "gtv_sensitivity"
+    mouseseg_tumor_threshold: float = 0.01
     mouseseg_conflict_policy: str = "protect_internal_oars"
-    mouseseg_min_tumor_vol_mm3: float = 0.0
+    mouseseg_min_tumor_vol_mm3: float = 15.0
+    mouseseg_keep_single_gtv: bool = True
+    mouseseg_seed_zyx: tuple[int, int, int] | None = None
     mouseseg_batch_size: int = 16
     mouseseg_enable_body_crop: bool = True
     mouseseg_include_body: bool = True
@@ -801,6 +804,8 @@ def run_auto_segmentation(
     if "mouseseg" in backend:
         variant = cfg.model_path.strip() or cfg.mouseseg_variant or "clean_int8"
         runner = run_mouseseg_cli if (cfg.mouseseg_exec_mode or "").lower() == "cli" else run_mouseseg_segmentation
+        preset_key = str(cfg.mouseseg_tumor_preset or "gtv_sensitivity").strip().lower()
+        use_preset = preset_key in TUMOR_PRESETS
         out = runner(
             hu_zyx=hu_zyx,
             spacing_mm=spacing_mm,
@@ -813,9 +818,12 @@ def run_auto_segmentation(
             model_variant_or_path=variant,
             intra_op_threads=max(1, int(cfg.cpu_threads)),
             batch_size=max(1, int(cfg.mouseseg_batch_size)),
-            tumor_threshold=float(cfg.mouseseg_tumor_threshold),
+            tumor_preset=(preset_key if use_preset else "custom"),
+            tumor_threshold=(None if use_preset else float(cfg.mouseseg_tumor_threshold)),
             conflict_policy=cfg.mouseseg_conflict_policy,
-            min_tumor_vol_mm3=float(cfg.mouseseg_min_tumor_vol_mm3),
+            min_tumor_vol_mm3=(None if use_preset else float(cfg.mouseseg_min_tumor_vol_mm3)),
+            keep_single_gtv=bool(cfg.mouseseg_keep_single_gtv),
+            seed_zyx=cfg.mouseseg_seed_zyx,
             enable_body_crop=bool(cfg.mouseseg_enable_body_crop),
             orientation_mode=cfg.mouseseg_orientation_mode,
             include_body_in_tps_volume=bool(cfg.mouseseg_include_body),
@@ -832,10 +840,11 @@ def run_auto_segmentation(
         cfg.last_mouseseg_output = out
         seg_zyx = out.seg_zyx if out.seg_zyx is not None else out.label_volume_zyx
         raw_masks: dict[int, np.ndarray] = {}
-        for cid in range(1, 13):
-            m = seg_zyx == cid
+        organ_ids = sorted(cid for cid in out.labels if int(cid) != MOUSESEG_BODY_LABEL_ID) or list(range(1, 13))
+        for cid in organ_ids:
+            m = seg_zyx == int(cid)
             if np.any(m):
-                raw_masks[cid] = m.astype(np.uint8)
+                raw_masks[int(cid)] = m.astype(np.uint8)
         if cfg.mouseseg_include_body and out.body_mask_zyx is not None and np.any(out.body_mask_zyx):
             raw_masks[MOUSESEG_BODY_LABEL_ID] = (out.body_mask_zyx > 0).astype(np.uint8)
         labels = {k: dict(v) for k, v in out.labels.items()}
@@ -900,13 +909,32 @@ run_segmentation = run_auto_segmentation
 # MouseSeg-CPU pure-CPU 12-class OAR/GTV + kV dose-prep integration
 # ---------------------------------------------------------------------------
 
-MOUSESEG_ROOT = Path(os.environ.get("MOUSESEG_ROOT", "/Users/joeys/MouseSeg-CPU"))
+PACKAGE_ROOT = Path(os.environ.get("MOUSESEG_ROOT", "/Users/joeys/MouseSeg-CPU"))
+MOUSESEG_ROOT = PACKAGE_ROOT
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 VENDORED_MOUSESEG_MODELS_DIR = _REPO_ROOT / "models" / "mouseseg"
 
-if (MOUSESEG_ROOT / "src" / "inference.py").is_file():
-    if str(MOUSESEG_ROOT) not in sys.path:
-        sys.path.insert(0, str(MOUSESEG_ROOT))
+MODEL_CLEAN_25D_INT8 = (
+    PACKAGE_ROOT / "models" / "ablation3_kd_clean_int8.onnx"
+    if (PACKAGE_ROOT / "models" / "ablation3_kd_clean_int8.onnx").is_file()
+    else VENDORED_MOUSESEG_MODELS_DIR / "ablation3_kd_clean_int8.onnx"
+)
+MODEL_LOWDOSE_2D_INT8 = (
+    PACKAGE_ROOT / "models" / "student_a_2d_kd_degraded_int8.onnx"
+    if (PACKAGE_ROOT / "models" / "student_a_2d_kd_degraded_int8.onnx").is_file()
+    else VENDORED_MOUSESEG_MODELS_DIR / "student_a_2d_kd_degraded_int8.onnx"
+)
+
+TUMOR_PRESETS: dict[str, dict[str, float]] = {
+    "gtv_sensitivity": {"tumor_threshold": 0.01, "min_tumor_vol_mm3": 15.0},
+    "gtv_small_lesion": {"tumor_threshold": 0.01, "min_tumor_vol_mm3": 5.0},
+    "gtv_conformal": {"tumor_threshold": 0.90, "min_tumor_vol_mm3": 15.0},
+    "healthy_screening": {"tumor_threshold": 0.995, "min_tumor_vol_mm3": 30.0},
+}
+
+if (PACKAGE_ROOT / "src" / "inference.py").is_file():
+    if str(PACKAGE_ROOT) not in sys.path:
+        sys.path.insert(0, str(PACKAGE_ROOT))
     from src.inference import MouseMicroCTInferenceEngine
 else:
     from panels.mouseseg_inference import MouseMicroCTInferenceEngine
@@ -927,6 +955,67 @@ MOUSESEG_12CLASS_LABELS: dict[int, dict[str, Any]] = {
 }
 MOUSESEG_BODY_LABEL_ID = 13
 MOUSESEG_BODY_LABEL: dict[str, Any] = {"name": "body", "color": (0.30, 0.72, 0.96)}
+
+_MOUSESEG_RGB_BY_NAME: dict[str, tuple[float, float, float]] = {
+    "bladder": (0.96, 0.84, 0.22),
+    "lung": (0.20, 0.78, 0.88),
+    "lungs": (0.20, 0.78, 0.88),
+    "heart": (0.92, 0.22, 0.24),
+    "liver": (0.76, 0.42, 0.18),
+    "intestine": (0.88, 0.62, 0.36),
+    "kidney": (0.58, 0.34, 0.92),
+    "kidneys": (0.58, 0.34, 0.92),
+    "spleen": (0.18, 0.72, 0.48),
+    "stomach": (0.95, 0.52, 0.20),
+    "trachea": (0.38, 0.64, 0.96),
+    "bone": (0.94, 0.92, 0.82),
+    "skeleton": (0.94, 0.92, 0.82),
+    "brain": (0.42, 0.66, 0.98),
+    "thigh_muscle": (0.74, 0.38, 0.48),
+    "subcutaneous_tumor": (0.98, 0.18, 0.68),
+    "body": (0.30, 0.72, 0.96),
+}
+
+
+def resolve_mouseseg_preset(
+    preset: str | None = "gtv_sensitivity",
+    tumor_threshold: float | None = None,
+    min_tumor_vol_mm3: float | None = None,
+) -> tuple[float, float]:
+    """Resolve ``(tumor_threshold, min_tumor_vol_mm3)`` from a named preset or explicit values."""
+    key = str(preset or "gtv_sensitivity").strip().lower()
+    if key in TUMOR_PRESETS:
+        p = TUMOR_PRESETS[key]
+        eff_thresh = float(tumor_threshold) if tumor_threshold is not None else float(p["tumor_threshold"])
+        eff_min = float(min_tumor_vol_mm3) if min_tumor_vol_mm3 is not None else float(p["min_tumor_vol_mm3"])
+        return eff_thresh, eff_min
+    if key in {"custom", "manual"}:
+        eff_thresh = float(tumor_threshold) if tumor_threshold is not None else 0.01
+        eff_min = float(min_tumor_vol_mm3) if min_tumor_vol_mm3 is not None else 15.0
+        return eff_thresh, eff_min
+    raise ValueError(f"Unknown MouseSeg tumor preset: {preset!r}. Expected one of {list(TUMOR_PRESETS)} or 'custom'.")
+
+
+def get_mouseseg_labels_from_engine(engine: Any, include_body: bool = True) -> dict[int, dict[str, Any]]:
+    """Build TPS label dict ``{id: {'name', 'color'}}`` dynamically from ``engine.all_class_names``."""
+    raw_names = getattr(engine, "all_class_names", None) if engine is not None else None
+    labels: dict[int, dict[str, Any]] = {}
+    if isinstance(raw_names, dict):
+        for raw_id in sorted(raw_names, key=lambda k: int(k)):
+            cid = int(raw_id)
+            if cid <= 0:
+                continue
+            cname = str(raw_names[raw_id]).strip()
+            color = _MOUSESEG_RGB_BY_NAME.get(
+                cname.lower(),
+                MOUSESEG_12CLASS_LABELS.get(cid, {}).get("color", default_label_color(cid)),
+            )
+            labels[cid] = {"name": cname, "color": color}
+    if not labels:
+        labels = {k: dict(v) for k, v in MOUSESEG_12CLASS_LABELS.items()}
+    if include_body:
+        labels[MOUSESEG_BODY_LABEL_ID] = dict(MOUSESEG_BODY_LABEL)
+    return labels
 
 MOUSESEG_MODEL_FILENAMES: dict[str, str] = {
     "clean_int8": "ablation3_kd_clean_int8.onnx",
@@ -971,6 +1060,7 @@ class MouseSegRunOutput:
     seg_zyx: np.ndarray | None = None
     report: dict[str, Any] = field(default_factory=dict)
     postprocess_report: dict[str, Any] | None = None
+    gtv_filter_qc: dict[str, Any] | None = None
 
 
 def _current_mouseseg_root() -> Path:
@@ -1136,7 +1226,7 @@ def _prepare_mouseseg_case_io(
         nii.header.set_slope_inter(1.0, 0.0)
         nii.set_sform(affine_ras, code=1)
         nii.set_qform(affine_ras, code=1)
-        input_nifti_path = cdir / "planning_ct.nii.gz"
+        input_nifti_path = cdir / "planning_ct.nii"
         nib.save(nii, str(input_nifti_path))
         flip_z_for_vtk = False
 
@@ -1144,6 +1234,7 @@ def _prepare_mouseseg_case_io(
     return {
         "case_dir": cdir,
         "input_nifti_path": input_nifti_path,
+        "use_native_nifti": use_native_nifti,
         "flip_z_for_vtk": flip_z_for_vtk,
         "spacing_xyz": tuple(float(s) for s in spacing_mm[:3]) if spacing_mm is not None else None,
         "seg_nifti_path": cdir / "mouse_seg_12class.nii.gz",
@@ -1169,6 +1260,197 @@ def _tps_zyx_to_native_xyz(arr_zyx: np.ndarray, flip_z_for_vtk: bool) -> np.ndar
     return np.ascontiguousarray(arr3)
 
 
+def _fast_save_nifti(img: Any, path: Path) -> None:
+    import gzip
+    import nibabel as nib
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.name.lower().endswith(".nii.gz"):
+        with gzip.open(path, "wb", compresslevel=1) as fobj:
+            img.to_file_map({"image": nib.FileHolder(fileobj=fobj)})
+    else:
+        nib.save(img, str(path))
+
+
+def _tps_seed_zyx_to_native_ijk(
+    seed_zyx: Sequence[int],
+    native_shape: Sequence[int],
+    flip_z_for_vtk: bool,
+) -> tuple[int, int, int]:
+    nx, ny, nz = int(native_shape[0]), int(native_shape[1]), int(native_shape[2])
+    iz = int(round(float(seed_zyx[0])))
+    iy = int(round(float(seed_zyx[1])))
+    ix = int(round(float(seed_zyx[2])))
+    iz_native = (nz - 1 - iz) if flip_z_for_vtk else iz
+    return (
+        max(0, min(nx - 1, ix)),
+        max(0, min(ny - 1, iy)),
+        max(0, min(nz - 1, iz_native)),
+    )
+
+
+def _filter_gtv_components(
+    seg_native: np.ndarray,
+    *,
+    tumor_id: int = 12,
+    seed_ijk: tuple[int, int, int] | None = None,
+    keep_single_gtv: bool = False,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Filter label-``tumor_id`` 26-connected components to a seeded or largest single GTV."""
+    seg_arr = np.asarray(seg_native, dtype=np.uint8)
+    was_4d = seg_arr.ndim > 3
+    orig_shape = seg_arr.shape
+    seg3 = seg_arr.reshape(orig_shape[:3]) if was_4d else seg_arr
+
+    tum = seg3 == int(tumor_id)
+    total_vox = int(np.count_nonzero(tum))
+    if seed_ijk is None and not keep_single_gtv:
+        return seg_arr, {"applied": False, "kept_voxels": total_vox, "dropped_voxels": 0}
+    if total_vox == 0:
+        return seg_arr, {
+            "applied": True,
+            "n_components_before": 0,
+            "n_components_after": 0,
+            "kept_component_id": 0,
+            "kept_voxels": 0,
+            "dropped_voxels": 0,
+            "selection_mode": "empty",
+            "seed_ijk": list(seed_ijk) if seed_ijk is not None else None,
+        }
+
+    struct26 = ndi.generate_binary_structure(3, 3)
+    lbl, n_comp = ndi.label(tum, structure=struct26)
+    counts = np.bincount(lbl.ravel(), minlength=n_comp + 1)
+
+    keep_id: int
+    selection_mode: str
+    clamped_seed: tuple[int, int, int] | None = None
+    if seed_ijk is not None:
+        nx, ny, nz = seg3.shape
+        sx = max(0, min(nx - 1, int(round(float(seed_ijk[0])))))
+        sy = max(0, min(ny - 1, int(round(float(seed_ijk[1])))))
+        sz = max(0, min(nz - 1, int(round(float(seed_ijk[2])))))
+        clamped_seed = (sx, sy, sz)
+        direct_cid = int(lbl[sx, sy, sz])
+        if direct_cid > 0:
+            keep_id = direct_cid
+            selection_mode = "seed_exact"
+        else:
+            x0, x1 = max(0, sx - 1), min(nx, sx + 2)
+            y0, y1 = max(0, sy - 1), min(ny, sy + 2)
+            z0, z1 = max(0, sz - 1), min(nz, sz + 2)
+            patch = lbl[x0:x1, y0:y1, z0:z1]
+            nz_coords = np.argwhere(patch > 0)
+            if nz_coords.size > 0:
+                best_key: tuple[int, int] | None = None
+                best_cid = 0
+                for dx_o, dy_o, dz_o in nz_coords:
+                    cid = int(patch[dx_o, dy_o, dz_o])
+                    dist2 = int((x0 + dx_o - sx) ** 2 + (y0 + dy_o - sy) ** 2 + (z0 + dz_o - sz) ** 2)
+                    key = (dist2, -int(counts[cid]))
+                    if best_key is None or key < best_key:
+                        best_key = key
+                        best_cid = cid
+                keep_id = best_cid
+                selection_mode = "seed_3x3x3"
+            else:
+                keep_id = int(np.argmax(counts[1:]) + 1)
+                selection_mode = "seed_fallback_largest"
+    else:
+        keep_id = int(np.argmax(counts[1:]) + 1)
+        selection_mode = "largest"
+
+    out3 = seg3.copy()
+    drop_mask = tum & (lbl != keep_id)
+    dropped_vox = int(np.count_nonzero(drop_mask))
+    if dropped_vox > 0:
+        out3[drop_mask] = 0
+    kept_vox = int(counts[keep_id])
+    out_arr = out3.reshape(orig_shape) if was_4d else out3
+    return out_arr, {
+        "applied": True,
+        "n_components_before": int(n_comp),
+        "n_components_after": 1,
+        "kept_component_id": int(keep_id),
+        "kept_voxels": kept_vox,
+        "dropped_voxels": dropped_vox,
+        "selection_mode": selection_mode,
+        "seed_ijk": list(clamped_seed) if clamped_seed is not None else None,
+    }
+
+
+def _sync_filtered_gtv_files(
+    seg_native: np.ndarray,
+    *,
+    tumor_id: int,
+    tumor_name: str,
+    spacing_xyz: tuple[float, float, float],
+    seg_nifti_path: Path,
+    per_structure_dir: Path | None,
+    dose_ready_dir: Path | None,
+    report: dict[str, Any],
+    gtv_qc: dict[str, Any],
+) -> None:
+    import nibabel as nib
+
+    ref_img = nib.load(str(seg_nifti_path))
+    orig_affine = np.array(ref_img.affine, dtype=np.float64)
+    orig_hdr = ref_img.header.copy()
+    orig_hdr.set_data_dtype(np.uint8)
+    orig_hdr.set_slope_inter(1.0, 0.0)
+    orig_shape = ref_img.shape
+    seg_out = np.asarray(seg_native, dtype=np.uint8)
+    if len(orig_shape) > 3 and seg_out.ndim == 3:
+        seg_out = seg_out.reshape(orig_shape)
+
+    _fast_save_nifti(nib.Nifti1Image(seg_out, orig_affine, orig_hdr), Path(seg_nifti_path))
+
+    if per_structure_dir is not None:
+        s_dir = Path(per_structure_dir)
+        s_dir.mkdir(parents=True, exist_ok=True)
+        tum_bin = (seg_out == int(tumor_id)).astype(np.uint8)
+        _fast_save_nifti(
+            nib.Nifti1Image(tum_bin, orig_affine, orig_hdr),
+            s_dir / f"{int(tumor_id):02d}_{tumor_name}.nii.gz",
+        )
+
+    vox_vol_mm3 = float(np.prod(spacing_xyz[:3]))
+    tum_vol_mm3 = float(np.count_nonzero(np.asarray(seg_native) == int(tumor_id)) * vox_vol_mm3)
+    vols = report.setdefault("structure_volumes_mm3", {})
+    if isinstance(vols, dict):
+        vols[tumor_name] = tum_vol_mm3
+
+    if dose_ready_dir is not None:
+        ddir = Path(dose_ready_dir)
+        summary_path = ddir / "dose_prep_summary.json"
+        dp_sum = report.get("dose_prep_summary")
+        if dp_sum is None and summary_path.is_file():
+            dp_sum = json.loads(summary_path.read_text(encoding="utf-8"))
+        if isinstance(dp_sum, dict):
+            dp_sum = dict(dp_sum)
+            if isinstance(vols, dict):
+                dp_sum["structure_volumes_mm3"] = dict(vols)
+            dp_sum["gtv_filter_qc"] = dict(gtv_qc)
+            report["dose_prep_summary"] = dp_sum
+            if ddir.is_dir():
+                summary_path.write_text(json.dumps(dp_sum, indent=2), encoding="utf-8")
+
+
+def _labels_from_cli_report(report: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    vols = report.get("structure_volumes_mm3")
+    if isinstance(vols, dict) and vols:
+        labels: dict[int, dict[str, Any]] = {}
+        for cid, raw_name in enumerate(vols.keys(), start=1):
+            cname = str(raw_name).strip()
+            color = _MOUSESEG_RGB_BY_NAME.get(
+                cname.lower(),
+                MOUSESEG_12CLASS_LABELS.get(cid, {}).get("color", default_label_color(cid)),
+            )
+            labels[cid] = {"name": cname, "color": color}
+        return labels
+    return {k: dict(v) for k, v in MOUSESEG_12CLASS_LABELS.items()}
+
+
 def _assemble_mouseseg_output(
     *,
     io_cfg: dict[str, Any],
@@ -1176,24 +1458,82 @@ def _assemble_mouseseg_output(
     report: dict[str, Any],
     model_path: Path,
     include_body_in_tps_volume: bool,
+    engine_labels: dict[int, dict[str, Any]] | None = None,
+    tumor_id: int = 12,
+    keep_single_gtv: bool = False,
+    seed_zyx: tuple[int, int, int] | None = None,
     conflict_policy: str = "protect_internal_oars",
     postprocess_mode: str = "off",
     smooth_sigma_mm: float = 0.25,
     calibrate_volume: bool = True,
     fill_holes: bool = True,
     min_island_mm3: float = 0.5,
+    wall_t0: float | None = None,
 ) -> MouseSegRunOutput:
     global _LAST_MOUSESEG_OUTPUT
     import nibabel as nib
+
+    base_labels = {
+        int(k): dict(v)
+        for k, v in (engine_labels or MOUSESEG_12CLASS_LABELS).items()
+        if int(k) != MOUSESEG_BODY_LABEL_ID
+    }
+    tumor_name = str(base_labels.get(int(tumor_id), {}).get("name") or "subcutaneous_tumor")
 
     seg_u8 = np.asarray(seg_native, dtype=np.uint8)
     if seg_u8.ndim > 3:
         seg_u8 = seg_u8.reshape(seg_u8.shape[:3])
     flip_z = bool(io_cfg["flip_z_for_vtk"])
-    seg_zyx = _native_xyz_to_tps_zyx(seg_u8, flip_z).astype(np.uint8)
+
+    raw_sp = report.get("input_spacing_mm") or io_cfg.get("spacing_xyz")
+    if raw_sp is None:
+        raw_sp = nib.load(str(io_cfg["seg_nifti_path"])).header.get_zooms()[:3]
+    sp_xyz = (float(raw_sp[0]), float(raw_sp[1]), float(raw_sp[2]))
+    spacing_zyx = (sp_xyz[2], sp_xyz[1], sp_xyz[0])
 
     body_mask_path: Path | None = io_cfg["body_mask_path"]
     dose_ready_dir: Path | None = io_cfg["dose_ready_dir"]
+
+    structure_volumes_mm3 = {str(k): float(v) for k, v in (report.get("structure_volumes_mm3") or {}).items()}
+    dose_prep_summary = report.get("dose_prep_summary")
+    postprocess_report: dict[str, Any] | None = None
+    gtv_filter_qc: dict[str, Any] | None = None
+
+    pp_mode = str(postprocess_mode or "off").strip().lower()
+    if seed_zyx is not None or keep_single_gtv:
+        seed_ijk = (
+            _tps_seed_zyx_to_native_ijk(seed_zyx, seg_u8.shape, flip_z) if seed_zyx is not None else None
+        )
+        seg_u8, gtv_filter_qc = _filter_gtv_components(
+            seg_u8,
+            tumor_id=int(tumor_id),
+            seed_ijk=seed_ijk,
+            keep_single_gtv=bool(keep_single_gtv),
+        )
+        vox_vol_mm3 = float(np.prod(sp_xyz))
+        structure_volumes_mm3[tumor_name] = float(np.count_nonzero(seg_u8 == int(tumor_id)) * vox_vol_mm3)
+        if isinstance(report, dict):
+            report = dict(report)
+            report["gtv_filter_qc"] = gtv_filter_qc
+            rep_vols = dict(report.get("structure_volumes_mm3") or {})
+            rep_vols[tumor_name] = structure_volumes_mm3[tumor_name]
+            report["structure_volumes_mm3"] = rep_vols
+        if pp_mode == "off" and int(gtv_filter_qc.get("dropped_voxels", 0)) > 0:
+            _sync_filtered_gtv_files(
+                seg_u8,
+                tumor_id=int(tumor_id),
+                tumor_name=tumor_name,
+                spacing_xyz=sp_xyz,
+                seg_nifti_path=io_cfg["seg_nifti_path"],
+                per_structure_dir=io_cfg["per_structure_dir"],
+                dose_ready_dir=dose_ready_dir,
+                report=report,
+                gtv_qc=gtv_filter_qc,
+            )
+            dose_prep_summary = report.get("dose_prep_summary", dose_prep_summary)
+
+    seg_zyx = _native_xyz_to_tps_zyx(seg_u8, flip_z).astype(np.uint8)
+
     bm_file = None
     if body_mask_path is not None and body_mask_path.is_file():
         bm_file = body_mask_path
@@ -1206,11 +1546,6 @@ def _assemble_mouseseg_output(
         bm_native = np.asanyarray(bm_img.dataobj) > 0
         body_mask_zyx = _native_xyz_to_tps_zyx(bm_native, flip_z).astype(np.uint8)
 
-    structure_volumes_mm3 = {str(k): float(v) for k, v in (report.get("structure_volumes_mm3") or {}).items()}
-    dose_prep_summary = report.get("dose_prep_summary")
-    postprocess_report: dict[str, Any] | None = None
-
-    pp_mode = str(postprocess_mode or "off").strip().lower()
     if pp_mode != "off":
         from panels.contour_postprocess import (
             ContourPostprocessConfig,
@@ -1218,14 +1553,8 @@ def _assemble_mouseseg_output(
             sync_postprocessed_case_files,
         )
 
-        raw_sp = report.get("input_spacing_mm") or io_cfg.get("spacing_xyz")
-        if raw_sp is None:
-            raw_sp = nib.load(str(io_cfg["seg_nifti_path"])).header.get_zooms()[:3]
-        sp_xyz = (float(raw_sp[0]), float(raw_sp[1]), float(raw_sp[2]))
-        spacing_zyx = (sp_xyz[2], sp_xyz[1], sp_xyz[0])
-
         pp_input_zyx = seg_zyx.copy()
-        pp_labels = {k: dict(v) for k, v in MOUSESEG_12CLASS_LABELS.items()}
+        pp_labels = {k: dict(v) for k, v in base_labels.items()}
         if body_mask_zyx is not None:
             pp_input_zyx[(body_mask_zyx > 0) & (pp_input_zyx == 0)] = MOUSESEG_BODY_LABEL_ID
             pp_labels[MOUSESEG_BODY_LABEL_ID] = dict(MOUSESEG_BODY_LABEL)
@@ -1247,7 +1576,8 @@ def _assemble_mouseseg_output(
             config=pp_cfg,
             body_label_id=(MOUSESEG_BODY_LABEL_ID if body_mask_zyx is not None else None),
         )
-        seg_zyx = np.where((pp_vol_zyx >= 1) & (pp_vol_zyx <= 12), pp_vol_zyx, 0).astype(np.uint8)
+        max_organ_id = max(base_labels) if base_labels else 12
+        seg_zyx = np.where((pp_vol_zyx >= 1) & (pp_vol_zyx <= max_organ_id), pp_vol_zyx, 0).astype(np.uint8)
         if body_mask_zyx is not None:
             body_mask_zyx = (pp_vol_zyx > 0).astype(np.uint8)
 
@@ -1264,7 +1594,7 @@ def _assemble_mouseseg_output(
             dose_ready_dir=dose_ready_dir,
             ct_nifti_path=io_cfg["input_nifti_path"],
             postprocess_report=postprocess_report,
-            labels=MOUSESEG_12CLASS_LABELS,
+            labels=base_labels,
         )
         if isinstance(sync_res, dict):
             if "structure_volumes_mm3" in sync_res:
@@ -1275,11 +1605,34 @@ def _assemble_mouseseg_output(
             report = dict(report)
             report["postprocess_report"] = postprocess_report
 
+    if not io_cfg.get("use_native_nifti", True):
+        temp_ct = Path(io_cfg["input_nifti_path"])
+        try:
+            temp_ct.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if isinstance(dose_prep_summary, dict):
+            dose_prep_summary = dict(dose_prep_summary)
+            dose_prep_summary["input_path"] = None
+            if gtv_filter_qc is not None:
+                dose_prep_summary["gtv_filter_qc"] = dict(gtv_filter_qc)
+            if dose_ready_dir is not None:
+                summary_json = dose_ready_dir / "dose_prep_summary.json"
+                if summary_json.is_file():
+                    summary_json.write_text(json.dumps(dose_prep_summary, indent=2), encoding="utf-8")
+
     label_volume_zyx = seg_zyx.copy()
-    labels = {k: dict(v) for k, v in MOUSESEG_12CLASS_LABELS.items()}
+    labels = {k: dict(v) for k, v in base_labels.items()}
     if include_body_in_tps_volume and body_mask_zyx is not None:
         label_volume_zyx[(body_mask_zyx > 0) & (label_volume_zyx == 0)] = MOUSESEG_BODY_LABEL_ID
         labels[MOUSESEG_BODY_LABEL_ID] = dict(MOUSESEG_BODY_LABEL)
+
+    total_latency_s = (
+        float(time.perf_counter() - wall_t0) if wall_t0 is not None else float(report.get("total_latency_s") or 0.0)
+    )
+    if isinstance(report, dict):
+        report = dict(report)
+        report["total_latency_s"] = total_latency_s
 
     out = MouseSegRunOutput(
         label_volume_zyx=label_volume_zyx,
@@ -1289,7 +1642,7 @@ def _assemble_mouseseg_output(
         structure_volumes_mm3=structure_volumes_mm3,
         orientation_qc=dict(report.get("orientation_qc") or {}),
         dose_prep_summary=dose_prep_summary,
-        total_latency_s=float(report.get("total_latency_s") or 0.0),
+        total_latency_s=total_latency_s,
         case_dir=io_cfg["case_dir"],
         seg_nifti_path=io_cfg["seg_nifti_path"],
         per_structure_dir=io_cfg["per_structure_dir"],
@@ -1299,9 +1652,81 @@ def _assemble_mouseseg_output(
         seg_zyx=seg_zyx,
         report=report,
         postprocess_report=postprocess_report,
+        gtv_filter_qc=gtv_filter_qc,
     )
     _LAST_MOUSESEG_OUTPUT = out
     return out
+
+
+def run_tps_mouse_segmentation(
+    ct_nii_path: str | Path,
+    out_seg_path: str | Path,
+    preset: str = "gtv_sensitivity",
+    seed_ijk: tuple[int, int, int] | None = None,
+    keep_single_gtv: bool = False,
+    per_structure_dir: str | Path | None = None,
+    body_mask_path: str | Path | None = None,
+    dose_ready_dir: str | Path | None = None,
+    *,
+    model_variant_or_path: str | Path = "clean_int8",
+    intra_op_threads: int = 8,
+    tumor_threshold: float | None = None,
+    min_tumor_vol_mm3: float | None = None,
+) -> dict[str, Any]:
+    """Run singleton MouseSeg NIfTI inference with named tumor preset and optional GTV seed/single-lesion filter."""
+    eff_thresh, eff_min_vol = resolve_mouseseg_preset(preset, tumor_threshold, min_tumor_vol_mm3)
+    engine = get_mouseseg_engine(
+        onnx_path=model_variant_or_path,
+        intra_op_threads=intra_op_threads,
+        tumor_threshold=eff_thresh,
+        conflict_policy="protect_internal_oars",
+        min_tumor_vol_mm3=eff_min_vol,
+        orientation_mode="auto",
+    )
+    res = engine.predict_volume(
+        input_path=str(ct_nii_path),
+        output_path=str(out_seg_path),
+        per_structure_dir=str(per_structure_dir) if per_structure_dir else None,
+        return_segmentation_array=True,
+        orientation_mode="auto",
+        body_mask_path=str(body_mask_path) if body_mask_path else None,
+        dose_ready_dir=str(dose_ready_dir) if dose_ready_dir else None,
+    )
+
+    tumor_id = int(getattr(engine, "tumor_label_id", 12))
+    engine_labels = get_mouseseg_labels_from_engine(engine, include_body=True)
+    tumor_name = str(engine_labels.get(tumor_id, {}).get("name") or "subcutaneous_tumor")
+
+    gtv_qc: dict[str, Any] = {"applied": False}
+    if seed_ijk is not None or keep_single_gtv:
+        filtered_seg, gtv_qc = _filter_gtv_components(
+            np.asarray(res["segmentation"], dtype=np.uint8),
+            tumor_id=tumor_id,
+            seed_ijk=seed_ijk,
+            keep_single_gtv=bool(keep_single_gtv),
+        )
+        res["segmentation"] = filtered_seg
+        if int(gtv_qc.get("dropped_voxels", 0)) > 0:
+            raw_sp = res.get("input_spacing_mm") or (1.0, 1.0, 1.0)
+            sp_xyz = (float(raw_sp[0]), float(raw_sp[1]), float(raw_sp[2]))
+            _sync_filtered_gtv_files(
+                filtered_seg,
+                tumor_id=tumor_id,
+                tumor_name=tumor_name,
+                spacing_xyz=sp_xyz,
+                seg_nifti_path=Path(out_seg_path),
+                per_structure_dir=Path(per_structure_dir) if per_structure_dir else None,
+                dose_ready_dir=Path(dose_ready_dir) if dose_ready_dir else None,
+                report=res,
+                gtv_qc=gtv_qc,
+            )
+
+    res["labels"] = engine_labels
+    res["preset"] = str(preset)
+    res["tumor_threshold"] = eff_thresh
+    res["min_tumor_vol_mm3"] = eff_min_vol
+    res["gtv_filter_qc"] = gtv_qc
+    return res
 
 
 def run_mouseseg_segmentation(
@@ -1319,9 +1744,12 @@ def run_mouseseg_segmentation(
     inter_op_threads: int = 1,
     graph_opt_level: str = "all",
     batch_size: int = 16,
-    tumor_threshold: float = 0.5,
+    tumor_threshold: float | None = None,
     conflict_policy: str = "protect_internal_oars",
-    min_tumor_vol_mm3: float = 0.0,
+    min_tumor_vol_mm3: float | None = None,
+    tumor_preset: str = "gtv_sensitivity",
+    keep_single_gtv: bool = False,
+    seed_zyx: tuple[int, int, int] | None = None,
     enable_body_crop: bool = True,
     orientation_mode: str = "auto",
     include_body_in_tps_volume: bool = True,
@@ -1337,8 +1765,11 @@ def run_mouseseg_segmentation(
 ) -> MouseSegRunOutput:
     """Run pure-CPU MouseSeg 12-class OAR/GTV segmentation and optional kV dose prep."""
     _check_cancel(cancel_event)
+    wall_t0 = time.perf_counter()
     if progress_cb is not None:
         progress_cb(0, 3)
+
+    eff_thresh, eff_min_vol = resolve_mouseseg_preset(tumor_preset, tumor_threshold, min_tumor_vol_mm3)
 
     io_cfg = _prepare_mouseseg_case_io(
         hu_zyx=hu_zyx,
@@ -1361,9 +1792,9 @@ def run_mouseseg_segmentation(
         inter_op_threads=inter_op_threads,
         graph_opt_level=graph_opt_level,
         batch_size=batch_size,
-        tumor_threshold=tumor_threshold,
+        tumor_threshold=eff_thresh,
         conflict_policy=conflict_policy,
-        min_tumor_vol_mm3=min_tumor_vol_mm3,
+        min_tumor_vol_mm3=eff_min_vol,
         enable_body_crop=enable_body_crop,
         orientation_mode=orientation_mode,
     )
@@ -1371,32 +1802,40 @@ def run_mouseseg_segmentation(
         progress_cb(1, 3)
     _check_cancel(cancel_event)
 
+    pp_enabled = str(postprocess_mode or "off").strip().lower() != "off"
     res = engine.predict_volume(
         input_path=io_cfg["input_nifti_path"],
         output_path=io_cfg["seg_nifti_path"],
-        per_structure_dir=io_cfg["per_structure_dir"],
+        per_structure_dir=(None if pp_enabled else io_cfg["per_structure_dir"]),
         return_segmentation_array=True,
         orientation_mode=orientation_mode,
         body_mask_path=io_cfg["body_mask_path"],
-        dose_ready_dir=io_cfg["dose_ready_dir"],
+        dose_ready_dir=(None if pp_enabled else io_cfg["dose_ready_dir"]),
     )
     _check_cancel(cancel_event)
     if progress_cb is not None:
         progress_cb(2, 3)
 
     seg_native = res.pop("segmentation")
+    engine_labels = get_mouseseg_labels_from_engine(engine, include_body=False)
+    tumor_id = int(getattr(engine, "tumor_label_id", 12))
     out = _assemble_mouseseg_output(
         io_cfg=io_cfg,
         seg_native=seg_native,
         report=res,
         model_path=Path(engine.onnx_path),
         include_body_in_tps_volume=include_body_in_tps_volume,
+        engine_labels=engine_labels,
+        tumor_id=tumor_id,
+        keep_single_gtv=keep_single_gtv,
+        seed_zyx=seed_zyx,
         conflict_policy=conflict_policy,
         postprocess_mode=postprocess_mode,
         smooth_sigma_mm=smooth_sigma_mm,
         calibrate_volume=calibrate_volume,
         fill_holes=fill_holes,
         min_island_mm3=min_island_mm3,
+        wall_t0=wall_t0,
     )
     if progress_cb is not None:
         progress_cb(3, 3)
@@ -1418,9 +1857,12 @@ def run_mouseseg_cli(
     inter_op_threads: int = 1,
     graph_opt_level: str = "all",
     batch_size: int = 16,
-    tumor_threshold: float = 0.5,
+    tumor_threshold: float | None = None,
     conflict_policy: str = "protect_internal_oars",
-    min_tumor_vol_mm3: float = 0.0,
+    min_tumor_vol_mm3: float | None = None,
+    tumor_preset: str = "gtv_sensitivity",
+    keep_single_gtv: bool = False,
+    seed_zyx: tuple[int, int, int] | None = None,
     enable_body_crop: bool = True,
     orientation_mode: str = "auto",
     include_body_in_tps_volume: bool = True,
@@ -1438,6 +1880,8 @@ def run_mouseseg_cli(
     import nibabel as nib
 
     _check_cancel(cancel_event)
+    wall_t0 = time.perf_counter()
+    eff_thresh, eff_min_vol = resolve_mouseseg_preset(tumor_preset, tumor_threshold, min_tumor_vol_mm3)
     script = _current_mouseseg_root() / "segment_mouse.py"
     if not script.is_file():
         raise FileNotFoundError(f"MouseSeg CLI script not found: {script}")
@@ -1469,21 +1913,22 @@ def run_mouseseg_cli(
         "--model", str(resolved_model),
         "--threads", str(max(1, int(intra_op_threads))),
         "--batch-size", str(max(1, int(batch_size))),
-        "--tumor-threshold", str(float(tumor_threshold)),
+        "--tumor-threshold", str(float(eff_thresh)),
         "--conflict-policy", str(conflict_policy),
-        "--min-tumor-vol-mm3", str(float(min_tumor_vol_mm3)),
+        "--min-tumor-vol-mm3", str(float(eff_min_vol)),
         "--graph-opt", str(graph_opt_level),
         "--orientation-mode", str(orientation_mode),
         "--report", str(report_path),
         "--quiet",
     ]
+    pp_enabled = str(postprocess_mode or "off").strip().lower() != "off"
     if not enable_body_crop:
         cmd.append("--no-body-crop")
-    if io_cfg["per_structure_dir"] is not None:
+    if (not pp_enabled) and io_cfg["per_structure_dir"] is not None:
         cmd.extend(["--per-structure-dir", str(io_cfg["per_structure_dir"])])
     if io_cfg["body_mask_path"] is not None:
         cmd.extend(["--body-mask", str(io_cfg["body_mask_path"])])
-    if io_cfg["dose_ready_dir"] is not None:
+    if (not pp_enabled) and io_cfg["dose_ready_dir"] is not None:
         cmd.extend(["--dose-ready-dir", str(io_cfg["dose_ready_dir"])])
 
     if progress_cb is not None:
@@ -1514,18 +1959,28 @@ def run_mouseseg_cli(
     report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else {}
     seg_img = nib.load(str(io_cfg["seg_nifti_path"]))
     seg_native = np.asanyarray(seg_img.dataobj).astype(np.uint8)
+    cli_labels = _labels_from_cli_report(report)
+    tumor_id = next(
+        (cid for cid, meta in cli_labels.items() if str(meta.get("name", "")).lower() == "subcutaneous_tumor"),
+        12,
+    )
     out = _assemble_mouseseg_output(
         io_cfg=io_cfg,
         seg_native=seg_native,
         report=report,
         model_path=resolved_model,
         include_body_in_tps_volume=include_body_in_tps_volume,
+        engine_labels=cli_labels,
+        tumor_id=tumor_id,
+        keep_single_gtv=keep_single_gtv,
+        seed_zyx=seed_zyx,
         conflict_policy=conflict_policy,
         postprocess_mode=postprocess_mode,
         smooth_sigma_mm=smooth_sigma_mm,
         calibrate_volume=calibrate_volume,
         fill_holes=fill_holes,
         min_island_mm3=min_island_mm3,
+        wall_t0=wall_t0,
     )
     if progress_cb is not None:
         progress_cb(3, 3)

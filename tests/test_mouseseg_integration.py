@@ -23,14 +23,16 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import nibabel as nib
 import numpy as np
 import pytest
+from scipy.ndimage import generate_binary_structure, label as cc_label
 
 from test_ui_smooth import REPO, _app, _settle  # configures QT_API / VTK first
 
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtWidgets import QMessageBox, QToolButton
 
 from extensions.auto_segmentation import AutoSegmentationPanel
 from main_window import MainWindow
@@ -43,6 +45,10 @@ import utils
 
 DATA_DIR = Path(REPO) / "data"
 PHSP_TEMPLATE = DATA_DIR / "topas_templates" / "phsp_template_default.txt"
+ONEDRIVE_MOUSE_CT = Path(
+    "/Users/joeys/Library/CloudStorage/OneDrive-UW-Madison/"
+    "Research/MouseTumor/LRmaskAI/data/KPSarcoma_m4_T01_CT.crop.nii.gz"
+)
 
 
 def _build_synthetic_mouse_ct_xyz(
@@ -639,3 +645,268 @@ def test_mouseseg_tps_gui_end_to_end_collimator_dvh_mc_topas_and_session(tmp_pat
         w.ct_panel.cleanup()
         w.close()
         _settle(app, 2)
+
+
+def test_mouseseg_presets_dynamic_labels_and_singleton_tps_runner(tmp_path):
+    """Verify TUMOR_PRESETS, dynamic ONNX class-map resolution, and run_tps_mouse_segmentation singleton reuse."""
+    assert seg.MODEL_CLEAN_25D_INT8.is_file()
+    assert seg.MODEL_LOWDOSE_2D_INT8.is_file()
+    assert set(seg.TUMOR_PRESETS.keys()) == {
+        "gtv_sensitivity",
+        "gtv_small_lesion",
+        "gtv_conformal",
+        "healthy_screening",
+    }
+    assert seg.TUMOR_PRESETS["gtv_sensitivity"] == {"tumor_threshold": 0.01, "min_tumor_vol_mm3": 15.0}
+    assert seg.TUMOR_PRESETS["gtv_small_lesion"] == {"tumor_threshold": 0.01, "min_tumor_vol_mm3": 5.0}
+    assert seg.TUMOR_PRESETS["gtv_conformal"] == {"tumor_threshold": 0.90, "min_tumor_vol_mm3": 15.0}
+    assert seg.TUMOR_PRESETS["healthy_screening"] == {"tumor_threshold": 0.995, "min_tumor_vol_mm3": 30.0}
+
+    ct_path = _write_mouse_nifti(
+        tmp_path / "preset_mouse.nii.gz",
+        _build_synthetic_mouse_ct_xyz((64, 64, 64), 0.20),
+        0.20,
+    )
+
+    seg.clear_mouseseg_engine_cache()
+    base_eng = seg.get_mouseseg_engine("clean_int8", intra_op_threads=2)
+    base_sess = base_eng.session
+
+    dyn_labels = seg.get_mouseseg_labels_from_engine(base_eng, include_body=True)
+    for cid, cname in base_eng.all_class_names.items():
+        if int(cid) == 0:
+            continue
+        assert int(cid) in dyn_labels
+        assert dyn_labels[int(cid)]["name"] == cname
+    assert 13 in dyn_labels and dyn_labels[13]["name"] == "body"
+
+    for preset_name, exp in (
+        ("gtv_sensitivity", (0.01, 15.0)),
+        ("gtv_conformal", (0.90, 15.0)),
+        ("healthy_screening", (0.995, 30.0)),
+    ):
+        res = seg.run_tps_mouse_segmentation(
+            ct_path,
+            tmp_path / f"seg_{preset_name}.nii.gz",
+            preset=preset_name,
+            model_variant_or_path="clean_int8",
+            intra_op_threads=2,
+        )
+        assert base_eng.session is base_sess
+        assert float(base_eng.tumor_threshold) == pytest.approx(exp[0])
+        assert float(base_eng.min_tumor_vol_mm3) == pytest.approx(exp[1])
+        cur_eng = seg.get_mouseseg_engine(
+            "clean_int8",
+            intra_op_threads=2,
+            tumor_threshold=exp[0],
+            min_tumor_vol_mm3=exp[1],
+        )
+        assert cur_eng is base_eng
+        assert cur_eng.session is base_sess
+        assert res["preset"] == preset_name
+        assert res["tumor_threshold"] == pytest.approx(exp[0])
+        assert res["min_tumor_vol_mm3"] == pytest.approx(exp[1])
+        assert res["labels"][12]["name"] == "subcutaneous_tumor"
+
+
+def test_gtv_seed_and_single_lesion_filter_preserves_seeded_or_largest(tmp_path):
+    """Verify seed_ijk and keep_single_gtv=True filter multi-component label 12 cleanly and sync outputs."""
+    vol_xyz = _build_synthetic_mouse_ct_xyz((96, 96, 96), 0.20)
+    # Add a smaller secondary subcutaneous nodule on the opposite flank (-X, -Z)
+    nx, ny, nz = vol_xyz.shape
+    sp = 0.20
+    x, y, z = np.meshgrid(
+        (np.arange(nx, dtype=np.float32) - nx * 0.5) * sp,
+        (np.arange(ny, dtype=np.float32) - ny * 0.5) * sp,
+        (np.arange(nz, dtype=np.float32) - nz * 0.5) * sp,
+        indexing="ij",
+    )
+    sec_nodule = (((x + 6.2) / 1.5) ** 2 + (y / 1.5) ** 2 + ((z - 2.0) / 1.6) ** 2) <= 1.0
+    vol_xyz[sec_nodule] = 75.0
+    sec_ijk = tuple(int(round(float(np.mean(c)))) for c in np.where(sec_nodule))
+    ct_path = _write_mouse_nifti(tmp_path / "two_tumors.nii.gz", vol_xyz, sp)
+
+    # 1. keep_single_gtv=False, seed_ijk=None -> both components present
+    both_seg = tmp_path / "both_seg.nii.gz"
+    res_both = seg.run_tps_mouse_segmentation(
+        ct_path,
+        both_seg,
+        preset="gtv_small_lesion",
+        keep_single_gtv=False,
+        seed_ijk=None,
+        intra_op_threads=2,
+    )
+    both_arr = np.asanyarray(nib.load(str(both_seg)).dataobj)
+    lbl_b, n_both = cc_label(both_arr == 12, structure=generate_binary_structure(3, 3))
+    assert n_both >= 2, f"Expected >=2 tumor components before filtering, got {n_both}"
+    assert res_both["gtv_filter_qc"]["applied"] is False
+    comp_sizes = sorted(
+        [(int(np.count_nonzero(lbl_b == cid)), cid) for cid in range(1, n_both + 1)],
+        reverse=True,
+    )
+    largest_b_pts = np.argwhere(lbl_b == comp_sizes[0][1])
+    second_b_pts = np.argwhere(lbl_b == comp_sizes[1][1])
+    sec_ijk = tuple(int(v) for v in second_b_pts[len(second_b_pts) // 2])
+
+    # 2. keep_single_gtv=True, seed_ijk=None -> only largest component remains and ROI/summary sync
+    largest_seg = tmp_path / "largest_seg.nii.gz"
+    rois_dir = tmp_path / "largest_rois"
+    dose_dir = tmp_path / "largest_dose"
+    res_largest = seg.run_tps_mouse_segmentation(
+        ct_path,
+        largest_seg,
+        preset="gtv_small_lesion",
+        keep_single_gtv=True,
+        seed_ijk=None,
+        per_structure_dir=rois_dir,
+        dose_ready_dir=dose_dir,
+        intra_op_threads=2,
+    )
+    l_arr = np.asanyarray(nib.load(str(largest_seg)).dataobj)
+    lbl_l, n_l = cc_label(l_arr == 12, structure=generate_binary_structure(3, 3))
+    assert n_l == 1
+    assert res_largest["gtv_filter_qc"]["applied"] is True
+    assert res_largest["gtv_filter_qc"]["n_components_before"] >= 2
+    assert res_largest["gtv_filter_qc"]["n_components_after"] == 1
+    assert res_largest["gtv_filter_qc"]["dropped_voxels"] > 0
+    assert res_largest["gtv_filter_qc"]["selection_mode"] == "largest"
+    cx_l = float(np.mean(np.where(lbl_l == 1)[0]))
+    assert cx_l > 48.0  # primary +X flank nodule
+    roi12 = np.asanyarray(nib.load(str(rois_dir / "12_subcutaneous_tumor.nii.gz")).dataobj) > 0
+    assert np.array_equal(roi12, l_arr == 12)
+    summary = json.loads((dose_dir / "dose_prep_summary.json").read_text(encoding="utf-8"))
+    assert summary["structure_volumes_mm3"]["subcutaneous_tumor"] == pytest.approx(
+        res_largest["structure_volumes_mm3"]["subcutaneous_tumor"], rel=1e-4
+    )
+
+    # 3. seed_ijk inside secondary (-X) nodule -> keeps ONLY seeded secondary component
+    seeded_seg = tmp_path / "seeded_seg.nii.gz"
+    res_seeded = seg.run_tps_mouse_segmentation(
+        ct_path,
+        seeded_seg,
+        preset="gtv_small_lesion",
+        keep_single_gtv=True,
+        seed_ijk=sec_ijk,
+        intra_op_threads=2,
+    )
+    s_arr = np.asanyarray(nib.load(str(seeded_seg)).dataobj)
+    lbl_s, n_s = cc_label(s_arr == 12, structure=generate_binary_structure(3, 3))
+    assert n_s == 1
+    assert res_seeded["gtv_filter_qc"]["selection_mode"] in {"seed_exact", "seed_3x3x3"}
+    assert int(np.count_nonzero(lbl_s == 1)) == comp_sizes[1][0]
+    assert not np.array_equal(s_arr == 12, l_arr == 12)
+    assert int(s_arr[sec_ijk]) == 12
+
+
+def test_gui_tumor_presets_seed_picker_isocenter_and_state_persistence(tmp_path):
+    """Verify AutoSegmentationPanel presets, seed picker, Isocenter button, open postprocess drawer, and state round-trip."""
+    ct_path = _write_mouse_nifti(
+        tmp_path / "seed_gui_mouse.nii.gz",
+        _build_synthetic_mouse_ct_xyz((96, 96, 96), 0.20),
+        0.20,
+    )
+    app = _app()
+    theme.apply_theme(app)
+    w = MainWindow()
+    w.resize(1380, 880)
+    w.show()
+    _settle(app, 3)
+    try:
+        ct = w.ct_panel
+        seg_panel = w.extension_panels["seg"]
+        assert isinstance(seg_panel, AutoSegmentationPanel)
+
+        ct._load_path(str(ct_path))
+        _settle(app, 3)
+        w.navigate_to("seg")
+        _settle(app, 3)
+
+        # Contour Post-Processing section expanded by default
+        pp_btn = None
+        for btn in seg_panel.findChildren(QToolButton, "sectionHeader"):
+            if "Contour Post-Processing" in btn.text():
+                pp_btn = btn
+                break
+        assert pp_btn is not None and pp_btn.isChecked() is True
+
+        # Default preset & 3-decimal threshold accuracy
+        assert seg_panel.ms_preset_combo.currentText() == "GTV Sensitivity"
+        assert seg_panel.ms_tumor_thresh_spin.value() == pytest.approx(0.010, abs=1e-4)
+        assert seg_panel.ms_min_tumor_spin.value() == pytest.approx(15.0, abs=1e-2)
+        assert seg_panel.ms_single_gtv_cb.isChecked() is True
+
+        seg_panel.ms_preset_combo.setCurrentText("Healthy Screening")
+        assert seg_panel.ms_tumor_thresh_spin.value() == pytest.approx(0.995, abs=1e-4)
+        assert seg_panel.ms_min_tumor_spin.value() == pytest.approx(30.0, abs=1e-2)
+
+        seg_panel.ms_tumor_thresh_spin.setValue(0.420)
+        assert seg_panel.ms_preset_combo.currentText() == "Custom"
+
+        seg_panel.ms_preset_combo.setCurrentText("GTV Sensitivity")
+        assert seg_panel.ms_tumor_thresh_spin.value() == pytest.approx(0.010, abs=1e-4)
+
+        # Isocenter button maps ct.ref_point_world into clamped (iz, iy, ix)
+        ct.ref_point_world = (6.2, 0.0, -2.0)
+        seg_panel.btn_iso_seed.click()
+        _settle(app, 2)
+        assert seg_panel._tumor_seed_zyx is not None
+        iz, iy, ix = seg_panel._tumor_seed_zyx
+        assert (iz, iy, ix) == (38, 48, 79)
+        assert "(79, 48, 38)" in seg_panel.seed_lbl.text()
+
+        # Clear button resets seed
+        seg_panel.btn_clear_seed.click()
+        assert seg_panel._tumor_seed_zyx is None
+        assert "Largest GTV" in seg_panel.seed_lbl.text()
+
+        # Pick Seed toggle + simulated slice click
+        seg_panel.orient_combo.setCurrentIndex(0)  # Axial
+        seg_panel.slice_slider.setValue(38)
+        seg_panel.btn_pick_seed.setChecked(True)
+        seg_panel._on_canvas_click(
+            SimpleNamespace(button=1, inaxes=seg_panel.figure.axes[0], xdata=15.05, ydata=9.65)
+        )
+        assert seg_panel.btn_pick_seed.isChecked() is False
+        assert seg_panel._tumor_seed_zyx == (38, 48, 75)
+
+        # save_state / load_state persistence
+        saved = seg_panel.save_state()
+        assert saved["ms_preset"] == "GTV Sensitivity"
+        assert saved["ms_keep_single_gtv"] is True
+        assert saved["ms_seed_zyx"] == [38, 48, 75]
+
+        seg_panel.btn_clear_seed.click()
+        seg_panel.ms_preset_combo.setCurrentText("GTV Conformal")
+        seg_panel.load_state(saved)
+        assert seg_panel.ms_preset_combo.currentText() == "GTV Sensitivity"
+        assert seg_panel.ms_single_gtv_cb.isChecked() is True
+        assert seg_panel._tumor_seed_zyx == (38, 48, 75)
+    finally:
+        w.ct_panel.cleanup()
+        w.close()
+        _settle(app, 2)
+
+
+@pytest.mark.skipif(not ONEDRIVE_MOUSE_CT.is_file(), reason="OneDrive real mouse scan not available")
+def test_onedrive_real_mouse_kpsarcoma_m4_t01(tmp_path):
+    """Verify MouseSeg GTV Sensitivity + single flank lesion isolation on real OneDrive KP-sarcoma micro-CT."""
+    out_seg = tmp_path / "kpsarcoma_seg.nii.gz"
+    res = seg.run_tps_mouse_segmentation(
+        ONEDRIVE_MOUSE_CT,
+        out_seg,
+        preset="gtv_sensitivity",
+        keep_single_gtv=True,
+        seed_ijk=None,
+        intra_op_threads=4,
+    )
+    assert res["orientation_qc"]["plausible"] is True
+    assert res["orientation_qc"]["warnings"] == []
+    vols = res["structure_volumes_mm3"]
+    assert vols["lung"] > 200.0
+    assert vols["liver"] > 800.0
+    assert vols["bone"] > 500.0
+    assert 150.0 <= vols["subcutaneous_tumor"] <= 230.0
+
+    seg_arr = np.asanyarray(nib.load(str(out_seg)).dataobj)
+    _, n_tum = cc_label(seg_arr == 12, structure=generate_binary_structure(3, 3))
+    assert n_tum == 1

@@ -377,3 +377,48 @@ def test_sync_postprocessed_case_files_preserves_nifti_headers_and_updates_dose_
     assert np.all(kv_mat[seg_xyz == 2] == 1)   # lung_air
     assert np.all(kv_mat[seg_xyz == 10] == 3)  # bone
     assert np.all(kv_mat[seg_xyz == 12] == 2)  # soft_tissue tumor enclosed in body
+
+
+def test_brain_protected_and_dynamic_organ_order() -> None:
+    sp = (0.20, 0.20, 0.20)
+    vol = np.zeros((48, 48, 48), dtype=np.uint8)
+    zz, yy, xx = np.ogrid[:48, :48, :48]
+
+    # Map class 11 -> "brain" (with a 1-voxel pinhole) adjacent to class 12 -> "subcutaneous_tumor",
+    # and remap class 1 -> "thigh_muscle" (non-protected) and class 4 -> "trachea" (hollow).
+    brain = (((zz - 24) / 7.0) ** 2 + ((yy - 24) / 7.0) ** 2 + ((xx - 20) / 7.0) ** 2) <= 1.0
+    tumor = (((zz - 24) / 7.0) ** 2 + ((yy - 24) / 7.0) ** 2 + ((xx - 28) / 7.0) ** 2) <= 1.0
+    muscle = (((zz - 24) / 5.0) ** 2 + ((yy - 24) / 5.0) ** 2 + ((xx - 34) / 5.0) ** 2) <= 1.0
+    r_trach = np.sqrt((yy - 10) ** 2 + (xx - 24) ** 2)
+    trach_wall = (zz >= 12) & (zz <= 36) & (r_trach >= 2.5) & (r_trach <= 4.5)
+
+    vol[muscle] = 1
+    vol[tumor] = 12
+    vol[brain] = 11
+    vol[24, 24, 20] = 0  # 1-voxel pinhole inside brain should fill
+    vol[trach_wall] = 4
+
+    custom_labels = {
+        1: {"name": "thigh_muscle"},
+        4: {"name": "trachea"},
+        11: {"name": "brain"},
+        12: {"name": "subcutaneous_tumor"},
+    }
+    raw_brain_mask = vol == 11
+    out, rep = postprocess_label_volume(
+        vol,
+        sp,
+        labels=custom_labels,
+        config=ContourPostprocessConfig(mode="calibrated", sigma_mm=0.30, conflict_policy="protect_internal_oars"),
+        body_label_id=None,
+    )
+
+    assert rep["per_structure"]["brain"]["eff_sigma_mm"] == pytest.approx(0.30)
+    assert rep["per_structure"]["trachea"]["eff_sigma_mm"] == pytest.approx(0.15)
+    assert abs(rep["per_structure"]["brain"]["volume_drift_pct"]) < 1.5
+    assert int(out[24, 24, 20]) == 11
+    # Tumor (12) must not invade class 11 ("brain") or class 4 ("trachea")
+    assert int(np.count_nonzero((out == 12) & raw_brain_mask)) == 0
+    assert int(np.count_nonzero((out == 12) & (out == 11))) == 0
+    # Trachea lumen at class 4 stays open
+    assert int(np.count_nonzero(out[16:32, 9:12, 23:26] == 4)) == 0
