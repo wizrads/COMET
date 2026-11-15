@@ -242,6 +242,8 @@ def save_study(title: str, app, out_path: str | Path | None = None) -> Path:
                 "aperture_sent": ap_sent,
                 "aperture_file": ap_file,
                 "last_dose_output": getattr(mc, "last_dose_output", None),
+                "kv_dose_prep_dir": getattr(mc, "kv_dose_prep_dir", "") or "",
+                "use_kv_dose_prep": bool(getattr(mc, "use_kv_dose_prep", False)),
             }
 
             if ap_file and Path(ap_file).is_file():
@@ -467,6 +469,7 @@ def _reset_session_before_load(app, has_valid_ct: bool) -> None:
     if hasattr(ct, "_profile_windows"):
         ct._profile_windows = []
 
+    app._kv_dose_prep = None
     mc = getattr(app, "mc_panel", None)
     if mc is not None:
         prev_proc = getattr(mc, "preview_process", None)
@@ -603,6 +606,11 @@ def _reset_session_before_load(app, has_valid_ct: bool) -> None:
                 mc._pos_form_widget.setEnabled(False)
             if hasattr(mc, "_result_bar"):
                 mc._result_bar.setVisible(False)
+            if hasattr(mc, "clear_kv_dose_prep"):
+                mc.clear_kv_dose_prep(save=False)
+            else:
+                mc.kv_dose_prep_dir = ""
+                mc.use_kv_dose_prep = False
         except Exception as exc:
             log.debug("Study: MC reset error: %s", exc)
 
@@ -1131,6 +1139,20 @@ def _apply_mc_state(mc, d: dict, study_path: Path | None = None) -> None:
         last_dose = d.get("last_dose_output")
         if last_dose and Path(str(last_dose)).is_file() and hasattr(mc, "_update_last_dose_banner"):
             mc._update_last_dose_banner(str(last_dose))
+
+        kv_dir = str(d.get("kv_dose_prep_dir") or "").strip()
+        use_kv = bool(d.get("use_kv_dose_prep", False))
+        if kv_dir and Path(kv_dir).is_dir() and (Path(kv_dir) / "ct_hu_body_masked.nii.gz").is_file():
+            if hasattr(mc, "set_kv_dose_prep"):
+                mc.set_kv_dose_prep(kv_dir, enable=use_kv, save=False)
+            else:
+                mc.kv_dose_prep_dir = kv_dir
+                mc.use_kv_dose_prep = use_kv
+        elif hasattr(mc, "clear_kv_dose_prep"):
+            mc.clear_kv_dose_prep(save=False)
+        else:
+            mc.kv_dose_prep_dir = ""
+            mc.use_kv_dose_prep = False
 
         if hasattr(mc, "_update_labels"):
             mc._update_labels()

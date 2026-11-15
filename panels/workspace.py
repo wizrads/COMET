@@ -9,6 +9,8 @@ and DVH views without touching internal VTK or Qt widget attributes.
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -25,6 +27,7 @@ class WorkspaceAPI:
     def __init__(self, app: Any) -> None:
         self._app = app
         self._mask_cache: dict[str, tuple[tuple, np.ndarray, float]] = {}
+        self._local_kv_dose_prep: dict[str, Any] | None = None
 
     @property
     def _ct(self):
@@ -86,6 +89,116 @@ class WorkspaceAPI:
         spacing_mm = tuple(float(s) for s in img.GetSpacing())
         origin_mm = tuple(float(o) for o in img.GetOrigin())
         return hu_zyx, spacing_mm, origin_mm
+
+    def ct_source_info(self) -> dict[str, Any]:
+        """Inspect CT source file metadata and whether a NIfTI CT is unmodified in TPS."""
+        ct = self._ct
+        if ct is None or getattr(ct, "image", None) is None:
+            return {
+                "ct_path": None,
+                "is_nifti": False,
+                "fgn": None,
+                "nifti_unmodified": False,
+                "qfac": 1.0,
+            }
+        ct_path = getattr(ct, "ct_path", None)
+        ct_path_str = str(ct_path) if ct_path else None
+        is_nifti = bool(
+            ct_path_str
+            and ct_path_str.lower().endswith((".nii", ".nii.gz"))
+            and getattr(ct, "dicom_series_path", None) is None
+        )
+        f_vec = tuple(float(v) for v in getattr(ct, "F", (1.0, 0.0, 0.0)))
+        g_vec = tuple(float(v) for v in getattr(ct, "G", (0.0, 1.0, 0.0)))
+        n_vec = tuple(float(v) for v in getattr(ct, "N", (0.0, 0.0, 1.0)))
+        fgn = (f_vec, g_vec, n_vec)
+
+        qfac_raw = getattr(ct, "_nifti_qfac", None)
+        if qfac_raw is None:
+            reader = getattr(ct, "reader", None)
+            qfac = float(reader.GetQFac()) if (reader is not None and hasattr(reader, "GetQFac")) else 1.0
+        else:
+            qfac = float(qfac_raw)
+
+        init_fgn = getattr(ct, "_initial_fgn", None)
+        fgn_matches = False
+        if init_fgn is not None and len(init_fgn) == 3:
+            fgn_matches = all(
+                len(cur) == 3 and len(orig) == 3 and all(abs(float(a) - float(b)) < 1e-6 for a, b in zip(cur, orig))
+                for cur, orig in zip(fgn, init_fgn)
+            )
+        nifti_unmodified = bool(is_nifti and ct_path_str and Path(ct_path_str).is_file() and fgn_matches)
+        return {
+            "ct_path": ct_path_str,
+            "is_nifti": is_nifti,
+            "fgn": fgn,
+            "nifti_unmodified": nifti_unmodified,
+            "qfac": qfac,
+        }
+
+    @property
+    def kv_dose_prep(self) -> dict[str, Any] | None:
+        """Active kV Monte Carlo dose-preparation bundle, or ``None``."""
+        raw = (
+            getattr(self._app, "_kv_dose_prep", None)
+            if self._app is not None
+            else self._local_kv_dose_prep
+        )
+        return dict(raw) if isinstance(raw, dict) else None
+
+    def set_kv_dose_prep(
+        self,
+        dose_ready_dir: str | Path,
+        summary: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Register a kV Monte Carlo dose-preparation directory and optional summary."""
+        ddir = Path(dose_ready_dir)
+        summary_path = ddir / "dose_prep_summary.json"
+        resolved_summary: dict[str, Any] | None = dict(summary) if isinstance(summary, dict) else None
+        if resolved_summary is None and summary_path.is_file():
+            try:
+                loaded = json.loads(summary_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    resolved_summary = loaded
+            except Exception:
+                resolved_summary = None
+
+        payload: dict[str, Any] = {
+            "dose_ready_dir": str(ddir),
+            "body_mask_path": str(ddir / "body_mask.nii.gz"),
+            "ct_hu_body_masked_path": str(ddir / "ct_hu_body_masked.nii.gz"),
+            "kv_material_map_path": str(ddir / "kv_material_map.nii.gz"),
+            "mass_density_path": str(ddir / "mass_density_g_cm3.nii.gz"),
+            "summary_path": str(summary_path),
+            "summary": resolved_summary,
+        }
+        if self._app is not None:
+            self._app._kv_dose_prep = payload
+        self._local_kv_dose_prep = payload
+        return dict(payload)
+
+    def clear_kv_dose_prep(self) -> None:
+        """Clear the active kV Monte Carlo dose-preparation state."""
+        if self._app is not None:
+            self._app._kv_dose_prep = None
+        self._local_kv_dose_prep = None
+
+    def send_kv_prep_to_mc(
+        self,
+        dose_ready_dir: str | Path,
+        summary: dict[str, Any] | None = None,
+        enable: bool = True,
+    ) -> dict[str, Any]:
+        """Register kV dose prep and hand it off to ``MonteCarloPanel`` if present."""
+        payload = self.set_kv_dose_prep(dose_ready_dir, summary=summary)
+        mc_panel = getattr(self._app, "mc_panel", None) if self._app is not None else None
+        if mc_panel is not None and hasattr(mc_panel, "set_kv_dose_prep"):
+            mc_panel.set_kv_dose_prep(
+                payload["dose_ready_dir"],
+                summary=payload.get("summary"),
+                enable=bool(enable),
+            )
+        return payload
 
     def dose_array(self) -> np.ndarray | None:
         """Return the ``(Z, Y, X)`` dose array in Gy scaled by active normalization."""

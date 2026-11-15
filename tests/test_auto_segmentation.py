@@ -374,6 +374,7 @@ def test_gui_panel_import_to_ct_dvh_export_session_and_zero_orphan_vtk_actors(tm
         _settle(app, 3)
 
         # Run built-in segmentation and verify editable table + PTV selector + instant postprocessing
+        seg_panel.backend_combo.setCurrentText("Built-in: Mouse Body, Lungs & Bone")
         seg_panel.threads_spin.setValue(2)
         masks = seg_panel.run_segmentation_sync()
         assert {"Mouse_Body", "Lungs", "Skeleton"} <= set(masks.keys())

@@ -13,3 +13,5 @@ tests/*
 # Runs headless (no Qt): python tests/test_rtstruct_orientation.py
 !tests/test_rtstruct_orientation.py
 !tests/test_dose_coverage.py
+!tests/test_mouseseg_integration.py
+!tests/test_contour_postprocess.py

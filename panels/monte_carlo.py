@@ -279,6 +279,8 @@ class MonteCarloPanel(BasePanel):
             "trans_x": 0.0,
             "trans_y": 0.0,
             "trans_z": 0.0,
+            "kv_dose_prep_dir": "",
+            "use_kv_dose_prep": False,
         }
         self._load_cfg()
 
@@ -320,6 +322,22 @@ class MonteCarloPanel(BasePanel):
 
         self._trans_x = float(self._cfg.get("trans_x", 0.0))
         self._trans_y = float(self._cfg.get("trans_y", 0.0))
+        raw_kv_dir = str(self._cfg.get("kv_dose_prep_dir", "") or "")
+        if (
+            raw_kv_dir
+            and os.path.isdir(raw_kv_dir)
+            and os.path.isfile(os.path.join(raw_kv_dir, "ct_hu_body_masked.nii.gz"))
+        ):
+            self.kv_dose_prep_dir: str = raw_kv_dir
+            self.use_kv_dose_prep: bool = bool(self._cfg.get("use_kv_dose_prep", False))
+        else:
+            self.kv_dose_prep_dir = ""
+            self.use_kv_dose_prep = False
+            self._cfg["kv_dose_prep_dir"] = ""
+            self._cfg["use_kv_dose_prep"] = False
+        self.kv_dose_prep_summary: dict | None = (
+            self._load_kv_summary(self.kv_dose_prep_dir) if self.kv_dose_prep_dir else None
+        )
         self._phsp_temp_run_file = None
         self._qt_preview_file = None
         self._run_dir: str | None = None
@@ -801,6 +819,35 @@ class MonteCarloPanel(BasePanel):
         self._lbl_pos_state.setVisible(False)
         s4.addWidget(self._lbl_pos_state)
 
+        self._cb_kv_prep = QCheckBox("Use cradle-stripped kV CT")
+        self._cb_kv_prep.setToolTip(
+            "Use body-masked kV CT (-1000 HU exterior) and 4-material kV photoelectric parameters."
+        )
+        self._cb_kv_prep.setChecked(self.use_kv_dose_prep)
+        self._cb_kv_prep.setEnabled(bool(self.kv_dose_prep_dir))
+        self._cb_kv_prep.toggled.connect(self._on_kv_prep_toggled)
+        s4.addWidget(self._cb_kv_prep)
+
+        kv_row = QHBoxLayout()
+        kv_row.setContentsMargins(0, 0, 0, 0)
+        kv_row.setSpacing(6)
+        self._btn_load_kv_prep = QPushButton("Load kV Prep…")
+        self._btn_load_kv_prep.setToolTip(
+            "Select a dose_inputs folder containing ct_hu_body_masked.nii.gz and dose_prep_summary.json."
+        )
+        self._btn_load_kv_prep.clicked.connect(self._on_load_kv_prep)
+        self._btn_clear_kv_prep = QPushButton("Clear")
+        self._btn_clear_kv_prep.setMaximumWidth(64)
+        self._btn_clear_kv_prep.setToolTip("Clear kV dose preparation state.")
+        self._btn_clear_kv_prep.clicked.connect(lambda: self.clear_kv_dose_prep())
+        kv_row.addWidget(self._btn_load_kv_prep, 1)
+        kv_row.addWidget(self._btn_clear_kv_prep)
+        s4.addLayout(kv_row)
+
+        self._lbl_kv_prep = _muted("None")
+        s4.addWidget(self._lbl_kv_prep)
+        self._update_kv_prep_ui()
+
         # 5. Geometry Preview
         _, s5 = self._collapsible_section("Geometry Preview", sb, expanded=True)
         self._btn_preview = QPushButton("Preview Geometry (Qt)")
@@ -1227,6 +1274,7 @@ class MonteCarloPanel(BasePanel):
         # 3. CT Volume
         ct = getattr(self.app, "ct_panel", None)
         ct_img = getattr(ct, "image", None) if ct is not None else None
+        has_kv = self._has_active_kv_prep()
         if ct_img is not None:
             dims = ct_img.GetDimensions()
             dim_str = f"{dims[0]}×{dims[1]}×{dims[2]}"
@@ -1238,7 +1286,12 @@ class MonteCarloPanel(BasePanel):
             src_dicom = getattr(ct, "dicom_series_path", None)
             has_dicom = bool(src_dicom and os.path.isdir(src_dicom))
             _set_label_state(self._pf_ct, "statusReady")
-            if is_identity and has_dicom:
+            if has_kv:
+                self._pf_ct.set_full_text(
+                    f"✓ {dim_str} (kV cradle-stripped)",
+                    tooltip=f"kV dose prep: {self.kv_dose_prep_dir}\nExterior & stripped cradle set to -1000 HU.",
+                )
+            elif is_identity and has_dicom:
                 self._pf_ct.set_full_text(
                     f"✓ {Path(src_dicom).name} ({dim_str})",
                     tooltip=f"DICOM CT: {src_dicom}\nGrid: {dim_str} (canonical LPS)",
@@ -1253,6 +1306,12 @@ class MonteCarloPanel(BasePanel):
                     f"✓ {dim_str} (NIfTI, DICOM export)",
                     tooltip=f"NIfTI CT ({dim_str}) — exported as canonical LPS DICOM into {self.output_dir}",
                 )
+        elif has_kv:
+            _set_label_state(self._pf_ct, "statusReady")
+            self._pf_ct.set_full_text(
+                f"✓ {Path(self.kv_dose_prep_dir).name} (kV cradle-stripped)",
+                tooltip=f"kV dose prep: {self.kv_dose_prep_dir}",
+            )
         else:
             _set_label_state(self._pf_ct, "statusEmpty")
             self._pf_ct.set_full_text(
@@ -1850,6 +1909,149 @@ class MonteCarloPanel(BasePanel):
         self._lbl_pos_state.setVisible(False)
         self._refresh_run_state()
 
+    # ── Preclinical kV Dose Preparation state ────────────────────────────
+
+    @staticmethod
+    def _load_kv_summary(dose_ready_dir: str) -> dict | None:
+        if not dose_ready_dir:
+            return None
+        summary_path = Path(dose_ready_dir) / "dose_prep_summary.json"
+        if not summary_path.is_file():
+            return None
+        try:
+            loaded = json.loads(summary_path.read_text(encoding="utf-8"))
+            return loaded if isinstance(loaded, dict) else None
+        except Exception:
+            return None
+
+    def _has_active_kv_prep(self) -> bool:
+        return bool(
+            getattr(self, "use_kv_dose_prep", False)
+            and getattr(self, "kv_dose_prep_dir", "")
+            and os.path.isfile(
+                os.path.join(self.kv_dose_prep_dir, "ct_hu_body_masked.nii.gz")
+            )
+        )
+
+    def _update_kv_prep_ui(self) -> None:
+        has_dir = bool(
+            self.kv_dose_prep_dir
+            and os.path.isfile(
+                os.path.join(self.kv_dose_prep_dir, "ct_hu_body_masked.nii.gz")
+            )
+        )
+        if hasattr(self, "_cb_kv_prep"):
+            self._cb_kv_prep.blockSignals(True)
+            self._cb_kv_prep.setEnabled(has_dir)
+            self._cb_kv_prep.setChecked(bool(has_dir and self.use_kv_dose_prep))
+            self._cb_kv_prep.blockSignals(False)
+        if hasattr(self, "_btn_clear_kv_prep"):
+            self._btn_clear_kv_prep.setEnabled(has_dir)
+        if hasattr(self, "_lbl_kv_prep"):
+            if has_dir:
+                folder = Path(self.kv_dose_prep_dir).name or self.kv_dose_prep_dir
+                self._lbl_kv_prep.setText(
+                    f"{folder} · 4 kV materials · -1000 HU exterior"
+                )
+                self._lbl_kv_prep.setToolTip(self.kv_dose_prep_dir)
+            else:
+                self._lbl_kv_prep.setText("None")
+                self._lbl_kv_prep.setToolTip("")
+
+    def set_kv_dose_prep(
+        self,
+        dose_ready_dir: str,
+        summary: dict | None = None,
+        enable: bool = True,
+        save: bool = True,
+    ) -> bool:
+        """Register a kV dose_inputs folder for cradle-stripped Monte Carlo."""
+        if not dose_ready_dir:
+            self.clear_kv_dose_prep(save=save)
+            return False
+        ddir = os.path.abspath(os.path.expanduser(str(dose_ready_dir)))
+        masked_ct = os.path.join(ddir, "ct_hu_body_masked.nii.gz")
+        if not (os.path.isdir(ddir) and os.path.isfile(masked_ct)):
+            return False
+        resolved_summary = (
+            dict(summary) if isinstance(summary, dict) else self._load_kv_summary(ddir)
+        )
+        self.kv_dose_prep_dir = ddir
+        self.kv_dose_prep_summary = resolved_summary
+        self.use_kv_dose_prep = bool(enable)
+        self._cfg["kv_dose_prep_dir"] = self.kv_dose_prep_dir
+        self._cfg["use_kv_dose_prep"] = self.use_kv_dose_prep
+        if save:
+            self._save_cfg()
+        if self.app is not None:
+            from panels.workspace import WorkspaceAPI
+
+            WorkspaceAPI(self.app).set_kv_dose_prep(ddir, summary=resolved_summary)
+        self._update_kv_prep_ui()
+        self._refresh_run_state()
+        return True
+
+    def clear_kv_dose_prep(self, save: bool = True) -> None:
+        """Clear kV Monte Carlo dose preparation directory and flags."""
+        self.kv_dose_prep_dir = ""
+        self.kv_dose_prep_summary = None
+        self.use_kv_dose_prep = False
+        self._cfg["kv_dose_prep_dir"] = ""
+        self._cfg["use_kv_dose_prep"] = False
+        if save:
+            self._save_cfg()
+        if self.app is not None:
+            from panels.workspace import WorkspaceAPI
+
+            WorkspaceAPI(self.app).clear_kv_dose_prep()
+        self._update_kv_prep_ui()
+        self._refresh_run_state()
+
+    def _on_load_kv_prep(self) -> None:
+        start = (
+            self.kv_dose_prep_dir
+            if self.kv_dose_prep_dir and os.path.isdir(self.kv_dose_prep_dir)
+            else self._default_data_start_dir()
+        )
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            "Select kV Dose Prep Folder",
+            start,
+        )
+        if not folder:
+            return
+        if not self.set_kv_dose_prep(folder, enable=True, save=True):
+            QMessageBox.warning(
+                self,
+                "Invalid kV Dose Prep Folder",
+                "Selected folder must contain ct_hu_body_masked.nii.gz.",
+            )
+            return
+        self._show_status(f"Loaded kV dose prep: {Path(folder).name}")
+
+    def _on_kv_prep_toggled(self, checked: bool) -> None:
+        self.use_kv_dose_prep = bool(checked and self.kv_dose_prep_dir)
+        self._cfg["use_kv_dose_prep"] = self.use_kv_dose_prep
+        self._save_cfg()
+        self._update_kv_prep_ui()
+        self._refresh_run_state()
+
+    def _kv_dose_prep_record(self) -> dict:
+        ddir = self.kv_dose_prep_dir or ""
+        masked = os.path.join(ddir, "ct_hu_body_masked.nii.gz") if ddir else ""
+        mat_map = os.path.join(ddir, "kv_material_map.nii.gz") if ddir else ""
+        rho_map = os.path.join(ddir, "mass_density_g_cm3.nii.gz") if ddir else ""
+        has_masked = bool(masked and os.path.isfile(masked))
+        summary = (self._load_kv_summary(ddir) if ddir else None) or self.kv_dose_prep_summary
+        return {
+            "enabled": bool(self.use_kv_dose_prep and has_masked),
+            "dose_ready_dir": ddir or None,
+            "ct_hu_body_masked": masked if has_masked else None,
+            "kv_material_map": mat_map if (mat_map and os.path.isfile(mat_map)) else None,
+            "mass_density_g_cm3": rho_map if (rho_map and os.path.isfile(rho_map)) else None,
+            "dose_prep_summary": summary,
+        }
+
     def _refresh_run_state(self):
         if not hasattr(self, "_btn_run"):
             return
@@ -2209,11 +2411,185 @@ class MonteCarloPanel(BasePanel):
             self._console_sig.emit(f"  [Output] tagged {ts}\n")
         return content
 
+    @staticmethod
+    def _write_kv_microct_hu_materials(
+        out_path: Path,
+        summary: dict | None,
+        mat_arr: np.ndarray | None,
+        rho_arr: np.ndarray | None,
+    ) -> None:
+        """Write TOPAS HU-to-material and mass-density calibration for 40-225 kVp micro-CT."""
+        dc = summary.get("density_conversion", {}) if isinstance(summary, dict) else {}
+        knots_hu = [float(v) for v in dc.get("knots_hu", [-1000.0, -98.0, 0.0, 100.0, 2500.0, 3300.0])]
+        knots_rho = [
+            float(np.clip(float(v), 0.0012, 2.20))
+            for v in dc.get("knots_g_cm3", [0.0012, 0.93, 1.0, 1.06, 1.92, 2.2])
+        ]
+        if len(knots_hu) != len(knots_rho) or len(knots_hu) < 2:
+            knots_hu = [-1000.0, -98.0, 0.0, 100.0, 2500.0, 3300.0]
+            knots_rho = [0.0012, 0.93, 1.0, 1.06, 1.92, 2.2]
+
+        rho_min = float(np.min(rho_arr)) if rho_arr is not None and rho_arr.size else min(knots_rho)
+        rho_max = float(np.max(rho_arr)) if rho_arr is not None and rho_arr.size else max(knots_rho)
+        rho_min = float(np.clip(rho_min, 0.0012, 2.20))
+        rho_max = float(np.clip(rho_max, 0.0012, 2.20))
+
+        hu_bounds = [int(round(v)) for v in knots_hu] + [int(round(knots_hu[-1])) + 1]
+        n_dens_sec = len(hu_bounds) - 1
+        offsets: list[str] = []
+        factors: list[str] = []
+        f_offsets: list[str] = []
+        for idx in range(n_dens_sec - 1):
+            dh = max(float(hu_bounds[idx + 1] - hu_bounds[idx]), 1.0)
+            slope = (knots_rho[idx + 1] - knots_rho[idx]) / dh
+            offsets.append(f"{knots_rho[idx]:.6f}")
+            factors.append(f"{slope:.9f}")
+            f_offsets.append(f"{-hu_bounds[idx]:.1f}")
+        offsets.append(f"{knots_rho[-1]:.6f}")
+        factors.append("0.0")
+        f_offsets.append("0.0")
+
+        n_corr = max(1, hu_bounds[-1] - hu_bounds[0])
+        lines = [
+            "# Preclinical kV (40-225 kVp) micro-CT HU-to-material and mass-density parameters",
+            "# Generated by FLASH TPS Monte Carlo kV dose preparation",
+            f"# Mass density range: [{rho_min:.4f}, {rho_max:.4f}] g/cm^3 (bounded within [0.0012, 2.20] g/cm^3)",
+            "# Photoelectric kV material bins: 0=Air, 1=Lung, 2=G4_TISSUE_SOFT_ICRP, 3=G4_BONE_COMPACT_ICRU",
+            "",
+            's:Ge/Patient/ImagingToMaterialConverter = "Schneider"',
+            "",
+            f"dv:Ge/Patient/DensityCorrection = {n_corr} " + " ".join(["1.0"] * n_corr),
+            "",
+            f"iv:Ge/Patient/SchneiderHounsfieldUnitSections = {len(hu_bounds)} " + " ".join(str(v) for v in hu_bounds),
+            f"uv:Ge/Patient/SchneiderDensityOffset = {n_dens_sec} " + " ".join(offsets),
+            f"uv:Ge/Patient/SchneiderDensityFactor = {n_dens_sec} " + " ".join(factors),
+            f"uv:Ge/Patient/SchneiderDensityFactorOffset = {n_dens_sec} " + " ".join(f_offsets),
+            "",
+            'sv:Ge/Patient/SchneiderElements = 13 "Hydrogen" "Carbon" "Nitrogen" "Oxygen" "Magnesium" "Phosphorus" "Sulfur" "Chlorine" "Argon" "Calcium" "Sodium" "Potassium" "Titanium"',
+            "iv:Ge/Patient/SchneiderHUToMaterialSections = 6 -1000 -750 -150 250 3300 3301",
+            "# 0=Air (HU [-1000, -750))",
+            "uv:Ge/Patient/SchneiderMaterialsWeight1 = 13 0.0      0.0      0.755    0.232    0.0      0.0      0.0      0.0      0.013    0.0      0.0      0.0      0.0",
+            "# 1=Lung (HU [-750, -150))",
+            "uv:Ge/Patient/SchneiderMaterialsWeight2 = 13 0.103    0.105    0.031    0.749    0.0      0.002    0.003    0.003    0.0      0.0      0.002    0.002    0.0",
+            "# 2=G4_TISSUE_SOFT_ICRP (HU [-150, 250))",
+            "uv:Ge/Patient/SchneiderMaterialsWeight3 = 13 0.104472 0.23219  0.02488  0.630238 0.00013  0.00133  0.00199  0.00134  0.0      0.00023  0.00113  0.00199  0.0",
+            "# 3=G4_BONE_COMPACT_ICRU (HU [250, 3300])",
+            "uv:Ge/Patient/SchneiderMaterialsWeight4 = 13 0.064    0.278    0.027    0.410    0.002    0.070    0.002    0.0      0.0      0.147    0.0      0.0      0.0",
+            "# High-HU bone clamp (HU > 3300)",
+            "uv:Ge/Patient/SchneiderMaterialsWeight5 = 13 0.064    0.278    0.027    0.410    0.002    0.070    0.002    0.0      0.0      0.147    0.0      0.0      0.0",
+        ]
+        if mat_arr is not None and mat_arr.size:
+            counts = [int(np.count_nonzero(mat_arr == idx)) for idx in range(4)]
+            lines.append(
+                f"# Bin voxel counts from kv_material_map.nii.gz: 0_Air={counts[0]} 1_Lung={counts[1]} 2_SoftTissue={counts[2]} 3_Bone={counts[3]}"
+            )
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def _export_kv_masked_dicom(self, ct, out_dir: str, dicom_dir: str, log) -> None:
+        import nibabel as nib
+        import utils
+
+        masked_path = os.path.join(self.kv_dose_prep_dir, "ct_hu_body_masked.nii.gz")
+        mat_path = os.path.join(self.kv_dose_prep_dir, "kv_material_map.nii.gz")
+        rho_path = os.path.join(self.kv_dose_prep_dir, "mass_density_g_cm3.nii.gz")
+
+        masked_nii = nib.load(masked_path)
+        repaired_affine, _ = utils.repair_nifti_unit_sform_if_needed(masked_nii)
+        masked_ijk = np.nan_to_num(
+            np.asarray(masked_nii.dataobj, dtype=np.float32), nan=-1000.0
+        )
+        qfac_masked = -1.0 if float(masked_nii.header["pixdim"][0]) < 0.0 else 1.0
+
+        mat_arr = (
+            np.asarray(nib.load(mat_path).dataobj, dtype=np.uint8)
+            if os.path.isfile(mat_path)
+            else None
+        )
+        rho_arr = (
+            np.clip(
+                np.nan_to_num(
+                    np.asarray(nib.load(rho_path).dataobj, dtype=np.float32), nan=0.0012
+                ),
+                0.0012,
+                2.20,
+            )
+            if os.path.isfile(rho_path)
+            else None
+        )
+
+        src_dicom_dir = getattr(ct, "dicom_series_path", None) if ct is not None else None
+        has_source_dicom = bool(src_dicom_dir and os.path.isdir(src_dicom_dir))
+        ct_img = getattr(ct, "image", None) if ct is not None else None
+
+        if (
+            ct_img is not None
+            and masked_ijk.shape == tuple(int(d) for d in ct_img.GetDimensions())
+            and not (float(getattr(ct, "_nifti_qfac", 1.0)) < 0.0 and qfac_masked > 0.0)
+        ):
+            ct_qfac = float(getattr(ct, "_nifti_qfac", 1.0))
+            vol_ijk = (
+                masked_ijk[:, :, ::-1]
+                if (ct_qfac < 0.0 and qfac_masked < 0.0)
+                else masked_ijk
+            )
+            arr_zyx = np.ascontiguousarray(
+                np.round(np.transpose(vol_ijk, (2, 1, 0))).astype(np.int16)
+            )
+            sp = tuple(float(s) for s in ct_img.GetSpacing())
+            org = tuple(float(o) for o in ct_img.GetOrigin())
+            F, G, N = ct.F, ct.G, ct.N
+        else:
+            sp, org, F, G, N = utils.nifti_ras_affine_to_lps_geometry(repaired_affine)
+            arr_zyx = np.ascontiguousarray(
+                np.round(np.transpose(masked_ijk, (2, 1, 0))).astype(np.int16)
+            )
+
+        vtk_img = utils.arrays_to_vtk_image(arr_zyx, sp, org)
+        log(f"  [CT/kV] exporting cradle-stripped LPS DICOM to {dicom_dir}/\n")
+        utils.save_dicom(
+            vtk_img,
+            F,
+            G,
+            N,
+            dicom_dir,
+            getattr(ct, "reader", None) if ct is not None else None,
+            dicom_series_path=src_dicom_dir if has_source_dicom else None,
+        )
+
+        mat_file = Path(out_dir or os.getcwd()) / "kv_microct_hu_materials.txt"
+        summary = self._load_kv_summary(self.kv_dose_prep_dir) or self.kv_dose_prep_summary
+        self._write_kv_microct_hu_materials(
+            mat_file, summary, mat_arr, rho_arr
+        )
+        log(f"  [CT/kV] wrote {mat_file.name}\n")
+
     def _apply_dicom_directory(
         self, content: str, out_dir: str, dry_run: bool = False
     ) -> str | None:
         log = (lambda _msg: None) if dry_run else self._console_sig.emit
         ct = getattr(self.app, "ct_panel", None)
+        if self._has_active_kv_prep():
+            dicom_dir = os.path.join(out_dir or os.getcwd(), "dicom_kv_body_masked")
+            if not dry_run:
+                try:
+                    Path(dicom_dir).parent.mkdir(parents=True, exist_ok=True)
+                    self._export_kv_masked_dicom(ct, out_dir, dicom_dir, log)
+                except Exception as exc:
+                    QMessageBox.critical(
+                        self,
+                        "Export Failed",
+                        f"Could not write kV body-masked DICOM series:\n{exc}",
+                    )
+                    return None
+            if "# KV_MATERIAL_INCLUDE_PLACEHOLDER" in content:
+                content = content.replace(
+                    "# KV_MATERIAL_INCLUDE_PLACEHOLDER",
+                    "includeFile = kv_microct_hu_materials.txt",
+                )
+            rel = os.path.abspath(dicom_dir).replace("\\", "/")
+            return _set_topas(content, "s:Ge/Patient/DicomDirectory", f'"{rel}"')
+
         if ct is None or getattr(ct, "image", None) is None:
             log("  [CT] no CT loaded — keeping template DicomDirectory\n")
             return content
@@ -2923,6 +3299,7 @@ class MonteCarloPanel(BasePanel):
                 aperture_file=self.aperture_file or None,
                 app=self.app,
             )
+            built["kv_dose_prep"] = self._kv_dose_prep_record()
             self.last_records = built
             return built
         return None
@@ -3012,6 +3389,7 @@ class MonteCarloPanel(BasePanel):
                     aperture_file=self.aperture_file or None,
                     app=self.app,
                 )
+                records["kv_dose_prep"] = self._kv_dose_prep_record()
                 self.last_records = records
 
         if records is None:
@@ -3236,6 +3614,7 @@ class MonteCarloPanel(BasePanel):
                 rate_hps=self._last_rate_hps,
                 app=self.app,
             )
+            records["kv_dose_prep"] = self._kv_dose_prep_record()
             rec_path = save_mc_records(records, dose_path)
             self.last_records = records
             self.last_records_output = rec_path

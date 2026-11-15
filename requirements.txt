@@ -27,3 +27,8 @@ pyyaml>=6.0
 scipy>=1.10            # convex hull
 rdp>=0.8               # Ramer–Douglas–Peucker simplification
 simplification>=0.7    # Visvalingam–Whyatt simplification
+
+# MouseSeg-CPU pure-CPU 12-class mouse micro-CT segmentation & kV dose prep
+nibabel>=5.0
+onnxruntime>=1.17
+psutil>=5.9

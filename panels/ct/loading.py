@@ -337,15 +337,33 @@ class LoadingMixin:
             if (raw is None or raw.GetPointData().GetScalars() is None
                     or min(raw.GetDimensions()) <= 0):
                 raise ValueError(f"Could not read NIfTI volume: {path}")
-            image = vtk.vtkImageData()
-            image.DeepCopy(raw)
-            F, G, N = utils.extract_orientation(reader)
+            repaired_affine, was_repaired = utils.repair_nifti_unit_sform_if_needed(path)
+            if was_repaired:
+                spacing_lps, origin_lps, F, G, N = utils.nifti_ras_affine_to_lps_geometry(
+                    repaired_affine,
+                    dims_xyz=raw.GetDimensions(),
+                    qfac=float(reader.GetQFac()),
+                )
+                image = vtk.vtkImageData()
+                image.DeepCopy(raw)
+                image.SetSpacing(spacing_lps)
+                image.SetOrigin(origin_lps)
+            else:
+                F, G, N = utils.extract_orientation(reader)
+                image = vtk.vtkImageData()
+                image.DeepCopy(raw)
         else:
             QMessageBox.critical(self, "Error", f"Unsupported: {path}")
             return
 
         with self._batch_render():
             self._clear_rt_overlays()
+            if not getattr(self, "_restoring", False) and self.app is not None:
+                from panels.workspace import WorkspaceAPI
+                WorkspaceAPI(self.app).clear_kv_dose_prep()
+                mc = getattr(self.app, "mc_panel", None)
+                if mc is not None and hasattr(mc, "clear_kv_dose_prep"):
+                    mc.clear_kv_dose_prep()
             if hasattr(self, "_detach_slice_planes"):
                 self._detach_slice_planes()
             else:
@@ -360,6 +378,12 @@ class LoadingMixin:
             self.ct_path = path
             self.dicom_series_path = path if reader is None else None
             self.image, self.reader, self.F, self.G, self.N = image, reader, F, G, N
+            self._nifti_qfac = float(reader.GetQFac()) if reader is not None else 1.0
+            self._initial_fgn = (
+                tuple(float(v) for v in F),
+                tuple(float(v) for v in G),
+                tuple(float(v) for v in N),
+            )
 
             dims = self.image.GetDimensions()
             spacing = self.image.GetSpacing()

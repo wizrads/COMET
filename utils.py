@@ -156,14 +156,98 @@ def read_dicom_arrays(path):
     return _sitk_arrays(sitk.DICOMOrient(sitk.ReadImage(files), "LPS"))
 
 
+def repair_nifti_unit_sform_if_needed(nii_or_path):
+    """Detect and repair broken unit sform=eye(4) headers when qform/pixdim carries mm spacing.
+
+    Accepts a nibabel image or a NIfTI file path and returns
+    ``(repaired_affine_ras_4x4, was_repaired)``. When a nibabel image object is
+    passed and repaired, its in-memory sform is updated as well.
+    """
+    import nibabel as nib
+
+    is_obj = not isinstance(nii_or_path, (str, os.PathLike))
+    img = nii_or_path if is_obj else nib.load(str(nii_or_path))
+    affine = np.array(img.affine, dtype=np.float64)
+    zooms = tuple(float(z) for z in img.header.get_zooms()[:3])
+    if hasattr(img, "get_sform") and hasattr(img, "get_qform"):
+        sform, scode = img.get_sform(coded=True)
+        qform, qcode = img.get_qform(coded=True)
+        off_diag = sform[:3, :3] - np.diag(np.diag(sform[:3, :3]))
+        if (
+            int(scode) > 0
+            and np.allclose(np.abs(np.diag(sform)[:3]), 1.0, atol=1e-3)
+            and np.allclose(off_diag, 0.0, atol=1e-3)
+            and not np.allclose(zooms, 1.0, atol=1e-3)
+        ):
+            if int(qcode) > 0 and not np.allclose(np.linalg.norm(qform[:3, :3], axis=0), 1.0, atol=1e-3):
+                repaired = np.array(qform, dtype=np.float64)
+            else:
+                repaired = np.diag([zooms[0], zooms[1], zooms[2], 1.0])
+                repaired[:3, 3] = sform[:3, 3]
+            if is_obj and hasattr(img, "set_sform"):
+                img.set_sform(repaired, code=int(scode))
+            return repaired, True
+    return affine, False
+
+
+def nifti_ras_affine_to_lps_geometry(affine_ras, dims_xyz=None, qfac=1.0):
+    """Convert a 4x4 NIfTI RAS affine to LPS ``(spacing, origin, F, G, N)``.
+
+    When ``qfac < 0`` and ``dims_xyz`` is supplied, adjusts the slice axis and
+    origin to match ``vtkNIFTIImageReader``'s Z-reversed buffer.
+    """
+    A = np.array(affine_ras, dtype=np.float64)
+    if float(qfac) < 0.0 and dims_xyz is not None and int(dims_xyz[2]) > 0:
+        A[:3, 3] = A[:3, 3] + (int(dims_xyz[2]) - 1) * A[:3, 2]
+        A[:3, 2] = -A[:3, 2]
+
+    col0 = [-float(A[0, 0]), -float(A[1, 0]), float(A[2, 0])]
+    col1 = [-float(A[0, 1]), -float(A[1, 1]), float(A[2, 1])]
+    col2 = [-float(A[0, 2]), -float(A[1, 2]), float(A[2, 2])]
+    spacing = (
+        float(math.sqrt(sum(v * v for v in col0))),
+        float(math.sqrt(sum(v * v for v in col1))),
+        float(math.sqrt(sum(v * v for v in col2))),
+    )
+    F = normalize(col0)
+    G = normalize(col1)
+    N = normalize(col2)
+    origin = (-float(A[0, 3]), -float(A[1, 3]), float(A[2, 3]))
+    return spacing, origin, F, G, N
+
+
+def lps_to_nifti_ras_affine(F, G, N, spacing_xyz, origin_xyz):
+    """Build a 4x4 NIfTI RAS affine from LPS direction cosines, spacing, and origin."""
+    sx, sy, sz = float(spacing_xyz[0]), float(spacing_xyz[1]), float(spacing_xyz[2])
+    ox, oy, oz = float(origin_xyz[0]), float(origin_xyz[1]), float(origin_xyz[2])
+    aff = np.eye(4, dtype=np.float64)
+    aff[0, 0], aff[1, 0], aff[2, 0] = -float(F[0]) * sx, -float(F[1]) * sx, float(F[2]) * sx
+    aff[0, 1], aff[1, 1], aff[2, 1] = -float(G[0]) * sy, -float(G[1]) * sy, float(G[2]) * sy
+    aff[0, 2], aff[1, 2], aff[2, 2] = -float(N[0]) * sz, -float(N[1]) * sz, float(N[2]) * sz
+    aff[0, 3], aff[1, 3], aff[2, 3] = -ox, -oy, oz
+    return aff
+
+
 def read_nifti_arrays(path):
     """Read a NIfTI file in canonical LPS as (arr, spacing, origin, F, G, N).
 
     Pure SimpleITK + NumPy (zero VTK calls), matching read_dicom_arrays.
+    Repairs broken unit sform headers when qform/pixdim stores physical mm spacing.
     """
     import SimpleITK as sitk
 
-    return _sitk_arrays(sitk.DICOMOrient(sitk.ReadImage(str(path)), "LPS"))
+    sitk_img = sitk.ReadImage(str(path))
+    repaired_affine, was_repaired = repair_nifti_unit_sform_if_needed(str(path))
+    if was_repaired:
+        spacing, origin, F, G, N = nifti_ras_affine_to_lps_geometry(repaired_affine)
+        sitk_img.SetSpacing(spacing)
+        sitk_img.SetOrigin(origin)
+        sitk_img.SetDirection((
+            float(F[0]), float(G[0]), float(N[0]),
+            float(F[1]), float(G[1]), float(N[1]),
+            float(F[2]), float(G[2]), float(N[2]),
+        ))
+    return _sitk_arrays(sitk.DICOMOrient(sitk_img, "LPS"))
 
 
 def read_dicom_to_vtk(path):

@@ -17,14 +17,17 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import numpy as np
 from scipy import ndimage as ndi
 import SimpleITK as sitk
+
+import utils
 
 
 class SegmentationCancelled(RuntimeError):
@@ -77,6 +80,29 @@ class SegmentationConfig:
     overlap: float = 0.25
     axis_order: str = "ZYX"
     binary_threshold: float = 0.50
+    # MouseSeg-CPU 12-class OAR/GTV + kV dose-prep options (backend="mouseseg")
+    mouseseg_variant: str = "clean_int8"
+    mouseseg_exec_mode: str = "engine"  # "engine" or "cli"
+    mouseseg_orientation_mode: str = "auto"  # "auto" or "header"
+    mouseseg_tumor_threshold: float = 0.50
+    mouseseg_conflict_policy: str = "protect_internal_oars"
+    mouseseg_min_tumor_vol_mm3: float = 0.0
+    mouseseg_batch_size: int = 16
+    mouseseg_enable_body_crop: bool = True
+    mouseseg_include_body: bool = True
+    mouseseg_write_rois: bool = True
+    mouseseg_prepare_kv_dose: bool = True
+    mouseseg_case_dir: str = ""
+    source_nifti_path: str = ""
+    ct_nifti_unmodified: bool = False
+    nifti_qfac: float = 1.0
+    fgn: tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]] | None = None
+    postprocess_mode: str = "off"  # "off", "calibrated", "gaussian", "morphological"
+    smooth_sigma_mm: float = 0.25
+    calibrate_volume: bool = True
+    fill_holes: bool = True
+    min_island_mm3: float = 0.5
+    last_mouseseg_output: Any = field(default=None, repr=False, compare=False)
 
 
 def default_label_color(label_id: int) -> tuple[float, float, float]:
@@ -772,6 +798,51 @@ def run_auto_segmentation(
     """Execute end-to-end CT preprocessing, model inference, and grid restoration."""
     _check_cancel(cancel_event)
     backend = (cfg.backend or "builtin").lower()
+    if "mouseseg" in backend:
+        variant = cfg.model_path.strip() or cfg.mouseseg_variant or "clean_int8"
+        runner = run_mouseseg_cli if (cfg.mouseseg_exec_mode or "").lower() == "cli" else run_mouseseg_segmentation
+        out = runner(
+            hu_zyx=hu_zyx,
+            spacing_mm=spacing_mm,
+            origin_mm=origin_mm,
+            fgn=cfg.fgn,
+            source_nifti_path=cfg.source_nifti_path or None,
+            ct_nifti_unmodified=bool(cfg.ct_nifti_unmodified),
+            nifti_qfac=float(cfg.nifti_qfac),
+            case_dir=cfg.mouseseg_case_dir or None,
+            model_variant_or_path=variant,
+            intra_op_threads=max(1, int(cfg.cpu_threads)),
+            batch_size=max(1, int(cfg.mouseseg_batch_size)),
+            tumor_threshold=float(cfg.mouseseg_tumor_threshold),
+            conflict_policy=cfg.mouseseg_conflict_policy,
+            min_tumor_vol_mm3=float(cfg.mouseseg_min_tumor_vol_mm3),
+            enable_body_crop=bool(cfg.mouseseg_enable_body_crop),
+            orientation_mode=cfg.mouseseg_orientation_mode,
+            include_body_in_tps_volume=bool(cfg.mouseseg_include_body),
+            write_per_structure=bool(cfg.mouseseg_write_rois),
+            prepare_kv_dose_inputs=bool(cfg.mouseseg_prepare_kv_dose),
+            postprocess_mode=cfg.postprocess_mode,
+            smooth_sigma_mm=float(cfg.smooth_sigma_mm),
+            calibrate_volume=bool(cfg.calibrate_volume),
+            fill_holes=bool(cfg.fill_holes),
+            min_island_mm3=float(cfg.min_island_mm3),
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+        )
+        cfg.last_mouseseg_output = out
+        seg_zyx = out.seg_zyx if out.seg_zyx is not None else out.label_volume_zyx
+        raw_masks: dict[int, np.ndarray] = {}
+        for cid in range(1, 13):
+            m = seg_zyx == cid
+            if np.any(m):
+                raw_masks[cid] = m.astype(np.uint8)
+        if cfg.mouseseg_include_body and out.body_mask_zyx is not None and np.any(out.body_mask_zyx):
+            raw_masks[MOUSESEG_BODY_LABEL_ID] = (out.body_mask_zyx > 0).astype(np.uint8)
+        labels = {k: dict(v) for k, v in out.labels.items()}
+        for k, v in (cfg.labels or {}).items():
+            labels[int(k)] = dict(v)
+        return raw_masks, labels
+
     if "built-in" in backend or backend == "builtin":
         raw_masks = segment_builtin_mouse_hu(hu_zyx, spacing_mm, progress_cb=progress_cb, cancel_event=cancel_event)
         labels = {k: dict(v) for k, v in (cfg.labels or BUILTIN_MOUSE_LABELS).items()}
@@ -820,3 +891,642 @@ def run_auto_segmentation(
     for lid in raw_masks:
         labels.setdefault(lid, {"name": f"Organ_{lid}", "color": default_label_color(lid)})
     return raw_masks, labels
+
+
+run_segmentation = run_auto_segmentation
+
+
+# ---------------------------------------------------------------------------
+# MouseSeg-CPU pure-CPU 12-class OAR/GTV + kV dose-prep integration
+# ---------------------------------------------------------------------------
+
+MOUSESEG_ROOT = Path(os.environ.get("MOUSESEG_ROOT", "/Users/joeys/MouseSeg-CPU"))
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+VENDORED_MOUSESEG_MODELS_DIR = _REPO_ROOT / "models" / "mouseseg"
+
+if (MOUSESEG_ROOT / "src" / "inference.py").is_file():
+    if str(MOUSESEG_ROOT) not in sys.path:
+        sys.path.insert(0, str(MOUSESEG_ROOT))
+    from src.inference import MouseMicroCTInferenceEngine
+else:
+    from panels.mouseseg_inference import MouseMicroCTInferenceEngine
+
+MOUSESEG_12CLASS_LABELS: dict[int, dict[str, Any]] = {
+    1: {"name": "bladder", "color": (0.96, 0.84, 0.22)},
+    2: {"name": "lung", "color": (0.20, 0.78, 0.88)},
+    3: {"name": "heart", "color": (0.92, 0.22, 0.24)},
+    4: {"name": "liver", "color": (0.76, 0.42, 0.18)},
+    5: {"name": "intestine", "color": (0.88, 0.62, 0.36)},
+    6: {"name": "kidney", "color": (0.58, 0.34, 0.92)},
+    7: {"name": "spleen", "color": (0.18, 0.72, 0.48)},
+    8: {"name": "stomach", "color": (0.95, 0.52, 0.20)},
+    9: {"name": "trachea", "color": (0.38, 0.64, 0.96)},
+    10: {"name": "bone", "color": (0.94, 0.92, 0.82)},
+    11: {"name": "thigh_muscle", "color": (0.74, 0.38, 0.48)},
+    12: {"name": "subcutaneous_tumor", "color": (0.98, 0.18, 0.68)},
+}
+MOUSESEG_BODY_LABEL_ID = 13
+MOUSESEG_BODY_LABEL: dict[str, Any] = {"name": "body", "color": (0.30, 0.72, 0.96)}
+
+MOUSESEG_MODEL_FILENAMES: dict[str, str] = {
+    "clean_int8": "ablation3_kd_clean_int8.onnx",
+    "clean_fp32": "ablation3_kd_clean.onnx",
+    "degraded_int8": "student_a_2d_kd_degraded_int8.onnx",
+}
+_MOUSESEG_VARIANT_ALIASES: dict[str, str] = {
+    "clean_int8": "clean_int8",
+    "clean 2.5d int8": "clean_int8",
+    "ablation3_kd_clean_int8": "clean_int8",
+    "clean_fp32": "clean_fp32",
+    "clean 2.5d fp32": "clean_fp32",
+    "ablation3_kd_clean": "clean_fp32",
+    "degraded_int8": "degraded_int8",
+    "low-dose 2d int8": "degraded_int8",
+    "student_a_2d_kd_degraded_int8": "degraded_int8",
+}
+
+_MOUSESEG_CACHE_LOCK = threading.Lock()
+_MOUSESEG_ENGINE_CACHE: dict[tuple[str, int, int, str], Any] = {}
+_LAST_MOUSESEG_OUTPUT: Any = None
+
+
+@dataclass
+class MouseSegRunOutput:
+    """Result bundle from a MouseSeg-CPU 12-class segmentation and kV dose-prep run."""
+
+    label_volume_zyx: np.ndarray
+    seg_uint8_native: np.ndarray
+    body_mask_zyx: np.ndarray | None
+    labels: dict[int, dict[str, Any]]
+    structure_volumes_mm3: dict[str, float]
+    orientation_qc: dict[str, Any]
+    dose_prep_summary: dict[str, Any] | None
+    total_latency_s: float
+    case_dir: Path
+    seg_nifti_path: Path
+    per_structure_dir: Path | None
+    body_mask_path: Path | None
+    dose_ready_dir: Path | None
+    model_path: Path
+    seg_zyx: np.ndarray | None = None
+    report: dict[str, Any] = field(default_factory=dict)
+    postprocess_report: dict[str, Any] | None = None
+
+
+def _current_mouseseg_root() -> Path:
+    return Path(os.environ.get("MOUSESEG_ROOT", str(MOUSESEG_ROOT)))
+
+
+def _resolve_mouseseg_engine_cls():
+    root = _current_mouseseg_root()
+    if (root / "src" / "inference.py").is_file():
+        root_str = str(root)
+        if root_str not in sys.path:
+            sys.path.insert(0, root_str)
+        if root == MOUSESEG_ROOT:
+            return MouseMicroCTInferenceEngine
+        from src.inference import MouseMicroCTInferenceEngine as _ExternalEngine
+        return _ExternalEngine
+    from panels.mouseseg_inference import MouseMicroCTInferenceEngine as _VendoredEngine
+    return _VendoredEngine
+
+
+def resolve_mouseseg_model_path(variant_or_path: str | Path | None = None) -> Path:
+    """Resolve a MouseSeg ONNX model variant key or custom file path."""
+    root = _current_mouseseg_root()
+    raw = str(variant_or_path or "").strip()
+    if not raw:
+        raw = "clean_int8"
+    key = _MOUSESEG_VARIANT_ALIASES.get(raw.lower())
+    if key is not None:
+        fname = MOUSESEG_MODEL_FILENAMES[key]
+        candidates = [root / "models" / fname, VENDORED_MOUSESEG_MODELS_DIR / fname]
+        for cand in candidates:
+            if cand.is_file():
+                return cand.resolve()
+        raise FileNotFoundError(f"MouseSeg model '{key}' ({fname}) not found in {candidates[0]} or {candidates[1]}")
+
+    p = Path(raw)
+    if p.is_file():
+        return p.resolve()
+    for base in (root / "models", VENDORED_MOUSESEG_MODELS_DIR):
+        cand = base / p.name
+        if cand.is_file():
+            return cand.resolve()
+    raise FileNotFoundError(f"MouseSeg ONNX model not found: {variant_or_path}")
+
+
+def mouseseg_model_available(variant_or_path: str | Path | None = None) -> bool:
+    """Return True if the requested MouseSeg ONNX model exists on disk."""
+    try:
+        resolve_mouseseg_model_path(variant_or_path)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def mouseseg_cli_available() -> bool:
+    """Return True if standalone ``segment_mouse.py`` exists under ``MOUSESEG_ROOT``."""
+    return (_current_mouseseg_root() / "segment_mouse.py").is_file()
+
+
+def mouseseg_available() -> bool:
+    """Return True if the default MouseSeg INT8 ONNX model is available."""
+    return mouseseg_model_available("clean_int8")
+
+
+def clear_mouseseg_engine_cache() -> None:
+    """Clear cached singleton ``MouseMicroCTInferenceEngine`` instances."""
+    with _MOUSESEG_CACHE_LOCK:
+        _MOUSESEG_ENGINE_CACHE.clear()
+
+
+def get_last_mouseseg_output() -> MouseSegRunOutput | None:
+    """Return the most recent ``MouseSegRunOutput`` produced in this process."""
+    return _LAST_MOUSESEG_OUTPUT
+
+
+def get_mouseseg_engine(
+    onnx_path: str | Path | None = None,
+    intra_op_threads: int = 8,
+    inter_op_threads: int = 1,
+    graph_opt_level: str = "all",
+    batch_size: int = 16,
+    tumor_threshold: float = 0.5,
+    conflict_policy: str = "protect_internal_oars",
+    min_tumor_vol_mm3: float = 0.0,
+    enable_body_crop: bool = True,
+    orientation_mode: str = "auto",
+):
+    """Return a cached thread-safe ``MouseMicroCTInferenceEngine`` singleton."""
+    resolved = resolve_mouseseg_model_path(onnx_path)
+    n_intra = max(1, int(intra_op_threads))
+    n_inter = max(1, int(inter_op_threads))
+    opt = str(graph_opt_level or "all").strip().lower()
+    if orientation_mode not in ("header", "auto"):
+        raise ValueError(f"Unsupported orientation_mode '{orientation_mode}'. Expected 'header' or 'auto'.")
+    if not (0.0 < float(tumor_threshold) < 1.0):
+        raise ValueError(f"tumor_threshold must be in (0, 1), got {tumor_threshold}")
+    if conflict_policy not in ("protect_internal_oars", "probability_margin", "oar_priority", "tumor_priority"):
+        raise ValueError(f"Unsupported conflict_policy '{conflict_policy}'")
+
+    cache_key = (str(resolved), n_intra, n_inter, opt)
+    with _MOUSESEG_CACHE_LOCK:
+        engine = _MOUSESEG_ENGINE_CACHE.get(cache_key)
+        if engine is None:
+            cls = _resolve_mouseseg_engine_cls()
+            engine = cls(
+                onnx_path=resolved,
+                intra_op_threads=n_intra,
+                inter_op_threads=n_inter,
+                graph_opt_level=opt,
+                batch_size=max(1, int(batch_size)),
+                tumor_threshold=float(tumor_threshold),
+                conflict_policy=conflict_policy,
+                min_tumor_vol_mm3=float(min_tumor_vol_mm3),
+                enable_body_crop=bool(enable_body_crop),
+                orientation_mode=orientation_mode,
+            )
+            _MOUSESEG_ENGINE_CACHE[cache_key] = engine
+        else:
+            engine.batch_size = max(1, int(batch_size))
+            engine.tumor_threshold = float(tumor_threshold)
+            engine.conflict_policy = conflict_policy
+            engine.min_tumor_vol_mm3 = float(min_tumor_vol_mm3)
+            engine.enable_body_crop = bool(enable_body_crop)
+            engine.orientation_mode = orientation_mode
+        return engine
+
+
+def _prepare_mouseseg_case_io(
+    *,
+    hu_zyx: np.ndarray | None,
+    spacing_mm: tuple[float, float, float] | None,
+    origin_mm: tuple[float, float, float] | None,
+    fgn: tuple[Sequence[float], Sequence[float], Sequence[float]] | None,
+    source_nifti_path: str | Path | None,
+    ct_nifti_unmodified: bool,
+    nifti_qfac: float,
+    case_dir: str | Path | None,
+    include_body_in_tps_volume: bool,
+    write_per_structure: bool,
+    prepare_kv_dose_inputs: bool,
+) -> dict[str, Any]:
+    import nibabel as nib
+
+    cdir = Path(case_dir) if case_dir else Path(tempfile.mkdtemp(prefix="mouseseg_case_"))
+    cdir.mkdir(parents=True, exist_ok=True)
+
+    src_p = Path(source_nifti_path) if source_nifti_path else None
+    use_native_nifti = bool(src_p is not None and src_p.is_file() and ct_nifti_unmodified)
+    if use_native_nifti:
+        assert src_p is not None
+        input_nifti_path = src_p
+        flip_z_for_vtk = float(nifti_qfac) < 0.0
+    else:
+        if hu_zyx is None or spacing_mm is None:
+            raise ValueError("hu_zyx and spacing_mm are required when no unmodified NIfTI CT path is provided.")
+        f_v, g_v, n_v = fgn if fgn is not None else ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+        orig_v = origin_mm if origin_mm is not None else (0.0, 0.0, 0.0)
+        vol_xyz = np.ascontiguousarray(np.transpose(np.asarray(hu_zyx, dtype=np.float32), (2, 1, 0)))
+        affine_ras = utils.lps_to_nifti_ras_affine(f_v, g_v, n_v, spacing_mm, orig_v)
+        nii = nib.Nifti1Image(vol_xyz, affine_ras)
+        nii.header.set_data_dtype(np.float32)
+        nii.header.set_zooms(tuple(float(s) for s in spacing_mm[:3]))
+        nii.header.set_slope_inter(1.0, 0.0)
+        nii.set_sform(affine_ras, code=1)
+        nii.set_qform(affine_ras, code=1)
+        input_nifti_path = cdir / "planning_ct.nii.gz"
+        nib.save(nii, str(input_nifti_path))
+        flip_z_for_vtk = False
+
+    need_body = bool(include_body_in_tps_volume or prepare_kv_dose_inputs)
+    return {
+        "case_dir": cdir,
+        "input_nifti_path": input_nifti_path,
+        "flip_z_for_vtk": flip_z_for_vtk,
+        "spacing_xyz": tuple(float(s) for s in spacing_mm[:3]) if spacing_mm is not None else None,
+        "seg_nifti_path": cdir / "mouse_seg_12class.nii.gz",
+        "per_structure_dir": (cdir / "rois") if write_per_structure else None,
+        "body_mask_path": (cdir / "body_mask.nii.gz") if need_body else None,
+        "dose_ready_dir": (cdir / "dose_inputs") if prepare_kv_dose_inputs else None,
+    }
+
+
+def _native_xyz_to_tps_zyx(arr_native: np.ndarray, flip_z_for_vtk: bool) -> np.ndarray:
+    arr3 = np.asarray(arr_native)
+    if arr3.ndim > 3:
+        arr3 = arr3.reshape(arr3.shape[:3])
+    if flip_z_for_vtk:
+        arr3 = arr3[:, :, ::-1]
+    return np.ascontiguousarray(np.transpose(arr3, (2, 1, 0)))
+
+
+def _tps_zyx_to_native_xyz(arr_zyx: np.ndarray, flip_z_for_vtk: bool) -> np.ndarray:
+    arr3 = np.transpose(np.asarray(arr_zyx), (2, 1, 0))
+    if flip_z_for_vtk:
+        arr3 = arr3[:, :, ::-1]
+    return np.ascontiguousarray(arr3)
+
+
+def _assemble_mouseseg_output(
+    *,
+    io_cfg: dict[str, Any],
+    seg_native: np.ndarray,
+    report: dict[str, Any],
+    model_path: Path,
+    include_body_in_tps_volume: bool,
+    conflict_policy: str = "protect_internal_oars",
+    postprocess_mode: str = "off",
+    smooth_sigma_mm: float = 0.25,
+    calibrate_volume: bool = True,
+    fill_holes: bool = True,
+    min_island_mm3: float = 0.5,
+) -> MouseSegRunOutput:
+    global _LAST_MOUSESEG_OUTPUT
+    import nibabel as nib
+
+    seg_u8 = np.asarray(seg_native, dtype=np.uint8)
+    if seg_u8.ndim > 3:
+        seg_u8 = seg_u8.reshape(seg_u8.shape[:3])
+    flip_z = bool(io_cfg["flip_z_for_vtk"])
+    seg_zyx = _native_xyz_to_tps_zyx(seg_u8, flip_z).astype(np.uint8)
+
+    body_mask_path: Path | None = io_cfg["body_mask_path"]
+    dose_ready_dir: Path | None = io_cfg["dose_ready_dir"]
+    bm_file = None
+    if body_mask_path is not None and body_mask_path.is_file():
+        bm_file = body_mask_path
+    elif dose_ready_dir is not None and (dose_ready_dir / "body_mask.nii.gz").is_file():
+        bm_file = dose_ready_dir / "body_mask.nii.gz"
+
+    body_mask_zyx: np.ndarray | None = None
+    if bm_file is not None:
+        bm_img = nib.load(str(bm_file))
+        bm_native = np.asanyarray(bm_img.dataobj) > 0
+        body_mask_zyx = _native_xyz_to_tps_zyx(bm_native, flip_z).astype(np.uint8)
+
+    structure_volumes_mm3 = {str(k): float(v) for k, v in (report.get("structure_volumes_mm3") or {}).items()}
+    dose_prep_summary = report.get("dose_prep_summary")
+    postprocess_report: dict[str, Any] | None = None
+
+    pp_mode = str(postprocess_mode or "off").strip().lower()
+    if pp_mode != "off":
+        from panels.contour_postprocess import (
+            ContourPostprocessConfig,
+            postprocess_label_volume,
+            sync_postprocessed_case_files,
+        )
+
+        raw_sp = report.get("input_spacing_mm") or io_cfg.get("spacing_xyz")
+        if raw_sp is None:
+            raw_sp = nib.load(str(io_cfg["seg_nifti_path"])).header.get_zooms()[:3]
+        sp_xyz = (float(raw_sp[0]), float(raw_sp[1]), float(raw_sp[2]))
+        spacing_zyx = (sp_xyz[2], sp_xyz[1], sp_xyz[0])
+
+        pp_input_zyx = seg_zyx.copy()
+        pp_labels = {k: dict(v) for k, v in MOUSESEG_12CLASS_LABELS.items()}
+        if body_mask_zyx is not None:
+            pp_input_zyx[(body_mask_zyx > 0) & (pp_input_zyx == 0)] = MOUSESEG_BODY_LABEL_ID
+            pp_labels[MOUSESEG_BODY_LABEL_ID] = dict(MOUSESEG_BODY_LABEL)
+
+        pp_cfg = ContourPostprocessConfig(
+            mode=pp_mode,
+            sigma_mm=float(smooth_sigma_mm),
+            calibrate_volume=bool(calibrate_volume),
+            fill_holes=bool(fill_holes),
+            min_island_mm3=float(min_island_mm3),
+            conflict_policy=(
+                "protect_internal_oars" if str(conflict_policy) == "protect_internal_oars" else "sdf_margin"
+            ),
+        )
+        pp_vol_zyx, postprocess_report = postprocess_label_volume(
+            pp_input_zyx,
+            spacing_zyx,
+            labels=pp_labels,
+            config=pp_cfg,
+            body_label_id=(MOUSESEG_BODY_LABEL_ID if body_mask_zyx is not None else None),
+        )
+        seg_zyx = np.where((pp_vol_zyx >= 1) & (pp_vol_zyx <= 12), pp_vol_zyx, 0).astype(np.uint8)
+        if body_mask_zyx is not None:
+            body_mask_zyx = (pp_vol_zyx > 0).astype(np.uint8)
+
+        seg_u8 = _tps_zyx_to_native_xyz(seg_zyx, flip_z).astype(np.uint8)
+        body_native = _tps_zyx_to_native_xyz(body_mask_zyx, flip_z).astype(np.uint8) if body_mask_zyx is not None else None
+
+        sync_res = sync_postprocessed_case_files(
+            seg_u8,
+            body_native,
+            sp_xyz,
+            seg_nifti_path=io_cfg["seg_nifti_path"],
+            per_structure_dir=io_cfg["per_structure_dir"],
+            body_mask_path=body_mask_path,
+            dose_ready_dir=dose_ready_dir,
+            ct_nifti_path=io_cfg["input_nifti_path"],
+            postprocess_report=postprocess_report,
+            labels=MOUSESEG_12CLASS_LABELS,
+        )
+        if isinstance(sync_res, dict):
+            if "structure_volumes_mm3" in sync_res:
+                structure_volumes_mm3 = {str(k): float(v) for k, v in sync_res["structure_volumes_mm3"].items()}
+            if "body_contour" in sync_res:
+                dose_prep_summary = sync_res
+        if isinstance(report, dict):
+            report = dict(report)
+            report["postprocess_report"] = postprocess_report
+
+    label_volume_zyx = seg_zyx.copy()
+    labels = {k: dict(v) for k, v in MOUSESEG_12CLASS_LABELS.items()}
+    if include_body_in_tps_volume and body_mask_zyx is not None:
+        label_volume_zyx[(body_mask_zyx > 0) & (label_volume_zyx == 0)] = MOUSESEG_BODY_LABEL_ID
+        labels[MOUSESEG_BODY_LABEL_ID] = dict(MOUSESEG_BODY_LABEL)
+
+    out = MouseSegRunOutput(
+        label_volume_zyx=label_volume_zyx,
+        seg_uint8_native=seg_u8,
+        body_mask_zyx=body_mask_zyx,
+        labels=labels,
+        structure_volumes_mm3=structure_volumes_mm3,
+        orientation_qc=dict(report.get("orientation_qc") or {}),
+        dose_prep_summary=dose_prep_summary,
+        total_latency_s=float(report.get("total_latency_s") or 0.0),
+        case_dir=io_cfg["case_dir"],
+        seg_nifti_path=io_cfg["seg_nifti_path"],
+        per_structure_dir=io_cfg["per_structure_dir"],
+        body_mask_path=body_mask_path if (body_mask_path is not None and body_mask_path.is_file()) else None,
+        dose_ready_dir=dose_ready_dir if (dose_ready_dir is not None and dose_ready_dir.is_dir()) else None,
+        model_path=model_path,
+        seg_zyx=seg_zyx,
+        report=report,
+        postprocess_report=postprocess_report,
+    )
+    _LAST_MOUSESEG_OUTPUT = out
+    return out
+
+
+def run_mouseseg_segmentation(
+    *,
+    hu_zyx: np.ndarray | None = None,
+    spacing_mm: tuple[float, float, float] | None = None,
+    origin_mm: tuple[float, float, float] | None = None,
+    fgn: tuple[Sequence[float], Sequence[float], Sequence[float]] | None = None,
+    source_nifti_path: str | Path | None = None,
+    ct_nifti_unmodified: bool = False,
+    nifti_qfac: float = 1.0,
+    case_dir: str | Path | None = None,
+    model_variant_or_path: str | Path | None = None,
+    intra_op_threads: int = 8,
+    inter_op_threads: int = 1,
+    graph_opt_level: str = "all",
+    batch_size: int = 16,
+    tumor_threshold: float = 0.5,
+    conflict_policy: str = "protect_internal_oars",
+    min_tumor_vol_mm3: float = 0.0,
+    enable_body_crop: bool = True,
+    orientation_mode: str = "auto",
+    include_body_in_tps_volume: bool = True,
+    write_per_structure: bool = True,
+    prepare_kv_dose_inputs: bool = True,
+    postprocess_mode: str = "off",
+    smooth_sigma_mm: float = 0.25,
+    calibrate_volume: bool = True,
+    fill_holes: bool = True,
+    min_island_mm3: float = 0.5,
+    progress_cb: Callable[[int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> MouseSegRunOutput:
+    """Run pure-CPU MouseSeg 12-class OAR/GTV segmentation and optional kV dose prep."""
+    _check_cancel(cancel_event)
+    if progress_cb is not None:
+        progress_cb(0, 3)
+
+    io_cfg = _prepare_mouseseg_case_io(
+        hu_zyx=hu_zyx,
+        spacing_mm=spacing_mm,
+        origin_mm=origin_mm,
+        fgn=fgn,
+        source_nifti_path=source_nifti_path,
+        ct_nifti_unmodified=ct_nifti_unmodified,
+        nifti_qfac=nifti_qfac,
+        case_dir=case_dir,
+        include_body_in_tps_volume=include_body_in_tps_volume,
+        write_per_structure=write_per_structure,
+        prepare_kv_dose_inputs=prepare_kv_dose_inputs,
+    )
+    _check_cancel(cancel_event)
+
+    engine = get_mouseseg_engine(
+        onnx_path=model_variant_or_path,
+        intra_op_threads=intra_op_threads,
+        inter_op_threads=inter_op_threads,
+        graph_opt_level=graph_opt_level,
+        batch_size=batch_size,
+        tumor_threshold=tumor_threshold,
+        conflict_policy=conflict_policy,
+        min_tumor_vol_mm3=min_tumor_vol_mm3,
+        enable_body_crop=enable_body_crop,
+        orientation_mode=orientation_mode,
+    )
+    if progress_cb is not None:
+        progress_cb(1, 3)
+    _check_cancel(cancel_event)
+
+    res = engine.predict_volume(
+        input_path=io_cfg["input_nifti_path"],
+        output_path=io_cfg["seg_nifti_path"],
+        per_structure_dir=io_cfg["per_structure_dir"],
+        return_segmentation_array=True,
+        orientation_mode=orientation_mode,
+        body_mask_path=io_cfg["body_mask_path"],
+        dose_ready_dir=io_cfg["dose_ready_dir"],
+    )
+    _check_cancel(cancel_event)
+    if progress_cb is not None:
+        progress_cb(2, 3)
+
+    seg_native = res.pop("segmentation")
+    out = _assemble_mouseseg_output(
+        io_cfg=io_cfg,
+        seg_native=seg_native,
+        report=res,
+        model_path=Path(engine.onnx_path),
+        include_body_in_tps_volume=include_body_in_tps_volume,
+        conflict_policy=conflict_policy,
+        postprocess_mode=postprocess_mode,
+        smooth_sigma_mm=smooth_sigma_mm,
+        calibrate_volume=calibrate_volume,
+        fill_holes=fill_holes,
+        min_island_mm3=min_island_mm3,
+    )
+    if progress_cb is not None:
+        progress_cb(3, 3)
+    return out
+
+
+def run_mouseseg_cli(
+    *,
+    hu_zyx: np.ndarray | None = None,
+    spacing_mm: tuple[float, float, float] | None = None,
+    origin_mm: tuple[float, float, float] | None = None,
+    fgn: tuple[Sequence[float], Sequence[float], Sequence[float]] | None = None,
+    source_nifti_path: str | Path | None = None,
+    ct_nifti_unmodified: bool = False,
+    nifti_qfac: float = 1.0,
+    case_dir: str | Path | None = None,
+    model_variant_or_path: str | Path | None = None,
+    intra_op_threads: int = 8,
+    inter_op_threads: int = 1,
+    graph_opt_level: str = "all",
+    batch_size: int = 16,
+    tumor_threshold: float = 0.5,
+    conflict_policy: str = "protect_internal_oars",
+    min_tumor_vol_mm3: float = 0.0,
+    enable_body_crop: bool = True,
+    orientation_mode: str = "auto",
+    include_body_in_tps_volume: bool = True,
+    write_per_structure: bool = True,
+    prepare_kv_dose_inputs: bool = True,
+    postprocess_mode: str = "off",
+    smooth_sigma_mm: float = 0.25,
+    calibrate_volume: bool = True,
+    fill_holes: bool = True,
+    min_island_mm3: float = 0.5,
+    progress_cb: Callable[[int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> MouseSegRunOutput:
+    """Invoke standalone ``segment_mouse.py`` via subprocess and parse ``seg_report.json``."""
+    import nibabel as nib
+
+    _check_cancel(cancel_event)
+    script = _current_mouseseg_root() / "segment_mouse.py"
+    if not script.is_file():
+        raise FileNotFoundError(f"MouseSeg CLI script not found: {script}")
+    if progress_cb is not None:
+        progress_cb(0, 3)
+
+    resolved_model = resolve_mouseseg_model_path(model_variant_or_path)
+    io_cfg = _prepare_mouseseg_case_io(
+        hu_zyx=hu_zyx,
+        spacing_mm=spacing_mm,
+        origin_mm=origin_mm,
+        fgn=fgn,
+        source_nifti_path=source_nifti_path,
+        ct_nifti_unmodified=ct_nifti_unmodified,
+        nifti_qfac=nifti_qfac,
+        case_dir=case_dir,
+        include_body_in_tps_volume=include_body_in_tps_volume,
+        write_per_structure=write_per_structure,
+        prepare_kv_dose_inputs=prepare_kv_dose_inputs,
+    )
+    report_path = io_cfg["case_dir"] / "seg_report.json"
+
+    cmd = [
+        sys.executable,
+        str(script),
+        "--input", str(io_cfg["input_nifti_path"]),
+        "--output", str(io_cfg["seg_nifti_path"]),
+        "--device", "cpu",
+        "--model", str(resolved_model),
+        "--threads", str(max(1, int(intra_op_threads))),
+        "--batch-size", str(max(1, int(batch_size))),
+        "--tumor-threshold", str(float(tumor_threshold)),
+        "--conflict-policy", str(conflict_policy),
+        "--min-tumor-vol-mm3", str(float(min_tumor_vol_mm3)),
+        "--graph-opt", str(graph_opt_level),
+        "--orientation-mode", str(orientation_mode),
+        "--report", str(report_path),
+        "--quiet",
+    ]
+    if not enable_body_crop:
+        cmd.append("--no-body-crop")
+    if io_cfg["per_structure_dir"] is not None:
+        cmd.extend(["--per-structure-dir", str(io_cfg["per_structure_dir"])])
+    if io_cfg["body_mask_path"] is not None:
+        cmd.extend(["--body-mask", str(io_cfg["body_mask_path"])])
+    if io_cfg["dose_ready_dir"] is not None:
+        cmd.extend(["--dose-ready-dir", str(io_cfg["dose_ready_dir"])])
+
+    if progress_cb is not None:
+        progress_cb(1, 3)
+
+    env = {
+        **os.environ,
+        "CUDA_VISIBLE_DEVICES": "",
+        "OMP_NUM_THREADS": str(max(1, int(intra_op_threads))),
+    }
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    while proc.poll() is None:
+        if cancel_event is not None and cancel_event.is_set():
+            proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            raise SegmentationCancelled("MouseSeg CLI segmentation cancelled.")
+        time.sleep(0.08)
+
+    if proc.returncode != 0:
+        err_txt = (proc.stderr.read() if proc.stderr else "").strip()
+        raise RuntimeError(f"MouseSeg CLI exited with code {proc.returncode}: {err_txt}")
+    if progress_cb is not None:
+        progress_cb(2, 3)
+
+    report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else {}
+    seg_img = nib.load(str(io_cfg["seg_nifti_path"]))
+    seg_native = np.asanyarray(seg_img.dataobj).astype(np.uint8)
+    out = _assemble_mouseseg_output(
+        io_cfg=io_cfg,
+        seg_native=seg_native,
+        report=report,
+        model_path=resolved_model,
+        include_body_in_tps_volume=include_body_in_tps_volume,
+        conflict_policy=conflict_policy,
+        postprocess_mode=postprocess_mode,
+        smooth_sigma_mm=smooth_sigma_mm,
+        calibrate_volume=calibrate_volume,
+        fill_holes=fill_holes,
+        min_island_mm3=min_island_mm3,
+    )
+    if progress_cb is not None:
+        progress_cb(3, 3)
+    return out
