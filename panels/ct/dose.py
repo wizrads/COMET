@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
 from vtkmodules.util.numpy_support import numpy_to_vtk
 
 from panels.base import NoScrollDoubleSpinBox
+from panels.ct.normalization import defer_spinbox_typing
 from panels.ct.structures import _render_panel
 from panels.figures import format_dose_stat
 from panels.uncertainty import refresh_ct_uncertainty_ui
@@ -120,6 +121,7 @@ class DoseMixin:
         self.dose_scale_spin.setSingleStep(1.0)
         self.dose_scale_spin.setValue(1.0)
         self.dose_scale_spin.setMaximumWidth(130)
+        defer_spinbox_typing(self.dose_scale_spin)
         self.dose_scale_spin.valueChanged.connect(self._on_dose_scale_changed)
         dv.addWidget(self.dose_scale_spin)
 

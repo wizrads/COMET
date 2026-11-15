@@ -2,6 +2,7 @@
 
 import numpy as np
 import vtk
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (
     QComboBox,
     QLabel,
@@ -15,6 +16,36 @@ import utils
 from panels.base import NoScrollDoubleSpinBox
 from panels.ct.structures import _render_panel
 from panels.uncertainty import compute_anchor_uncertainty_line
+
+_INCOMPLETE_NUMERIC_SUFFIXES = (".", ",", "e", "E", "+", "-")
+
+
+def defer_spinbox_typing(spinbox, idle_ms: int = 550):
+    """Defer ``valueChanged`` while typing; auto-commit after ``idle_ms`` idle."""
+    spinbox.setKeyboardTracking(False)
+    timer = QTimer(spinbox)
+    timer.setSingleShot(True)
+    timer.setInterval(int(idle_ms))
+
+    def _commit_if_complete():
+        if not spinbox.isEnabled() or spinbox.isReadOnly():
+            return
+        raw = spinbox.cleanText().strip()
+        if (
+            raw
+            and spinbox.hasAcceptableInput()
+            and not raw.endswith(_INCOMPLETE_NUMERIC_SUFFIXES)
+        ):
+            spinbox.interpretText()
+
+    timer.timeout.connect(_commit_if_complete)
+    line_edit = spinbox.lineEdit()
+    if line_edit is not None:
+        line_edit.textEdited.connect(lambda _text: timer.start())
+    spinbox.editingFinished.connect(timer.stop)
+    spinbox.valueChanged.connect(timer.stop)
+    spinbox._typing_idle_timer = timer
+    return timer
 
 
 def _fmt_radius_mm(r):
@@ -45,6 +76,7 @@ class NormalizationMixin:
         self.prescription_dose_spin.setSuffix(" Gy")
         self.prescription_dose_spin.setValue(self.prescription_dose)
         self.prescription_dose_spin.setMaximumWidth(130)
+        defer_spinbox_typing(self.prescription_dose_spin)
         self.prescription_dose_spin.valueChanged.connect(
             self._on_prescription_dose_changed
         )
@@ -61,6 +93,7 @@ class NormalizationMixin:
         self.ref_target_spin.setToolTip(
             "Target dose at the anchor as a percentage of Rx (e.g. 95% sets D95 = 95% of Rx)."
         )
+        defer_spinbox_typing(self.ref_target_spin)
         self.ref_target_spin.valueChanged.connect(self._on_ref_target_changed)
         dn.addWidget(self.ref_target_spin)
 
@@ -132,6 +165,7 @@ class NormalizationMixin:
             "Spherical ROI radius for point and centroid averaging "
             "(use 0.2–0.5 mm for small-animal targets)."
         )
+        defer_spinbox_typing(self.ref_point_radius_spin)
         self.ref_point_radius_spin.valueChanged.connect(
             self._on_ref_point_radius_changed
         )
@@ -400,6 +434,13 @@ class NormalizationMixin:
         return None
 
     def _update_ref_point_dose(self, interactive=False):
+        for spin in (
+            self.prescription_dose_spin,
+            self.ref_target_spin,
+            self.ref_point_radius_spin,
+        ):
+            if spin.cleanText().strip() and spin.hasAcceptableInput():
+                spin.interpretText()
         mode_index = self.ref_anchor_combo.currentIndex()
         self.ref_anchor_mode = ("click", "centroid", "dvh_stat")[mode_index]
         selected = self.ref_structure_combo.currentText()
@@ -525,6 +566,9 @@ class NormalizationMixin:
         new_scale = target_dose / self.ref_point_anchor_value
         self.ref_dose_scale_factor = 1.0
         if hasattr(self, "dose_scale_spin"):
+            idle_timer = getattr(self.dose_scale_spin, "_typing_idle_timer", None)
+            if idle_timer is not None:
+                idle_timer.stop()
             self.dose_scale_spin.blockSignals(True)
             self.dose_scale_spin.setValue(new_scale)
             self.dose_scale_spin.blockSignals(False)
