@@ -5,7 +5,7 @@ import os
 import numpy as np
 import SimpleITK as sitk
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt
-from PySide6.QtGui import QColor, QImage
+from PySide6.QtGui import QColor, QCursor, QGuiApplication, QImage
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QLabel,
@@ -36,6 +36,33 @@ def test_home_boxes_fit_content():
     for box in (w.home_panel._recent_box, w.home_panel._status_box):
         assert box.height() <= box.sizeHint().height() + 4
     w.close()
+
+
+def test_main_window_launches_filling_screen():
+    import inspect
+    import main as app_entry
+
+    src = inspect.getsource(app_entry.main)
+    assert "window.fit_to_screen()" in src
+    assert "window.showMaximized()" in src
+
+    app = _app()
+    screen = QGuiApplication.screenAt(QCursor.pos()) or app.primaryScreen()
+    assert screen is not None
+    avail = screen.availableGeometry()
+
+    w = MainWindow()
+    try:
+        assert w.size() == avail.size()
+        w.fit_to_screen()
+        w.showMaximized()
+        _settle(app, 8)
+        assert w.isMaximized() or w.frameGeometry().size() == avail.size()
+        assert w.frameGeometry().width() == avail.width()
+        assert w.frameGeometry().height() == avail.height()
+    finally:
+        w.ct_panel.cleanup()
+        w.close()
 
 
 def _sections(n, group):

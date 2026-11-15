@@ -62,7 +62,8 @@ def main():
         activate_macos_app()
 
     window = MainWindow(enable_examples=enable_examples)
-    window.show()
+    window.fit_to_screen()
+    window.showMaximized()
     window.raise_()
     window.activateWindow()
     window.ct_panel.vtk_widget.Initialize()

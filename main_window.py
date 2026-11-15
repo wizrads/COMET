@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt
-from PySide6.QtGui import QAction, QColor, QKeySequence
+from PySide6.QtGui import QAction, QColor, QCursor, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -164,7 +164,7 @@ class MainWindow(QMainWindow):
     def __init__(self, *, enable_examples: bool = False):
         super().__init__()
         self.setWindowTitle("FLASH TPS")
-        self.resize(1400, 900)
+        self.fit_to_screen()
 
         self.recents = RecentFilesManager(max_items=10)
         self._current_study_path = None
@@ -177,6 +177,19 @@ class MainWindow(QMainWindow):
         load_extensions(self, enable_examples=enable_examples)
         self.update_workflow_status()
         icons.apply_window_icons(self)
+
+    def fit_to_screen(self) -> None:
+        """Position and size the window to fill the active screen's available work area."""
+        screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            if avail.isValid():
+                if self.windowHandle() is not None:
+                    self.windowHandle().setScreen(screen)
+                self.move(avail.topLeft())
+                self.resize(avail.size())
+                return
+        self.resize(1400, 900)
 
     def _build_ui(self):
         self.tabs = CenteredTabs()
