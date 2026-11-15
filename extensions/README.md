@@ -66,7 +66,6 @@ prescription and reference-point normalization:
 Override only the methods your panel needs:
 
 - `on_study_changed()`: called whenever CT, structures, PTV selection, or dose normalization changes.
-- `on_theme_changed()`: called when switching between Dark and Light modes (`Ctrl+D`).
 - `is_ready() -> tuple[bool, str] | None`: returns `(ok, tooltip)` to display a green `✓` readiness badge on the tab.
 - `save_state() -> dict` and `load_state(state: dict)`: saves and restores your panel's settings inside `.yaml` study files (`session.py` under `extensions:<key>`).
 
@@ -74,7 +73,7 @@ Override only the methods your panel needs:
 
 | File | Role |
 | --- | --- |
-| `main_window.py` | Tab bar, menus (`View` > `Extensions`, `Navigate`), `register_panel()`, `set_extension_mounted()`, theme and study refresh dispatch |
+| `main_window.py` | Tab bar, menus (`View` > `Extensions`, `Navigate`), `register_panel()`, `set_extension_mounted()`, and study refresh dispatch |
 | `panels/workspace.py` | `WorkspaceAPI` (`self.workspace`) giving clean NumPy access to CT, scaled dose, `1σ` uncertainty, structures, and UHDR pulse timing |
 | `panels/base.py` | `BasePanel` base class, `_collapsible_section()`, `_make_sidebar_splitter()`, `NoScrollSpinBox`, `NoScrollDoubleSpinBox` |
 | `panels/figures.py` | Clinical Arial Matplotlib styling (`apply_mpl_theme`, `style_mpl_toolbar`, `legible_color`, `safe_tight_layout`) and number formatters (`format_dose_stat`, `format_volume_cc`) |

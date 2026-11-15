@@ -1739,13 +1739,6 @@ class GammaWindow(QDialog):
         self.smooth_mm_spin.blockSignals(False)
         self.refresh_from_ct(force=True)
 
-    def on_theme_changed(self):
-        """Refresh cards, Matplotlib 2x2 axes, and toolbar when light/dark mode toggles."""
-        self._style_cards()
-        style_mpl_toolbar(self.toolbar, self.canvas)
-        self._apply_optional_icons()
-        self._replot_all()
-
     def _current_state_key(self) -> tuple[Any, ...] | None:
         ct = self.ct
         if (
@@ -1934,7 +1927,7 @@ class GammaWindow(QDialog):
             return c["ready"]
         if pass_rate >= 85.0:
             return c["warn"]
-        return "#f87171" if theme.current_mode() == "dark" else "#dc2626"
+        return "#f87171"
 
     def _refresh_kpi_labels(self, missing_msg: str | None = None):
         c = theme.current_colors()
@@ -2220,8 +2213,8 @@ class GammaWindow(QDialog):
         p_sig = prof["prof_sigma_ref"]
         p_film = prof["prof_film"]
 
-        ref_col = "#0072B2" if (publication or theme.current_mode() == "light") else colors["accent_hi"]
-        film_col = "#ea580c" if (publication or theme.current_mode() == "light") else "#fb923c"
+        ref_col = "#0072B2" if publication else colors["accent_hi"]
+        film_col = "#ea580c" if publication else "#fb923c"
         muted_col = "#64748b" if publication else colors["muted"]
         text_col = "#111827" if publication else colors["text"]
 
@@ -2461,7 +2454,7 @@ class GammaWindow(QDialog):
         with mpl.rc_context(_PUB_RC):
             fig = plt.figure(figsize=(11.0, 7.6))
             self._render_2x2_into_figure(
-                fig, res, colors=theme.LIGHT, publication=True
+                fig, res, colors=theme.DARK, publication=True
             )
             pr_txt = f"{res.pass_rate:.1f}%" if np.isfinite(res.pass_rate) else "N/A"
             norm_tag = "Local" if res.is_local else "Global"

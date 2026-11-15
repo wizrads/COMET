@@ -414,15 +414,6 @@ class DVHPanel(BasePanel):
         style_mpl_toolbar(self.toolbar, self.canvas, c)
         style_mpl_toolbar(self.drvh_toolbar, self.drvh_canvas, c)
 
-    def on_theme_changed(self):
-        """Live-update plots, toolbars, swatches, and tables when theme toggles."""
-        self._style_toolbars()
-        self._populate_structure_list()
-        self._refresh_plot()
-        self._refresh_metrics_table()
-        self._refresh_drvh_plot()
-        self._refresh_drvh_metrics_table()
-
     # ── Lifecycle & public hooks ─────────────────────────────────────────
 
     def showEvent(self, event):
@@ -457,7 +448,6 @@ class DVHPanel(BasePanel):
     def _populate_structure_list(self):
         ct = self.app.ct_panel
         c = theme.current_colors()
-        is_light = theme.current_mode() == "light"
         self._block_refresh = True
         prev_state = {
             self.struct_list.item(i).text(): (
@@ -471,7 +461,7 @@ class DVHPanel(BasePanel):
             it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
             checked = prev_state.get(name, True)
             it.setCheckState(Qt.Checked if checked else Qt.Unchecked)
-            rgb = legible_color(s.get("color", (1, 1, 1)), light_bg=is_light)
+            rgb = legible_color(s.get("color", (1, 1, 1)))
             it.setIcon(_make_swatch_icon(rgb, c["border_hi"], size=13))
             self.struct_list.addItem(it)
         self._block_refresh = False
@@ -828,7 +818,6 @@ class DVHPanel(BasePanel):
 
     def _refresh_plot(self):
         c = theme.current_colors()
-        is_light = theme.current_mode() == "light"
 
         self.figure.clear()
         ax = self.figure.add_subplot(111)
@@ -887,7 +876,7 @@ class DVHPanel(BasePanel):
                     max_meaningful_dose = max(max_meaningful_dose, float(above.max()))
 
             x_disp = (100.0 * xp / rx) if use_rel_dose else xp
-            color = legible_color(d["color"], light_bg=is_light)
+            color = legible_color(d["color"])
             lw = 3.0 if active_hl == name else (1.75 if active_hl else 2.1)
             alpha = 1.0 if (not active_hl or active_hl == name) else 0.40
             zord = 4 if active_hl == name else (2 if active_hl else 3)
@@ -1034,7 +1023,6 @@ class DVHPanel(BasePanel):
         tip_fn=None,
     ):
         c = theme.current_colors()
-        is_light = theme.current_mode() == "light"
         warn_qcolor = QColor(c["warn"])
         text_qcolor = QColor(c["text"])
 
@@ -1044,7 +1032,7 @@ class DVHPanel(BasePanel):
             d = source[name]
             vals = row_fn(name, d)
             tips = tip_fn(name, d) if tip_fn is not None else {}
-            rgb = legible_color(d["color"], light_bg=is_light)
+            rgb = legible_color(d["color"])
             for col, val in enumerate(vals):
                 item = QTableWidgetItem(str(val))
                 if col == 0:
@@ -1237,7 +1225,6 @@ class DVHPanel(BasePanel):
 
     def _refresh_drvh_plot(self):
         c = theme.current_colors()
-        is_light = theme.current_mode() == "light"
 
         self.drvh_figure.clear()
         ax = self.drvh_figure.add_subplot(111)
@@ -1254,7 +1241,7 @@ class DVHPanel(BasePanel):
         for name in names:
             d = self._drvhs[name]
             xs, ys = d["dr"], d["volume_pct"]
-            color = legible_color(d["color"], light_bg=is_light)
+            color = legible_color(d["color"])
             lw = 3.0 if active_hl == name else (1.75 if active_hl else 2.1)
             alpha = 1.0 if (not active_hl or active_hl == name) else 0.40
             zord = 4 if active_hl == name else (2 if active_hl else 3)
@@ -1333,7 +1320,7 @@ class DVHPanel(BasePanel):
                     ax.axvspan(
                         uhdr,
                         x_top,
-                        alpha=0.08 if is_light else 0.11,
+                        alpha=0.11,
                         color=UHDR_GREEN,
                         lw=0,
                         zorder=0,

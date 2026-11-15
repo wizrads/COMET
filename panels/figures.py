@@ -6,9 +6,9 @@ Provides:
   - Shared dose/rate and volume number formatting (:func:`format_dose_stat`,
     :func:`format_volume_cc`) preserving both sub-cGy raw Monte Carlo values
     (TPS-004) and high single-pulse UHDR rates without cell overflow.
-  - Theme-aware Matplotlib figure/axes/toolbar styling (:func:`apply_mpl_theme`,
+  - Clinical dark-theme Matplotlib figure/axes/toolbar styling (:func:`apply_mpl_theme`,
     :func:`style_mpl_toolbar`, :func:`safe_tight_layout`, :func:`legible_color`)
-    with re-tinted toolbar icons for dark and light modes.
+    with re-tinted toolbar icons.
   - Multi-page publication PDF export (:func:`export_dvh_pdf`) with white canvas
     and embedded TrueType fonts regardless of active GUI theme.
 """
@@ -111,7 +111,7 @@ def format_volume_cc(value: float) -> str:
     return f"{val:.2e}"
 
 
-def legible_color(rgb, light_bg: bool) -> tuple[float, float, float]:
+def legible_color(rgb, light_bg: bool = False) -> tuple[float, float, float]:
     """Adjust near-white or near-black ROI colors so curves/labels stay legible."""
     if not rgb:
         return (0.15, 0.39, 0.92) if light_bg else (0.38, 0.65, 0.98)

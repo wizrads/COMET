@@ -208,7 +208,6 @@ class FLASHBiologyPanel(BasePanel):
         self.figure.clear()
         ax = self.figure.add_subplot(111)
         c = apply_mpl_theme(self.figure, ax)
-        is_light = int(c["bg"].lstrip("#")[:2], 16) > 128
 
         max_x = 0.0
         for name, r in self._results.items():
@@ -218,7 +217,7 @@ class FLASHBiologyPanel(BasePanel):
                 continue
             pos_edges = np.linspace(top * 1e-5, top * 1.02, 256)
             xs = np.concatenate([[0.0], pos_edges])
-            col = legible_color(r["color"], light_bg=is_light)
+            col = legible_color(r["color"])
             if show_unc and r[f"{pfx}_lo"] is not None:
                 ax.fill_between(xs, _cumulative_pct(r[f"{pfx}_lo"], pos_edges),
                                 _cumulative_pct(r[f"{pfx}_hi"], pos_edges),
@@ -288,10 +287,6 @@ class FLASHBiologyPanel(BasePanel):
     def on_study_changed(self) -> None:
         if self.isVisible():
             self.recompute()
-
-    def on_theme_changed(self) -> None:
-        style_mpl_toolbar(self.toolbar, self.canvas)
-        self._refresh_view()
 
     def save_state(self) -> dict:
         return {

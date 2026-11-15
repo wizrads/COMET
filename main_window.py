@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QTabWidget,
-    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -191,6 +190,14 @@ class MainWindow(QMainWindow):
                 return
         self.resize(1400, 900)
 
+    def toggle_fullscreen(self) -> None:
+        """Toggle between native full screen and a screen-filling desktop window."""
+        if self.isFullScreen():
+            self.showNormal()
+            self.fit_to_screen()
+        else:
+            self.showFullScreen()
+
     def _build_ui(self):
         self.tabs = CenteredTabs()
 
@@ -209,15 +216,6 @@ class MainWindow(QMainWindow):
         self.brand_text_label.setObjectName("topBarBrandText")
         brand_layout.addWidget(self.brand_text_label)
         self.tabs.setCornerWidget(self.brand_widget, Qt.TopLeftCorner)
-
-        self.theme_button = QToolButton()
-        self.theme_button.setObjectName("themeToggle")
-        self.theme_button.setAutoRaise(True)
-        self.theme_button.setCursor(Qt.PointingHandCursor)
-        self.theme_button.setFocusPolicy(Qt.NoFocus)
-        self.theme_button.clicked.connect(self._on_toggle_theme)
-        self.tabs.setCornerWidget(self.theme_button, Qt.TopRightCorner)
-        self._refresh_theme_button()
 
         central = QWidget()
         outer = QVBoxLayout(central)
@@ -296,10 +294,14 @@ class MainWindow(QMainWindow):
                 key,
             )
         view_menu.addSeparator()
-        self._add_action(view_menu, "Switch Theme", self._on_toggle_theme, "Ctrl+D")
-        view_menu.addSeparator()
         self._add_action(view_menu, "Reset Window/Level", ct._on_reset_windowing, "R")
         self._add_action(view_menu, "Toggle Rulers", ct._on_toggle_rulers, "T")
+        self._add_action(
+            view_menu,
+            "Toggle Full Screen",
+            self.toggle_fullscreen,
+            "Ctrl+Meta+F" if sys.platform == "darwin" else "F11",
+        )
         view_menu.addSeparator()
         self._extensions_menu = view_menu.addMenu("Extensions")
         self._extensions_menu.menuAction().setVisible(False)
@@ -439,51 +441,14 @@ class MainWindow(QMainWindow):
             toggle_act.setChecked(entry["mounted"])
             toggle_act.blockSignals(False)
 
-        if entry["mounted"]:
-            if hasattr(panel, "on_theme_changed"):
-                panel.on_theme_changed()
-            if hasattr(panel, "on_study_changed"):
-                panel.on_study_changed()
+        if entry["mounted"] and hasattr(panel, "on_study_changed"):
+            panel.on_study_changed()
 
         self.update_workflow_status()
         icons.apply_window_icons(self)
         return entry["mounted"]
 
-    # ── Theme & Workflow Status ──────────────────────────────────────────
-
-    def _refresh_theme_button(self):
-        """Label the corner toggle with the mode it will switch to."""
-        btn = getattr(self, "theme_button", None)
-        if btn is None:
-            return
-        going_light = theme.current_mode() == "dark"
-        btn.setText("Light" if going_light else "Dark")
-        btn.setToolTip(f"Switch to {'light' if going_light else 'dark'} mode (Ctrl+D)")
-        icons.apply_theme_button_icon(btn)
-
-    def _on_toggle_theme(self):
-        mode = theme.toggle_theme(QApplication.instance())
-        self._refresh_theme_button()
-        self.home_panel.refresh_status()
-        self.update_workflow_status()
-        for attr in ("home_panel", "ct_panel", "cc_panel", "mc_panel", "dvh_panel", "ai_panel"):
-            panel = getattr(self, attr, None)
-            if panel is not None and hasattr(panel, "on_theme_changed"):
-                panel.on_theme_changed()
-        for entry in self._extensions.values():
-            if not entry["mounted"]:
-                continue
-            ext_panel = entry["panel"]
-            if hasattr(ext_panel, "on_theme_changed"):
-                ext_panel.on_theme_changed()
-            icons.apply_dialog_icons(ext_panel)
-        icons.apply_window_icons(self)
-        for tl in QApplication.topLevelWidgets():
-            if tl is not self and tl.isVisible():
-                if hasattr(tl, "on_theme_changed"):
-                    tl.on_theme_changed()
-                icons.apply_dialog_icons(tl)
-        self.statusBar().showMessage(f"{'Light' if mode == 'light' else 'Dark'} mode")
+    # ── Workflow Status ──────────────────────────────────────────────────
 
     def update_workflow_status(self):
         """Update tab readiness indicators, notify extensions, and sync Home."""

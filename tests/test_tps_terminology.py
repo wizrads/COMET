@@ -61,10 +61,9 @@ def _strip_accel(text: str) -> str:
 
 
 def test_clinical_sans_serif_typography():
-    for palette in (theme.DARK, theme.LIGHT):
-        qss = theme._qss(palette)
-        assert '"Arial"' in qss
-        assert "letter-spacing" not in qss
+    qss = theme._qss(theme.DARK)
+    assert '"Arial"' in qss
+    assert "letter-spacing" not in qss
 
     fig = Figure()
     ax = fig.add_subplot(111)

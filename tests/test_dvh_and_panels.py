@@ -9,8 +9,8 @@ Covers:
     changes reuse cached resampled masks without re-running vtkImageReslice.
   - Collimator BEV: Boundary-touching masks close cleanly, DRR/contour caches
     avoid redundant volume scans, and Send to Monte Carlo activates position shift.
-  - Theme switching: DVH, Collimator, Monte Carlo, and ProfileWindow live-update
-    cleanly across dark and light modes via on_theme_changed().
+  - Dark clinical theme: DVH, Collimator, Monte Carlo, and ProfileWindow render
+    cleanly on the dark clinical palette.
 """
 
 from __future__ import annotations
@@ -326,23 +326,19 @@ def test_panels_survive_theme_toggle(win):
     prof_win._cb_hu.setChecked(True)
 
     try:
-        for mode in ("light", "dark"):
-            theme.apply_theme(app, mode)
-            for p in (dvh, cc, mc, prof_win):
-                p.on_theme_changed()
-            cc.preview.grab()  # exercises BEVPreview.paintEvent in both modes
-            _settle(app, 2)
+        theme.apply_theme(app)
+        cc.preview.grab()
+        _settle(app, 2)
 
-            want_bg = mcolors.to_rgb(theme.current_colors()["bg"])
-            want_card = mcolors.to_rgb(theme.current_colors()["card"])
-            got_fig = dvh.figure.patch.get_facecolor()[:3]
-            got_ax = dvh.figure.axes[0].get_facecolor()[:3]
-            assert got_fig == pytest.approx(want_bg, abs=1e-2)
-            assert got_ax == pytest.approx(want_card, abs=1e-2)
-            assert "0.000" not in prof_win._stats_lbl.text()
+        want_bg = mcolors.to_rgb(theme.current_colors()["bg"])
+        want_card = mcolors.to_rgb(theme.current_colors()["card"])
+        got_fig = dvh.figure.patch.get_facecolor()[:3]
+        got_ax = dvh.figure.axes[0].get_facecolor()[:3]
+        assert got_fig == pytest.approx(want_bg, abs=1e-2)
+        assert got_ax == pytest.approx(want_card, abs=1e-2)
+        assert "0.000" not in prof_win._stats_lbl.text()
     finally:
         prof_win.close()
-        theme.apply_theme(app, "dark")
 
 
 def test_real_topas_rtdose_unnormalized_dvh_not_blank(win):
@@ -403,25 +399,15 @@ def test_clinical_typography_and_toolbar_icon_retinting(win):
 
     home_act = next(a for a in dvh.toolbar.actions() if (a.text() or "").strip().lower() == "home")
 
-    try:
-        theme.apply_theme(app, "dark")
-        dvh.on_theme_changed()
-        dark_lum = _icon_opaque_mean_luminance(home_act)
-
-        theme.apply_theme(app, "light")
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            dvh.on_theme_changed()
-        tight_warnings = [w for w in caught if "Tight layout not applied" in str(w.message)]
-        assert not tight_warnings
-        light_lum = _icon_opaque_mean_luminance(home_act)
-
-        # Dark theme tints icons light; light theme tints icons dark charcoal
-        assert dark_lum > 150.0
-        assert light_lum < 90.0
-    finally:
-        theme.apply_theme(app, "dark")
-        dvh.on_theme_changed()
+    theme.apply_theme(app)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        dvh._style_toolbars()
+        dvh._refresh_plot()
+    tight_warnings = [w for w in caught if "Tight layout not applied" in str(w.message)]
+    assert not tight_warnings
+    dark_lum = _icon_opaque_mean_luminance(home_act)
+    assert dark_lum > 150.0
 
 
 def test_dvh_and_drvh_visual_craft_reactivity_and_interactions(win):

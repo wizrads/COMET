@@ -384,9 +384,7 @@ class BEVPreview(QWidget):
 
     def paintEvent(self, _event):
         c = theme.current_colors()
-        is_light = theme.current_mode() == "light"
         has_drr = self._drr_image is not None and self._drr_extent is not None
-        dark_portal = has_drr or not is_light
 
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
@@ -431,11 +429,7 @@ class BEVPreview(QWidget):
         p.save()
         p.setClipRect(view_rect)
 
-        portal_bg = (
-            QColor("#0a0c10")
-            if has_drr
-            else (QColor("#151922") if not is_light else QColor("#ffffff"))
-        )
+        portal_bg = QColor("#0a0c10") if has_drr else QColor("#151922")
         p.fillRect(view_rect, portal_bg)
 
         if has_drr:
@@ -453,12 +447,7 @@ class BEVPreview(QWidget):
             portal_path.closeSubpath()
             block_path = outer_path.subtracted(portal_path)
 
-            if has_drr:
-                veil = QColor(9, 11, 16, 148)
-            elif is_light:
-                veil = QColor(100, 116, 139, 56)
-            else:
-                veil = QColor(8, 10, 14, 138)
+            veil = QColor(9, 11, 16, 148) if has_drr else QColor(8, 10, 14, 138)
             p.setPen(Qt.NoPen)
             p.setBrush(QBrush(veil))
             p.drawPath(block_path)
@@ -466,7 +455,7 @@ class BEVPreview(QWidget):
             ap_poly = None
 
         # Subtle planar coordinate grid
-        grid_col = QColor(255, 255, 255, 20) if dark_portal else QColor(15, 23, 42, 18)
+        grid_col = QColor(255, 255, 255, 20)
         p.setPen(QPen(grid_col, 0.8, Qt.DotLine))
 
         gx_start = math.floor(vx0 / step) * step
@@ -488,9 +477,7 @@ class BEVPreview(QWidget):
         # Center-gapped Central Axis (CAX) reticle at (0, 0)
         cax_px = to_px(0.0, 0.0)
         gap = 5.5
-        reticle_col = (
-            QColor(255, 255, 255, 110) if dark_portal else QColor(30, 41, 59, 105)
-        )
+        reticle_col = QColor(255, 255, 255, 110)
         p.setPen(QPen(reticle_col, 1.0))
         if view_rect.top() <= cax_px.y() <= view_rect.bottom():
             if cax_px.x() - gap > view_rect.left():
@@ -516,7 +503,7 @@ class BEVPreview(QWidget):
                 p.drawLine(QPointF(cax_px.x() - 2.5, py), QPointF(cax_px.x() + 2.5, py))
 
         # Unexpanded Target (PTV) contour loops (dashed cyan/teal, no cross-loop jump chords)
-        ptv_col = QColor("#22d3ee") if dark_portal else QColor("#0891b2")
+        ptv_col = QColor("#22d3ee")
         loops_to_draw = (
             self._original_loops
             if self._original_loops
@@ -533,7 +520,7 @@ class BEVPreview(QWidget):
                     p.drawPolygon(QPolygonF([to_px(x, y) for x, y in lp]))
 
         # Machined Collimator Aperture boundary (crisp amber/gold)
-        ap_col = QColor("#f59e0b") if dark_portal else QColor("#d97706")
+        ap_col = QColor("#f59e0b")
         if ap_poly is not None:
             ap_pen = QPen(ap_col, 1.85)
             ap_pen.setJoinStyle(Qt.RoundJoin)
@@ -543,15 +530,15 @@ class BEVPreview(QWidget):
 
             n_uniq = _unique_vertex_count(self._points)
             if n_uniq <= 60 or self._zoom >= 3.0:
-                dot_fill = QColor("#fde68a") if dark_portal else QColor("#b45309")
-                dot_edge = QColor(15, 17, 21, 180) if dark_portal else QColor(255, 255, 255, 210)
+                dot_fill = QColor("#fde68a")
+                dot_edge = QColor(15, 17, 21, 180)
                 p.setPen(QPen(dot_edge, 0.8))
                 p.setBrush(QBrush(dot_fill))
                 for x, y in self._points[:n_uniq]:
                     p.drawEllipse(to_px(x, y), 2.1, 2.1)
 
         # Inward frame ruler tick marks along left and bottom portal edges
-        tick_col = QColor(255, 255, 255, 135) if dark_portal else QColor(c["muted"])
+        tick_col = QColor(255, 255, 255, 135)
         p.setPen(QPen(tick_col, 1.0))
         half_step = 0.5 * step
 
@@ -577,8 +564,8 @@ class BEVPreview(QWidget):
 
         # ── 2. Orientation letters (R / L / S / I) at 4 portal mid-edges ─
         p.setFont(_clinical_font(10.0, bold=True))
-        orient_fg = QColor("#e2e8f0") if dark_portal else QColor(c["text"])
-        orient_bg = QColor(12, 14, 19, 165) if dark_portal else QColor(255, 255, 255, 195)
+        orient_fg = QColor("#e2e8f0")
+        orient_bg = QColor(12, 14, 19, 165)
         fm_or = p.fontMetrics()
 
         edge_positions = [
@@ -604,11 +591,9 @@ class BEVPreview(QWidget):
             bar_mm *= 0.5
             bar_px = bar_mm * scale
 
-        hud_text = QColor("#e6e9ef") if dark_portal else QColor(c["text"])
-        hud_bg = QColor(14, 17, 23, 196) if dark_portal else QColor(255, 255, 255, 224)
-        hud_border = (
-            QColor(255, 255, 255, 38) if dark_portal else QColor(c["border_hi"])
-        )
+        hud_text = QColor("#e6e9ef")
+        hud_bg = QColor(14, 17, 23, 196)
+        hud_border = QColor(255, 255, 255, 38)
 
         p.setFont(_clinical_font(9.5, bold=False))
         fm_hud = p.fontMetrics()
@@ -1247,10 +1232,6 @@ class CollimatorPanel(BasePanel):
 
         main_layout.addWidget(self._make_sidebar_splitter(self.preview, scroll))
         self._on_use_ct_structures(silent=True)
-
-    def on_theme_changed(self):
-        """Repaint BEV preview when light/dark theme switches."""
-        self.preview.update()
 
     # ------------------------------------------------------------------
     # ROI source loaders

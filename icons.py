@@ -38,7 +38,6 @@ DISABLED_ALPHA = 0.38
 PRIMARY_ICON_HEX = "#ffffff"
 STOP_ICON_HEX = "#ef4444"
 
-THEME_ICON_SIZE = 13
 TOOLBAR_ICON_SIZE = 13
 SIDEBAR_ICON_SIZE = 14
 SECTION_ICON_SIZE = 14
@@ -503,25 +502,6 @@ def _glyph_compute(p: QPainter, _col: QColor) -> None:
     ]))
 
 
-def _glyph_sun(p: QPainter, _col: QColor) -> None:
-    p.drawEllipse(QPointF(8.0, 8.0), 2.7, 2.7)
-    for k in range(8):
-        ang = math.radians(45.0 * k)
-        c_ang, s_ang = math.cos(ang), math.sin(ang)
-        p.drawLine(
-            QPointF(8.0 + 4.5 * c_ang, 8.0 + 4.5 * s_ang),
-            QPointF(8.0 + 6.1 * c_ang, 8.0 + 6.1 * s_ang),
-        )
-
-
-def _glyph_moon(p: QPainter, _col: QColor) -> None:
-    outer = QPainterPath()
-    outer.addEllipse(QPointF(8.2, 8.0), 5.0, 5.0)
-    cutout = QPainterPath()
-    cutout.addEllipse(QPointF(10.8, 5.6), 4.3, 4.3)
-    p.drawPath(outer.subtracted(cutout))
-
-
 def _glyph_home(p: QPainter, _col: QColor) -> None:
     p.drawPolyline(QPolygonF([
         QPointF(2.2, 7.6),
@@ -699,8 +679,6 @@ _GLYPHS: dict[str, Callable[[QPainter, QColor], None]] = {
     "refresh": _glyph_refresh,
     "compute": _glyph_compute,
     "pulse": _glyph_compute,
-    "sun": _glyph_sun,
-    "moon": _glyph_moon,
 }
 
 ICON_NAMES: tuple[str, ...] = tuple(_GLYPHS.keys())
@@ -1097,6 +1075,7 @@ MENU_ICON_MAP: dict[str, str] = {
     "Set Studies Folder…": "folder_open",
     "Reset Window/Level": "reset",
     "Toggle Rulers": "ruler",
+    "Toggle Full Screen": "fit",
     "Extensions": "sliders",
 }
 
@@ -1253,22 +1232,8 @@ def apply_tab_icons(window: QMainWindow | None, colors: dict | None = None) -> N
         tabs.setTabIcon(idx, get_icon(icon_name, hex_col, TAB_ICON_SIZE))
 
 
-def apply_theme_button_icon(btn: QToolButton | None) -> None:
-    """Sync ``sun`` / ``moon`` icon onto ``MainWindow.theme_button``."""
-    if btn is None:
-        return
-    going_light = theme.current_mode() == "dark"
-    icon_name = "sun" if going_light else "moon"
-    hex_col = _canonical_hex(theme.current_colors()["text"])
-    btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-    btn.setIconSize(QSize(THEME_ICON_SIZE, THEME_ICON_SIZE))
-    btn.setIcon(get_icon(icon_name, hex_col, THEME_ICON_SIZE))
-    btn.setProperty("_icon_name", icon_name)
-    btn.setProperty("_icon_color", hex_col)
-
-
 def apply_dialog_icons(widget: QWidget | None) -> None:
-    """Apply theme-aware clinical icons to buttons and section headers in ``widget``."""
+    """Apply clinical icons to buttons and section headers in ``widget``."""
     if widget is None:
         return
     colors = theme.current_colors()
@@ -1279,14 +1244,12 @@ def apply_dialog_icons(widget: QWidget | None) -> None:
 
 
 def apply_window_icons(window: QMainWindow | None) -> None:
-    """Apply theme-aware clinical icons across ``MainWindow`` tabs, menus, and panels."""
+    """Apply clinical icons across ``MainWindow`` tabs, menus, and panels."""
     if window is None:
         return
     colors = theme.current_colors()
     text_hex = _canonical_hex(colors["text"])
-    going_light = theme.current_mode() == "dark"
 
-    apply_theme_button_icon(getattr(window, "theme_button", None))
     apply_tab_icons(window, colors)
 
     for menu_attr in ("_file_menu", "_view_menu", "_nav_menu"):
@@ -1297,15 +1260,12 @@ def apply_window_icons(window: QMainWindow | None) -> None:
             if act.isSeparator():
                 continue
             label = _normalize_label(act.text())
-            if label == "Switch Theme":
-                icon_name = "sun" if going_light else "moon"
-            else:
-                ext_ico = act.property("_ext_icon_name")
-                icon_name = (
-                    (ext_ico if ext_ico in _GLYPHS else None)
-                    or MENU_ICON_MAP.get(label)
-                    or TAB_ICON_MAP.get(label)
-                )
+            ext_ico = act.property("_ext_icon_name")
+            icon_name = (
+                (ext_ico if ext_ico in _GLYPHS else None)
+                or MENU_ICON_MAP.get(label)
+                or TAB_ICON_MAP.get(label)
+            )
             if icon_name is None:
                 continue
             act.setIcon(get_icon(icon_name, text_hex, MENU_ICON_SIZE))

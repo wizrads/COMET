@@ -983,7 +983,6 @@ class AutoSegmentationPanel(BasePanel):
         ax = self.figure.add_subplot(111)
         c = apply_mpl_theme(self.figure, ax)
         ax.grid(False)
-        is_light = int(c["bg"].lstrip("#")[:2], 16) > 128
 
         if self._ct_hu is None:
             ax.set_xticks([])
@@ -1029,7 +1028,7 @@ class AutoSegmentationPanel(BasePanel):
                 m2d = self._extract_2d(self._post_masks[lid], axis, idx) > 0
                 if not np.any(m2d):
                     continue
-                col = legible_color(self._entries[lid]["color"], light_bg=is_light)
+                col = legible_color(self._entries[lid]["color"])
                 fill_a = alpha * (0.28 if "body" in self._entries[lid]["name"].lower() else 0.52)
                 rgba[m2d, 0], rgba[m2d, 1], rgba[m2d, 2], rgba[m2d, 3] = col[0], col[1], col[2], fill_a
                 if not np.all(m2d):
@@ -1066,14 +1065,6 @@ class AutoSegmentationPanel(BasePanel):
             return
         self._sync_ct_volume()
         self._redraw_preview()
-
-    def on_theme_changed(self) -> None:
-        self._style_table_indicators()
-        style_mpl_toolbar(self.toolbar, self.canvas)
-        if self.isVisible():
-            self._redraw_preview()
-        else:
-            self._dirty = True
 
     def save_state(self) -> dict:
         return {

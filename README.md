@@ -62,8 +62,7 @@ studies preserve file paths, slice positions, drawn contours, dose normalization
 radiochromic film registration, and extension settings.
 
 Default startup mounts six tabs (`Home`, `CT`, `Collimator`, `Monte Carlo`, `DVH`, and
-`Segmentation`), which are bound to `Ctrl+1` through `Ctrl+6`. Pressing `Ctrl+D` toggles
-the interface and all Matplotlib canvases between dark and light clinical themes.
+`Segmentation`), which are bound to `Ctrl+1` through `Ctrl+6`.
 
 Inside the `CT` tab, number keys select standard HU window presets: `1` applies Soft Tissue
 (`WL 40, WW 400`), `2` applies Lung (`WL -600, WW 1500`), `3` applies Bone
@@ -233,10 +232,9 @@ scaled by the active prescription and reference point normalization:
 | `uhdr_params()` | `{"prf_hz", "pulse_width_us", "n_pulses", "delivery_time_s", "uhdr_threshold_gy_s"}` |
 | `navigate_to(key)`, `show_status(message, timeout_ms=5000)` | Switches the active window tab or writes a status bar message |
 
-Subclasses can also implement five optional lifecycle hooks on `BasePanel`.
+Subclasses can also implement four optional lifecycle hooks on `BasePanel`.
 `on_study_changed()` runs whenever the CT volume, structures, selected PTV, or dose
-normalization updates. `on_theme_changed()` runs when switching between dark and light
-clinical palettes. `is_ready()` returns `(ok, tooltip)` to show a readiness check on the tab
+normalization updates. `is_ready()` returns `(ok, tooltip)` to show a readiness check on the tab
 header, or `None` when no badge is needed. `save_state()` and `load_state(state)` store and
 restore a YAML safe dictionary inside `.yaml` study files under `extensions:<key>`.
 
@@ -245,8 +243,8 @@ restore a YAML safe dictionary inside `.yaml` study files under `extensions:<key
 | Path | Role |
 | --- | --- |
 | `main.py` | Application entry point, CLI flag parser (`--examples`, `--vtk`), and CT preload |
-| `main_window.py` | Centered tab bar, menus, keyboard shortcuts, theme switch, and live extension mounting |
-| `theme.py` | Clinical dark and light palettes, Qt stylesheet rules, and Matplotlib styling |
+| `main_window.py` | Centered tab bar, menus, keyboard shortcuts, and live extension mounting |
+| `theme.py` | Clinical dark palette, Qt stylesheet rules, and Matplotlib styling |
 | `icons.py` | Vector clinical icon renderer for tabs, collapsible headers, menus, and buttons |
 | `session.py` | `.yaml` study save and restore with `.npz` drawn contour sidecars |
 | `utils.py` | SimpleITK DICOM and NIfTI readers, canonical LPS orientation, mask reslicing, and coverage math |

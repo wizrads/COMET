@@ -339,10 +339,6 @@ class HomePanel(BasePanel):
                 chip.setText(label)
                 _set_state_object_name(chip, "stepPending")
 
-    def on_theme_changed(self):
-        """Re-sync status and stepper badges when the theme toggles."""
-        self.refresh_status()
-
     def _make_recent_handler(self, category, btn):
         def _handler():
             path = btn.toolTip()

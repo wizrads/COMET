@@ -212,16 +212,11 @@ class ProfileWindow(QDialog):
 
         return y_arr, s_arr, y_label, dose_gy, sigma_gy, t_s
 
-    def on_theme_changed(self):
-        """Refresh plot and toolbar colors when light/dark mode toggles."""
-        style_mpl_toolbar(self.toolbar, self.canvas)
-        self._replot()
-
     # ── Plotting & Readouts ──────────────────────────────────────────────
 
     def _replot(self):
         c = theme.current_colors()
-        dose_color = c["accent_hi"] if theme.current_mode() == "dark" else c["accent"]
+        dose_color = c["accent_hi"]
         hu_color = c["warn"]
 
         p = self._profile

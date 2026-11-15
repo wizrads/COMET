@@ -226,9 +226,6 @@ class BasePanel(QWidget):
     def on_study_changed(self) -> None:
         """Called when the loaded CT, structures, target PTV, or dose updates."""
 
-    def on_theme_changed(self) -> None:
-        """Called when the application switches between Dark and Light modes."""
-
     def is_ready(self) -> tuple[bool, str] | None:
         """Return ``(ok, tooltip)`` for the tab readiness checkmark, or ``None``."""
         return None

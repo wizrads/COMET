@@ -5,7 +5,7 @@
 A PySide6 + VTK treatment-planning shell for clinical and preclinical (UHDR /
 small-animal) FLASH radiotherapy with centered five-tab navigation (`Home`,
 `CT`, `Collimator`, `Monte Carlo`, `DVH`), clinical Arial typography, and a
-dark/light clinical theme (`Ctrl+D`). The CT tab is a 2×2 MPR + 3D viewer with a
+dark clinical theme. The CT tab is a 2×2 MPR + 3D viewer with a
 five-section accordion sidebar; `Collimator` extracts BEV apertures over a
 radiograph DRR portal, `Monte Carlo` composes and runs TOPAS simulations without
 modifying user templates, and `DVH` computes cached DVHs, live reactive DRVHs,
@@ -50,9 +50,9 @@ The `flash_tps` conda env lacks PySide6; use
 
 ```
 main.py                  Entry point — QApplication, theme init, MainWindow, optional CT preload
-main_window.py           MainWindow shell — tabs, menubar, theme toggle, study actions,
+main_window.py           MainWindow shell — tabs, menubar, study actions,
                          workflow status, CenteredTabs, macOS helpers, Qt message filter
-theme.py                 Dark/light clinical palette, QSS stylesheet, style_mpl(), persistence
+theme.py                 Dark clinical palette, QSS stylesheet, style_mpl()
 session.py               Save / Open Study (.yaml + drawn contours .npz sidecar)
 utils.py                 Pure-Python / SimpleITK array readers (read_dicom_arrays,
                          read_nifti_arrays), canonical LPS orientation helpers, save_nifti,
@@ -98,8 +98,7 @@ template.
 
 ## Tab order
 
-Centered tab bar above the content frame with a top-right `Light` / `Dark`
-theme toggle (`Ctrl+D`). `Ctrl+1`…`Ctrl+5` jump to the corresponding tab via
+Centered tab bar above the content frame. `Ctrl+1`…`Ctrl+5` jump to the corresponding tab via
 `MainWindow.navigate_to(key)`.
 
 | Key   | Tab label   | Menu label  | Panel           |
@@ -390,14 +389,14 @@ Covered by `tests/test_dose_coverage.py`.
 the coverage alongside it, so all three call sites (both DVH paths and
 `_compute_dvh_stat`) share one implementation.
 
-UI: matplotlib `FigureCanvasQTAgg` + streamlined Light/Dark-tinted
+UI: matplotlib `FigureCanvasQTAgg` + streamlined dark-tinted
 `NavigationToolbar2QT` (`Home`, `Back`, `Forward`, `Pan`, `Zoom`, `Save`),
 structure-list sidebar with color-swatch checkboxes, DVH and live-reactive UHDR
 DRVH tabs (`T_total = (N_p - 1)/PRF + tau`, `103.5%` ceiling so `100%` plateaus
 never clip, hairline crosshair hover readout, scroll-wheel zoom / double-click
 reset, and clickable table-row curve highlighting), CSV export, and white-canvas
 publication PDF export (`panels/figures.py`). Resampled masks are cached per
-structure/dose grid so checkbox, axis, highlight, and theme switches do zero VTK
+structure/dose grid so checkbox, axis, and highlight switches do zero VTK
 reslices. `adaptive_dose_floor()` (`TPS-003`) keeps the `0.01 Gy` noise floor for
 clinical (`>= 1 Gy`) plans while scaling to `0.1%` of `max_dose` for raw
 sub-cGy Monte Carlo runs, and `format_dose_stat()` / `format_volume_cc()`

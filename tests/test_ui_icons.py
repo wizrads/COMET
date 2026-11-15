@@ -53,15 +53,12 @@ def _assert_rgb_close(actual: tuple[int, int, int], expected_hex: str, tol: int 
 @pytest.fixture(scope="module")
 def main_win():
     app = _app()
-    orig = theme.current_mode()
-    theme.apply_theme(app, "dark")
+    theme.apply_theme(app)
     w = MainWindow()
     w.resize(1400, 900)
     w.show()
     _settle(app)
     yield w, app
-    theme.apply_theme(app, orig)
-    QSettings("FLASH_TPS", "CTViewer").setValue("theme_mode", orig)
     w.ct_panel.cleanup()
     w.close()
 
@@ -77,7 +74,7 @@ def test_all_vector_glyphs_render_hidpi_and_cache():
         "ct", "structures", "dose", "film", "gamma", "ruler", "line_profile", "fit",
         "reset", "pin", "goto", "draw", "undo", "interpolate", "trash", "clear",
         "normalize", "target", "crosshair", "aperture", "send", "preview", "play", "stop",
-        "refresh", "compute", "pulse", "sun", "moon",
+        "refresh", "compute", "pulse",
     }
     assert required.issubset(set(icons.ICON_NAMES))
 
@@ -97,17 +94,8 @@ def test_all_vector_glyphs_render_hidpi_and_cache():
         assert ico_a is ico_b
 
 
-def test_common_buttons_menus_and_theme_toggle_have_icons(main_win):
-    w, app = main_win
-    if theme.current_mode() != "dark":
-        w._on_toggle_theme()
-        _settle(app)
-
-    # Top-bar theme toggle
-    assert not w.theme_button.icon().isNull()
-    assert w.theme_button.iconSize() == QSize(13, 13)
-    assert w.theme_button.property("_icon_name") == "sun"
-    assert int(np.count_nonzero(_icon_rgba(w.theme_button.icon(), QSize(13, 13))[:, :, 3] > 0)) > 20
+def test_common_buttons_and_menus_have_icons(main_win):
+    w, _app_inst = main_win
 
     # File & View menu actions
     file_actions = {
@@ -138,7 +126,7 @@ def test_common_buttons_menus_and_theme_toggle_have_icons(main_win):
         for a in w._view_menu.actions()
         if not a.isSeparator()
     }
-    for label in ("Switch Theme", "Reset Window/Level", "Toggle Rulers"):
+    for label in ("Reset Window/Level", "Toggle Rulers", "Toggle Full Screen"):
         act = view_actions[label]
         assert not act.icon().isNull(), f"View menu action {label!r} missing icon"
 
@@ -251,14 +239,9 @@ def test_common_buttons_menus_and_theme_toggle_have_icons(main_win):
     assert by_lbl["Load into CT & DVH"].property("_icon_name") == "dose"
 
 
-def test_theme_toggle_retints_secondary_icons_and_keeps_primary_white(main_win):
-    w, app = main_win
-    if theme.current_mode() != "dark":
-        w._on_toggle_theme()
-        _settle(app)
-
+def test_secondary_icons_use_dark_ink_and_primary_stay_white(main_win):
+    w, _app_inst = main_win
     dark_ink = theme.DARK["text"]
-    light_ink = theme.LIGHT["text"]
 
     dvh_csv_btn = next(
         b for b in w.dvh_panel.findChildren(QPushButton) if b.text() == "Export CSV…"
@@ -280,7 +263,6 @@ def test_theme_toggle_retints_secondary_icons_and_keeps_primary_white(main_win):
         w.dvh_panel._btn_compute_drvh,
     ]
 
-    # Synthetic #primaryButton check for Save Study / Send to Monte Carlo labels as well
     synth_host = QWidget(w)
     synth_host.hide()
     synth_save = QPushButton("Save Study", synth_host)
@@ -290,12 +272,6 @@ def test_theme_toggle_retints_secondary_icons_and_keeps_primary_white(main_win):
     icons.apply_dialog_icons(synth_host)
 
     try:
-        # 1) Dark mode: secondary buttons use dark_ink (#e6e9ef), primary buttons use #ffffff
-        assert w.theme_button.property("_icon_name") == "sun"
-        _assert_rgb_close(
-            _dominant_rgb(_icon_rgba(w.theme_button.icon(), w.theme_button.iconSize())),
-            dark_ink,
-        )
         for btn in secondary_btns:
             assert btn.objectName() != "primaryButton"
             _assert_rgb_close(_dominant_rgb(_icon_rgba(btn.icon(), btn.iconSize())), dark_ink)
@@ -304,42 +280,15 @@ def test_theme_toggle_retints_secondary_icons_and_keeps_primary_white(main_win):
             assert btn.objectName() == "primaryButton"
             _assert_rgb_close(_dominant_rgb(_icon_rgba(btn.icon(), btn.iconSize())), "#ffffff")
 
+        for act in w._file_menu.actions():
+            if not act.isSeparator() and not act.icon().isNull():
+                _assert_rgb_close(_dominant_rgb(_icon_rgba(act.icon(), QSize(16, 16))), dark_ink)
+
         # Stop button keeps semantic red
         _assert_rgb_close(
             _dominant_rgb(_icon_rgba(w.mc_panel._btn_stop.icon(), w.mc_panel._btn_stop.iconSize())),
             icons.STOP_ICON_HEX,
         )
-
-        # 2) Toggle to Light mode: secondary buttons & menu actions re-tint to light_ink (#171a21)
-        w._on_toggle_theme()
-        _settle(app)
-        assert theme.current_mode() == "light"
-        assert w.theme_button.property("_icon_name") == "moon"
-        _assert_rgb_close(
-            _dominant_rgb(_icon_rgba(w.theme_button.icon(), w.theme_button.iconSize())),
-            light_ink,
-        )
-
-        for btn in secondary_btns:
-            _assert_rgb_close(_dominant_rgb(_icon_rgba(btn.icon(), btn.iconSize())), light_ink)
-
-        for act in w._file_menu.actions():
-            if not act.isSeparator() and not act.icon().isNull():
-                _assert_rgb_close(_dominant_rgb(_icon_rgba(act.icon(), QSize(16, 16))), light_ink)
-
-        # Primary buttons stay crisp white (#ffffff) in Light mode too
-        for btn in (*primary_btns, synth_save, synth_send):
-            _assert_rgb_close(_dominant_rgb(_icon_rgba(btn.icon(), btn.iconSize())), "#ffffff")
-
-        # 3) Toggle back to Dark mode
-        w._on_toggle_theme()
-        _settle(app)
-        assert theme.current_mode() == "dark"
-        assert w.theme_button.property("_icon_name") == "sun"
-        for btn in secondary_btns:
-            _assert_rgb_close(_dominant_rgb(_icon_rgba(btn.icon(), btn.iconSize())), dark_ink)
-        for btn in (*primary_btns, synth_save, synth_send):
-            _assert_rgb_close(_dominant_rgb(_icon_rgba(btn.icon(), btn.iconSize())), "#ffffff")
     finally:
         synth_host.setParent(None)
         synth_host.deleteLater()
@@ -384,29 +333,25 @@ def test_top_navigation_tabs_have_theme_aware_icons(main_win):
     try:
         w.navigate_to("home")
         _settle(app)
-        for target_mode in ("dark", "light", "dark"):
-            if theme.current_mode() != target_mode:
-                w._on_toggle_theme()
-                _settle(app)
-            colors = theme.current_colors()
-            for idx in range(w.tabs.count()):
-                ico = w.tabs.tabIcon(idx)
-                assert not ico.isNull(), f"Tab {idx} ({w.tabs.tabText(idx)!r}) missing icon"
-                rgba = _icon_rgba(ico, QSize(16, 16))
-                assert int(np.count_nonzero(rgba[:, :, 3] > 0)) > 20
-                expected_hex = (
-                    colors["ready"]
-                    if w._tab_ready.get(idx)
-                    else (colors["title"] if idx == w.tabs.currentIndex() else colors["muted"])
-                )
-                _assert_rgb_close(_dominant_rgb(rgba), expected_hex)
+        colors = theme.current_colors()
+        for idx in range(w.tabs.count()):
+            ico = w.tabs.tabIcon(idx)
+            assert not ico.isNull(), f"Tab {idx} ({w.tabs.tabText(idx)!r}) missing icon"
+            rgba = _icon_rgba(ico, QSize(16, 16))
+            assert int(np.count_nonzero(rgba[:, :, 3] > 0)) > 20
+            expected_hex = (
+                colors["ready"]
+                if w._tab_ready.get(idx)
+                else (colors["title"] if idx == w.tabs.currentIndex() else colors["muted"])
+            )
+            _assert_rgb_close(_dominant_rgb(rgba), expected_hex)
     finally:
         w.tabs.setCurrentIndex(orig_idx)
         _settle(app)
 
 
 def test_all_collapsible_section_headers_have_real_icons(main_win):
-    w, app = main_win
+    w, _app_inst = main_win
     panel_counts = (
         ("ct", w.ct_panel, 9),
         ("cc", w.cc_panel, 4),
@@ -415,27 +360,23 @@ def test_all_collapsible_section_headers_have_real_icons(main_win):
         ("seg", w.extension_panels["seg"], 5),
     )
 
-    for target_mode in ("dark", "light", "dark"):
-        if theme.current_mode() != target_mode:
-            w._on_toggle_theme()
-            _settle(app)
-        expected_ink = theme.current_colors()["text"]
+    expected_ink = theme.current_colors()["text"]
 
-        for name, panel, expected_n in panel_counts:
-            headers = panel.findChildren(QToolButton, "sectionHeader")
-            assert len(headers) == expected_n, (
-                f"{name} expected {expected_n} sectionHeader buttons, got {len(headers)}"
+    for name, panel, expected_n in panel_counts:
+        headers = panel.findChildren(QToolButton, "sectionHeader")
+        assert len(headers) == expected_n, (
+            f"{name} expected {expected_n} sectionHeader buttons, got {len(headers)}"
+        )
+        for hdr in headers:
+            assert hdr.text()[:1] in ("▾", "▸"), f"Unexpected prefix in {hdr.text()!r}"
+            assert not hdr.icon().isNull(), f"{name} header {hdr.text()!r} missing icon"
+            sz = hdr.iconSize()
+            assert sz.width() >= 12 and sz.height() >= 12, (
+                f"{name} header {hdr.text()!r} still using tiny icon {sz}"
             )
-            for hdr in headers:
-                assert hdr.text()[:1] in ("▾", "▸"), f"Unexpected prefix in {hdr.text()!r}"
-                assert not hdr.icon().isNull(), f"{name} header {hdr.text()!r} missing icon"
-                sz = hdr.iconSize()
-                assert sz.width() >= 12 and sz.height() >= 12, (
-                    f"{name} header {hdr.text()!r} still using tiny icon {sz}"
-                )
-                rgba = _icon_rgba(hdr.icon(), sz)
-                assert int(np.count_nonzero(rgba[:, :, 3] > 0)) > 20
-                _assert_rgb_close(_dominant_rgb(rgba), expected_ink)
+            rgba = _icon_rgba(hdr.icon(), sz)
+            assert int(np.count_nonzero(rgba[:, :, 3] > 0)) > 20
+            _assert_rgb_close(_dominant_rgb(rgba), expected_ink)
 
 
 def test_app_logo_pixmap_exterior_transparent_and_interior_bolt_white(main_win):

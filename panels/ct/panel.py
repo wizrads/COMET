@@ -43,17 +43,9 @@ VIEWPORTS = {
     "3D":       (0.5, 0.0, 1.0, 0.5),
 }
 
-# Radiology viewports stay dark in both themes to preserve diagnostic HU contrast:
-# #0a0c0f in dark mode, #0b0d10 in light mode.
-_VIEWPORT_BG = {
-    "dark":  (10 / 255.0, 12 / 255.0, 15 / 255.0),
-    "light": (11 / 255.0, 13 / 255.0, 16 / 255.0),
-}
-
-_BAR_ACCENTS = {
-    "dark":  {"Axial": "#60a5fa", "Coronal": "#34d399", "Sagittal": "#f87171"},
-    "light": {"Axial": "#2563eb", "Coronal": "#059669", "Sagittal": "#dc2626"},
-}
+# Dark radiology viewport background (#0a0c0f) to preserve diagnostic HU contrast.
+_VIEWPORT_BG = (10 / 255.0, 12 / 255.0, 15 / 255.0)
+_BAR_ACCENTS = {"Axial": "#60a5fa", "Coronal": "#34d399", "Sagittal": "#f87171"}
 
 
 class _VtkArea(QWidget):
@@ -463,13 +455,10 @@ class CTViewerPanel(
 
     @staticmethod
     def _viewport_bg():
-        mode = theme.current_mode() if hasattr(theme, "current_mode") else "dark"
-        return _VIEWPORT_BG.get(mode, _VIEWPORT_BG["dark"])
+        return _VIEWPORT_BG
 
     def _apply_chrome_theme(self):
         c = theme.current_colors()
-        mode = theme.current_mode()
-        accents = _BAR_ACCENTS.get(mode, _BAR_ACCENTS["dark"])
 
         if hasattr(self, "_busy_strip"):
             self._busy_strip.setStyleSheet(
@@ -489,19 +478,8 @@ class CTViewerPanel(
             lbl = self._slice_bar_labels.get(name)
             if lbl is not None:
                 lbl.setStyleSheet(
-                    f"color: {accents[name]}; background: transparent; border: none;"
+                    f"color: {_BAR_ACCENTS[name]}; background: transparent; border: none;"
                 )
-
-    def on_theme_changed(self):
-        """Refresh toolbar/slice-bar palette and radiology viewport backgrounds."""
-        self._apply_chrome_theme()
-        bg = self._viewport_bg()
-        for attr in ("ren_axial", "ren_coronal", "ren_sagittal", "ren_3d"):
-            ren = getattr(self, attr, None)
-            if ren is not None:
-                ren.SetBackground(*bg)
-        if self.isVisible():
-            self._render()
 
     # ------------------------------------------------------------------
     # Renderer & overlay slice-bar geometry

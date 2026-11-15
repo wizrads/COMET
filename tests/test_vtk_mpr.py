@@ -26,7 +26,7 @@ from main_window import MainWindow  # noqa: E402
 
 def _app():
     app = QApplication.instance() or QApplication([])
-    theme.apply_theme(app, "dark")
+    theme.apply_theme(app)
     return app
 
 
@@ -65,7 +65,7 @@ def ct_window(tmp_path):
     yield app, win, win.ct_panel, tmp_path
     win.ct_panel.cleanup()
     win.close()
-    theme.apply_theme(app, "dark")
+    theme.apply_theme(app)
     _settle(app, 2)
 
 
@@ -282,12 +282,7 @@ def test_viewport_hit_coord_readout_rcf_theme_and_cleanup(ct_window):
     ct._clear_rcf_overlay()
     assert ct.rcf_actor is None
 
-    # Theme switch keeps radiology viewports dark in both modes.
-    theme.apply_theme(app, "light")
-    ct.on_theme_changed()
-    assert max(ct.ren_axial.GetBackground()) < 0.10
-    theme.apply_theme(app, "dark")
-    ct.on_theme_changed()
+    # Radiology viewports stay dark.
     assert max(ct.ren_axial.GetBackground()) < 0.10
 
     # Reloading CT detaches old slice plane interactors, and cleanup() removes all observers.

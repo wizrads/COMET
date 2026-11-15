@@ -1,15 +1,13 @@
-"""FLASH TPS — minimalist clinical theme with dark and light modes.
+"""FLASH TPS — minimalist dark clinical theme.
 
-Call :func:`apply_theme` on the QApplication right after creation;
-:func:`toggle_theme` switches between dark and light modes and persists the
-choice via QSettings. Panels and plots can read :func:`current_colors` or call
-:func:`style_mpl` to style Matplotlib figures cleanly.
+Call :func:`apply_theme` on the QApplication right after creation. Panels and
+plots can read :func:`current_colors` or call :func:`style_mpl` to style
+Matplotlib figures cleanly.
 """
 
-from PySide6.QtCore import QSettings
 from PySide6.QtGui import QColor, QFont, QPalette
 
-# ── Palettes ────────────────────────────────────────────────────────────────
+# ── Palette ─────────────────────────────────────────────────────────────────
 DARK = {
     "bg":                "#0f1115",
     "bg_alt":            "#15181e",
@@ -46,56 +44,11 @@ DARK = {
     "title":             "#f1f3f7",
 }
 
-LIGHT = {
-    "bg":                "#f7f8fa",
-    "bg_alt":            "#ffffff",
-    "card":              "#ffffff",
-    "card_hi":           "#f0f2f6",
-    "border":            "#e2e6ee",
-    "border_hi":         "#cfd5e2",
-    "accent":            "#2563eb",
-    "accent_hi":         "#3b82f6",
-    "accent_soft":       "#2563eb",
-    "text":              "#171a21",
-    "muted":             "#636c7a",
-    "disabled":          "#9ba3b0",
-    "ready":             "#16a34a",
-    "warn":              "#b45309",
-    "btn":               "#eef1f6",
-    "btn_border":        "#d5dce8",
-    "btn_hover":         "#e5eaf3",
-    "btn_border_hover":  "#b8c2d4",
-    "btn_pressed":       "#dce3ee",
-    "btn_disabled":      "#f4f6fa",
-    "home_btn":          "#ffffff",
-    "home_btn_hover":    "#f3f5f9",
-    "home_btn_pressed":  "#e6ebf3",
-    "primary_hover":     "#1d4ed8",
-    "primary_pressed":   "#1e40af",
-    "chip":              "#f1f4f9",
-    "tab_hover":         "#eef1f6",
-    "tab_active":        "#ffffff",
-    "tab_active_border": "#d5dce8",
-    "sel":               "#e6effd",
-    "scroll":            "#c8cfd9",
-    "header_on":         "#ecedf2",
-    "title":             "#111318",
-}
-
-# Backward-compat alias (dark palette).
 COLORS = DARK
-
-_SETTINGS_ORG = "FLASH TPS"
-_SETTINGS_APP = "FLASH TPS"
-_state = {"mode": "dark"}
-
-
-def current_mode():
-    return _state["mode"]
 
 
 def current_colors():
-    return LIGHT if _state["mode"] == "light" else DARK
+    return DARK
 
 
 def _rgba(hex_color, alpha):
@@ -383,26 +336,6 @@ QLabel#topBarBrandText {{
     color: {c['title']};
     font-size: 12px;
     font-weight: 700;
-}}
-QToolButton#themeToggle {{
-    background: {c['btn']};
-    border: 1px solid {c['btn_border']};
-    border-radius: 5px;
-    padding: 2px 9px;
-    margin: 2px 8px;
-    min-height: 16px;
-    color: {c['muted']};
-    font-size: 12px;
-    font-weight: 500;
-}}
-QToolButton#themeToggle:hover {{
-    background: {c['btn_hover']};
-    border-color: {c['btn_border_hover']};
-    color: {c['text']};
-}}
-QToolButton#themeToggle:pressed {{
-    background: {c['btn_pressed']};
-    border-color: {c['btn_border']};
 }}
 
 /* ── Collapsible sidebar sections ─────────────────────────────────────── */
@@ -731,20 +664,14 @@ def style_mpl(fig, axes=None, grid=True):
     return c
 
 
-def apply_theme(app, mode=None):
-    """Apply the FLASH TPS clinical theme (``"dark"`` or ``"light"``)."""
-    if mode is None:
-        mode = QSettings(_SETTINGS_ORG, _SETTINGS_APP).value("theme_mode", "dark")
-    if mode not in ("dark", "light"):
-        mode = "dark"
-    _state["mode"] = mode
-
+def apply_theme(app):
+    """Apply the FLASH TPS dark clinical theme."""
     app.setStyle("Fusion")
     base_font = QFont("Arial", 10)
     base_font.setFamilies(["Arial", "Helvetica Neue", "Helvetica"])
     app.setFont(base_font)
 
-    c = current_colors()
+    c = DARK
     pal = QPalette()
     pal.setColor(QPalette.Window, QColor(c["bg"]))
     pal.setColor(QPalette.WindowText, QColor(c["text"]))
@@ -764,11 +691,3 @@ def apply_theme(app, mode=None):
         pal.setColor(QPalette.Disabled, role, QColor(c["disabled"]))
     app.setPalette(pal)
     app.setStyleSheet(_qss(c))
-
-
-def toggle_theme(app):
-    """Switch between dark and light mode, persist, and return the new mode."""
-    new_mode = "light" if _state["mode"] == "dark" else "dark"
-    apply_theme(app, new_mode)
-    QSettings(_SETTINGS_ORG, _SETTINGS_APP).setValue("theme_mode", new_mode)
-    return new_mode

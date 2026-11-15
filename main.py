@@ -63,7 +63,7 @@ def main():
 
     window = MainWindow(enable_examples=enable_examples)
     window.fit_to_screen()
-    window.showMaximized()
+    window.showFullScreen()
     window.raise_()
     window.activateWindow()
     window.ct_panel.vtk_widget.Initialize()

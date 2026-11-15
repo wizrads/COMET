@@ -195,7 +195,7 @@ def film_ct_env(tmp_path):
         ct._gamma_window.close()
     ct.cleanup()
     win.close()
-    theme.apply_theme(app, "dark")
+    theme.apply_theme(app)
     _settle(app, 2)
 
 
@@ -413,12 +413,6 @@ def test_click_updates_1d_crosshair_theme_exports_and_terminology(film_ct_env):
     assert abs(b_ref.y0 - b_film.y0) < 0.02 and abs(b_film.y0 - b_gamma.y0) < 0.02
     assert b_prof.y1 < b_ref.y0
     assert b_prof.width > 0.80  # Full-width bottom profile row
-
-    # Theme toggle updates GammaWindow cleanly via QApplication.topLevelWidgets()
-    win._on_toggle_theme()
-    _settle(app)
-    win._on_toggle_theme()
-    _settle(app)
 
     # CSV and publication PDF exports produce valid non-empty files
     csv_out = tmp_path / "gamma_out.csv"
@@ -710,5 +704,5 @@ def test_mouse_phantom_study_real_noisy_topas_dose_regression(tmp_path):
             ct._gamma_window.close()
         ct.cleanup()
         win.close()
-        theme.apply_theme(app, "dark")
+        theme.apply_theme(app)
         _settle(app, 2)

@@ -278,10 +278,9 @@ def test_workspace_api_exact_arrays_structures_and_uhdr(tmp_path):
         w.close()
 
 
-def test_extension_discovery_flash_biology_math_theme_and_session_roundtrip(tmp_path, monkeypatch):
+def test_extension_discovery_flash_biology_math_and_session_roundtrip(tmp_path, monkeypatch):
     app = _app()
-    orig_mode = theme.current_mode()
-    theme.apply_theme(app, "dark")
+    theme.apply_theme(app)
 
     studies_dir = tmp_path / "studies"
     monkeypatch.setattr(session, "get_studies_dir", lambda: studies_dir)
@@ -307,14 +306,11 @@ def test_extension_discovery_flash_biology_math_theme_and_session_roundtrip(tmp_
         "    auto_mount = True\n"
         "    def _build(self):\n"
         "        self.calls = 0\n"
-        "        self.themes = 0\n"
         "        lay = QVBoxLayout(self)\n"
         "        self.lbl = QLabel('probe')\n"
         "        lay.addWidget(self.lbl)\n"
         "    def on_study_changed(self):\n"
-        "        self.calls += 1\n"
-        "    def on_theme_changed(self):\n"
-        "        self.themes += 1\n",
+        "        self.calls += 1\n",
         encoding="utf-8",
     )
 
@@ -467,12 +463,6 @@ def test_extension_discovery_flash_biology_math_theme_and_session_roundtrip(tmp_
         finally:
             set_sidebar_width(orig_sb)
 
-        # Theme switch (Dark <-> Light)
-        w._on_toggle_theme()
-        _settle(app, 2)
-        w._on_toggle_theme()
-        _settle(app, 2)
-
         # Session YAML save & restore into a fresh MainWindow() (where bio starts unmounted)
         bio.normal_fmf_spin.setValue(0.65)
         bio.tumor_ab_spin.setValue(12.0)
@@ -497,8 +487,6 @@ def test_extension_discovery_flash_biology_math_theme_and_session_roundtrip(tmp_
         assert bio_r.metric_combo.currentText() == "EQD2 (Gy)"
         assert len(bio_r._results) == 3
     finally:
-        theme.apply_theme(app, orig_mode)
-        QSettings("FLASH_TPS", "CTViewer").setValue("theme_mode", orig_mode)
         if w_restored is not None:
             w_restored.ct_panel.cleanup()
             w_restored.close()

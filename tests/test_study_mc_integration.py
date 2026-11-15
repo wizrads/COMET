@@ -87,8 +87,7 @@ def isolated_tps_env(tmp_path, monkeypatch):
     monkeypatch.setattr("panels.monte_carlo.MonteCarloPanel._CFG_PATH", mc_cfg_path)
 
     app = _app()
-    orig_theme = theme.current_mode()
-    theme.apply_theme(app, "dark")
+    theme.apply_theme(app)
 
     win = MainWindow()
     win.resize(1320, 860)
@@ -106,8 +105,6 @@ def isolated_tps_env(tmp_path, monkeypatch):
             proc.wait(timeout=2)
     win.ct_panel.cleanup()
     win.close()
-    theme.apply_theme(app, orig_theme)
-    QSettings("FLASH_TPS", "CTViewer").setValue("theme_mode", orig_theme)
     _settle(app, 2)
 
 

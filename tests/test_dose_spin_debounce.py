@@ -44,7 +44,6 @@ def ct_with_spy(tmp_path, monkeypatch):
     monkeypatch.setattr(DoseMixin, "_rebuild_dose_vtk", _spy_rebuild)
 
     app = _app()
-    orig_theme = theme.current_mode()
 
     win = MainWindow()
     win.show()
@@ -66,8 +65,6 @@ def ct_with_spy(tmp_path, monkeypatch):
 
     ct.cleanup()
     win.close()
-    theme.apply_theme(app, orig_theme)
-    QSettings("FLASH_TPS", "CTViewer").setValue("theme_mode", orig_theme)
     _settle(app, 2)
 
 

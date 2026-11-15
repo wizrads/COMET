@@ -390,6 +390,8 @@ class InteractionMixin:
             and self.ref_point_btn.isChecked()
         ):
             self.ref_point_btn.setChecked(False)
+        elif key == "Escape" and self.app.isFullScreen():
+            self.app.toggle_fullscreen()
         elif key in ("q", "Q", "Escape"):
             self.app.close()
 

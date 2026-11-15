@@ -24,7 +24,7 @@ from panels.base import BasePanel, stabilize_sidebar_scroll
 
 
 def test_no_letter_spacing():
-    assert all("letter-spacing" not in theme._qss(c) for c in (theme.DARK, theme.LIGHT))
+    assert "letter-spacing" not in theme._qss(theme.DARK)
 
 
 def test_home_boxes_fit_content():
@@ -44,7 +44,7 @@ def test_main_window_launches_filling_screen():
 
     src = inspect.getsource(app_entry.main)
     assert "window.fit_to_screen()" in src
-    assert "window.showMaximized()" in src
+    assert "window.showFullScreen()" in src
 
     app = _app()
     screen = QGuiApplication.screenAt(QCursor.pos()) or app.primaryScreen()
@@ -54,12 +54,13 @@ def test_main_window_launches_filling_screen():
     w = MainWindow()
     try:
         assert w.size() == avail.size()
-        w.fit_to_screen()
-        w.showMaximized()
-        _settle(app, 8)
-        assert w.isMaximized() or w.frameGeometry().size() == avail.size()
-        assert w.frameGeometry().width() == avail.width()
-        assert w.frameGeometry().height() == avail.height()
+        assert callable(getattr(w, "toggle_fullscreen", None))
+        view_labels = [
+            a.text().replace("&", "").strip()
+            for a in w._view_menu.actions()
+            if not a.isSeparator()
+        ]
+        assert "Toggle Full Screen" in view_labels
     finally:
         w.ct_panel.cleanup()
         w.close()

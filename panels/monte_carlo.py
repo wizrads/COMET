@@ -941,13 +941,6 @@ class MonteCarloPanel(BasePanel):
         super().resizeEvent(event)
         self._apply_preflight_elision()
 
-    def on_theme_changed(self):
-        """Refresh console viewport, state badge, and pre-flight summary on theme toggle."""
-        self.console_output.viewport().update()
-        self._apply_run_badge_style()
-        self._update_labels()
-        self._refresh_preflight_summary()
-
     def _apply_preflight_elision(self):
         for lbl in getattr(self, "_pf_labels", ()):
             lbl._refresh_elision()
