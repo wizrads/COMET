@@ -377,7 +377,7 @@ class StructuresMixin:
             contour_actor.SetPosition(0.0, 0.0, 0.08)
             contour_actor.PickableOff()
             renderer.AddActor(contour_actor)
-            renderer.ResetCameraClippingRange()
+            self._reset_mpr_clipping(renderer)
 
             overlays[view_name] = {
                 "actor": fill_actor,
@@ -413,7 +413,7 @@ class StructuresMixin:
             self._update_isodose_overlay(view_name)
         if getattr(self, "ref_point_world", None) is not None and hasattr(self, "_sync_ref_point_ring"):
             self._sync_ref_point_ring(view_name)
-        d["renderer"].ResetCameraClippingRange()
+        self._reset_mpr_clipping(d["renderer"])
 
     # ------------------------------------------------------------------
     # Visibility / opacity / fill handlers
@@ -439,7 +439,7 @@ class StructuresMixin:
             if ov.get("contour_actor") is not None:
                 ov["contour_actor"].SetVisibility(visible)
             if visible and view_name in self.views:
-                self.views[view_name]["renderer"].ResetCameraClippingRange()
+                self._reset_mpr_clipping(self.views[view_name]["renderer"])
         _render_panel(self)
 
     def _on_struct_item_changed(self, item):
@@ -499,7 +499,7 @@ class StructuresMixin:
         if hasattr(self, "ren_3d") and self.ren_3d is not None:
             self.ren_3d.ResetCameraClippingRange()
         for d in self.views.values():
-            d["renderer"].ResetCameraClippingRange()
+            self._reset_mpr_clipping(d["renderer"])
         if getattr(self, "_isodose_body_name", None) and hasattr(self, "_update_isodose_overlay"):
             for view_name in getattr(self, "isodose_actors", {}):
                 self._update_isodose_overlay(view_name)
