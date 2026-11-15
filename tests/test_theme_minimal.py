@@ -1,10 +1,12 @@
 """Tests for minimalist dark clinical theme and style_mpl."""
 
 from matplotlib.figure import Figure
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QLabel, QWidget
 from test_ui_smooth import _app, _settle  # sets QT_API / QVTKRWIBase
 
 import theme
-from main_window import MainWindow
+from main_window import CenteredTabs, MainWindow, _CornerBalanceWidget
 from panels.ai import AIPanel
 
 
@@ -138,3 +140,95 @@ def test_compact_top_bar_and_modern_buttons():
     finally:
         w.ct_panel.cleanup()
         w.close()
+
+
+def _assert_tabs_centered(w: MainWindow, context: str) -> None:
+    bar = w.tabs.tabBar()
+    count = bar.count()
+    assert count >= 5, f"{context}: unexpected tab count {count}"
+    first_left = bar.mapTo(w, bar.tabRect(0).topLeft()).x()
+    last_right = bar.mapTo(w, bar.tabRect(count - 1).topRight()).x() + 1
+    last_right_margin = w.width() - last_right
+    center_err = abs(bar.geometry().center().x() - w.tabs.rect().center().x())
+    margin_err = abs(first_left - last_right_margin)
+    assert center_err <= 2, (
+        f"{context}: tabBar center={bar.geometry().center().x()} "
+        f"vs tabs center={w.tabs.rect().center().x()} (err={center_err})"
+    )
+    assert margin_err <= 2, (
+        f"{context}: first_left={first_left} vs last_right_margin={last_right_margin} "
+        f"(err={margin_err})"
+    )
+
+
+def test_top_tab_bar_centered_across_sizes_and_tab_counts():
+    app = _app()
+    theme.apply_theme(app)
+    w = MainWindow()
+    w.show()
+    _settle(app)
+    try:
+        assert w.tabs.cornerWidget(Qt.TopLeftCorner) is w.brand_widget
+        assert w.tabs.cornerWidget(Qt.TopRightCorner) is w.brand_balance_widget
+        assert w.brand_balance_widget.testAttribute(Qt.WA_TransparentForMouseEvents)
+
+        configs = (
+            ("5_core", lambda: (w.set_extension_mounted("bio", False), w.set_extension_mounted("seg", False)), 5),
+            ("6_seg", lambda: (w.set_extension_mounted("bio", False), w.set_extension_mounted("seg", True)), 6),
+            ("7_bio", lambda: (w.set_extension_mounted("seg", True), w.set_extension_mounted("bio", True)), 7),
+        )
+        for win_w, win_h in ((1400, 900), (1512, 945)):
+            w.resize(win_w, win_h)
+            _settle(app)
+            for name, setup_fn, expected_count in configs:
+                setup_fn()
+                _settle(app)
+                assert w.tabs.count() == expected_count
+                _assert_tabs_centered(w, f"{win_w}x{win_h}/{name}/pre")
+                w.update_workflow_status()
+                _settle(app)
+                _assert_tabs_centered(w, f"{win_w}x{win_h}/{name}/post")
+                w.tabs.setTabText(1, "✓ CT")
+                _settle(app)
+                _assert_tabs_centered(w, f"{win_w}x{win_h}/{name}/relabel")
+    finally:
+        w.ct_panel.cleanup()
+        w.close()
+
+
+def test_centered_tabs_narrow_window_shrinks_right_balance():
+    app = _app()
+    theme.apply_theme(app)
+    tabs = CenteredTabs()
+    left = QLabel("FLASH")
+    left.setFixedSize(77, 26)
+    right = _CornerBalanceWidget()
+    tabs.setCornerWidget(left, Qt.TopLeftCorner)
+    tabs.setCornerWidget(right, Qt.TopRightCorner)
+    for label in ("Home", "CT", "Collimator", "Monte Carlo", "DVH", "Auto-Seg"):
+        tabs.addTab(QWidget(), label)
+    tabs.resize(1200, 400)
+    tabs.show()
+    _settle(app)
+    try:
+        bar = tabs.tabBar()
+        tab_w = bar.sizeHint().width()
+        left_w = max(left.width(), left.sizeHint().width())
+        assert right.width() > 0
+
+        # Narrow enough that tab_w + 2 * left_w > tabs.width(), leaving partial balance space
+        partial_w = tab_w + left_w + 20
+        tabs.resize(partial_w, 400)
+        _settle(app)
+        assert right.width() == max(0, tabs.width() - left_w - tab_w)
+        assert bar.width() == tab_w
+        assert bar.x() + 2 >= left.geometry().right() + 1
+
+        # Narrower still: balance shrinks to 0 without overlapping left corner
+        tight_w = tab_w + left_w - 10
+        tabs.resize(tight_w, 400)
+        _settle(app)
+        assert right.width() == 0
+        assert bar.x() + 2 >= left.geometry().right() + 1
+    finally:
+        tabs.close()

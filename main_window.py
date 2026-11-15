@@ -3,7 +3,7 @@
 from pathlib import Path
 import sys
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt
+from PySide6.QtCore import QBuffer, QByteArray, QEvent, QIODevice, QSize, Qt
 from PySide6.QtGui import QAction, QColor, QCursor, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
@@ -13,6 +13,8 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QMessageBox,
+    QStyle,
+    QStyleOptionTabWidgetFrame,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -137,14 +139,126 @@ def activate_macos_app():
         pass
 
 
+class _CornerBalanceWidget(QWidget):
+    """Transparent right-corner spacer whose sizeHint tracks the target size."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._target_size = QSize(0, 1)
+        self.setObjectName("topBarBrandBalance")
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+
+    def set_target_size(self, width: int, height: int) -> bool:
+        target = QSize(max(0, int(width)), max(1, int(height)))
+        if target == self._target_size and self.size() == target:
+            return False
+        self._target_size = target
+        self.setFixedSize(target)
+        self.updateGeometry()
+        return True
+
+    def sizeHint(self) -> QSize:
+        return self._target_size
+
+    def minimumSizeHint(self) -> QSize:
+        return self._target_size
+
+
 class CenteredTabs(QTabWidget):
     """QTabWidget with centered tab strip styled via ``theme._qss``."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._syncing_balance = False
+        self._observed_left_corner = None
         self.setDocumentMode(False)
         self.tabBar().setExpanding(False)
         self.tabBar().setUsesScrollButtons(False)
+        self.tabBar().installEventFilter(self)
+
+    def setCornerWidget(self, widget, corner=Qt.TopRightCorner):
+        if corner == Qt.TopLeftCorner and self._observed_left_corner is not widget:
+            if self._observed_left_corner is not None:
+                self._observed_left_corner.removeEventFilter(self)
+            self._observed_left_corner = widget
+            if widget is not None:
+                widget.installEventFilter(self)
+        super().setCornerWidget(widget, corner)
+        self._sync_corner_balance()
+
+    def _sync_corner_balance(self) -> None:
+        if self._syncing_balance:
+            return
+        left = self.cornerWidget(Qt.TopLeftCorner)
+        right = self.cornerWidget(Qt.TopRightCorner)
+        if left is None or right is None or not hasattr(right, "set_target_size"):
+            return
+
+        self._syncing_balance = True
+        try:
+            left_sh = left.sizeHint()
+            left_w = max(left.width() if left.isVisible() else 0, left_sh.width(), 0)
+            left_h = max(left.height() if left.isVisible() else 0, left_sh.height(), 1)
+            tab_w = max(self.tabBar().sizeHint().width(), 0)
+            avail_w = self.width()
+
+            if avail_w <= 0 or avail_w >= tab_w + 2 * left_w:
+                target_w = left_w
+                if avail_w > 0:
+                    opt = QStyleOptionTabWidgetFrame()
+                    self.initStyleOption(opt)
+                    opt.leftCornerWidgetSize = QSize(left_w, left_h)
+                    opt.rightCornerWidgetSize = QSize(left_w, left_h)
+                    se = self.style().subElementRect(
+                        QStyle.SE_TabWidgetTabBar, opt, self
+                    )
+                    if se.isValid() and se.width() > 0:
+                        left_space = se.x()
+                        right_space = avail_w - (se.x() + se.width())
+                        asym = right_space - left_space
+                        if abs(asym) <= 8:
+                            target_w = max(0, left_w - asym)
+            else:
+                target_w = max(0, avail_w - left_w - tab_w)
+
+            right.set_target_size(target_w, left_h)
+        finally:
+            self._syncing_balance = False
+
+    def resizeEvent(self, event):
+        self._sync_corner_balance()
+        super().resizeEvent(event)
+
+    def showEvent(self, event):
+        self._sync_corner_balance()
+        super().showEvent(event)
+        self._sync_corner_balance()
+
+    def tabInserted(self, index):
+        super().tabInserted(index)
+        self._sync_corner_balance()
+
+    def tabRemoved(self, index):
+        super().tabRemoved(index)
+        self._sync_corner_balance()
+
+    def eventFilter(self, obj, event):
+        if obj is self._observed_left_corner and event.type() in (
+            QEvent.Resize,
+            QEvent.LayoutRequest,
+            QEvent.Show,
+            QEvent.FontChange,
+            QEvent.StyleChange,
+        ):
+            self._sync_corner_balance()
+        elif obj is self.tabBar() and event.type() in (
+            QEvent.Resize,
+            QEvent.LayoutRequest,
+            QEvent.FontChange,
+            QEvent.StyleChange,
+        ):
+            self._sync_corner_balance()
+        return super().eventFilter(obj, event)
 
 
 class MainWindow(QMainWindow):
@@ -216,6 +330,9 @@ class MainWindow(QMainWindow):
         self.brand_text_label.setObjectName("topBarBrandText")
         brand_layout.addWidget(self.brand_text_label)
         self.tabs.setCornerWidget(self.brand_widget, Qt.TopLeftCorner)
+
+        self.brand_balance_widget = _CornerBalanceWidget()
+        self.tabs.setCornerWidget(self.brand_balance_widget, Qt.TopRightCorner)
 
         central = QWidget()
         outer = QVBoxLayout(central)
@@ -606,6 +723,7 @@ class MainWindow(QMainWindow):
             else:
                 bar.setTabTextColor(idx, muted_color)
         icons.apply_tab_icons(self, c)
+        self.tabs._sync_corner_balance()
 
     def navigate_to(self, key):
         """Switch to a tab by key and settle pending layout events."""
