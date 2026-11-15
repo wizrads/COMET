@@ -54,7 +54,8 @@ def _style_scalar_bar(sb, lut, is_rate=False):
     sb.SetLookupTable(lut)
     sb.SetTitle("Gy/s" if is_rate else "Gy")
     sb.SetNumberOfLabels(5)
-    sb.SetLabelFormat("%.1f" if hi >= 10.0 else ("%.2f" if hi >= 0.05 else "%.2g"))
+    fmt = "%.2g" if hi >= 1e4 else ("%.1f" if hi >= 10.0 else ("%.2f" if hi >= 0.05 else "%.2g"))
+    sb.SetLabelFormat(fmt)
     sb.UnconstrainedFontSizeOn()
     sb.SetPosition(0.88, 0.58)
     sb.SetWidth(0.09)
@@ -103,10 +104,13 @@ class DoseMixin:
             "Dose Rate (Wash)",
             "Dose Rate (Isodose)",
         ])
-        self.dose_display_combo.currentIndexChanged.connect(
-            self._on_dose_display_changed
-        )
+        self.dose_display_combo.currentIndexChanged.connect(self._on_dose_display_changed)
         dv.addWidget(self.dose_display_combo)
+        self._dr_timing_lbl = QLabel("")
+        self._dr_timing_lbl.setObjectName("mutedLabel")
+        self._dr_timing_lbl.setWordWrap(True)
+        self._dr_timing_lbl.setVisible(False)
+        dv.addWidget(self._dr_timing_lbl)
 
         self.dose_opacity_slider = self._make_slider(0, 100, 40)
         self.dose_opacity_slider.setToolTip("2D dose wash overlay opacity (%).")
@@ -138,9 +142,7 @@ class DoseMixin:
         self.isodose_levels_edit.setToolTip(
             "Comma-separated isodose levels as percentages, e.g. 20, 50, 80, 95, 100, 110."
         )
-        self.isodose_levels_edit.editingFinished.connect(
-            self._on_isodose_levels_changed
-        )
+        self.isodose_levels_edit.editingFinished.connect(self._on_isodose_levels_changed)
         dv.addWidget(self.isodose_levels_edit)
 
         dv.addWidget(QLabel("Clip to Structure"))
@@ -149,9 +151,7 @@ class DoseMixin:
         self.isodose_body_combo.setToolTip(
             "Restrict isodose lines to the interior of the selected structure."
         )
-        self.isodose_body_combo.currentIndexChanged.connect(
-            self._on_isodose_body_changed
-        )
+        self.isodose_body_combo.currentIndexChanged.connect(self._on_isodose_body_changed)
         dv.addWidget(self.isodose_body_combo)
 
         self.isodose_width_slider = self._make_slider(1, 20, 4)
@@ -162,39 +162,27 @@ class DoseMixin:
         self.isodose_smooth_slider.setToolTip(
             "Gaussian smoothing applied to the dose slice before isodose contouring."
         )
-        self.isodose_smooth_slider.valueChanged.connect(
-            self._on_isodose_smooth_changed
-        )
+        self.isodose_smooth_slider.valueChanged.connect(self._on_isodose_smooth_changed)
         dv.addLayout(self._labeled_slider("Smoothing:", self.isodose_smooth_slider))
 
         dv.addWidget(self._separator())
         self.dose_3d_cb = QCheckBox("Show 3D dose volume")
         self.dose_3d_cb.setChecked(True)
-        self.dose_3d_cb.setToolTip(
-            "Volume-render the dose distribution in the 3D viewport."
-        )
+        self.dose_3d_cb.setToolTip("Volume-render the dose distribution in the 3D viewport.")
         self.dose_3d_cb.toggled.connect(self._on_dose_3d_toggled)
         dv.addWidget(self.dose_3d_cb)
 
         self.dose_3d_opacity_slider = self._make_slider(0, 100, 45)
         self.dose_3d_opacity_slider.setToolTip("Overall opacity of the 3D dose volume (%).")
-        self.dose_3d_opacity_slider.valueChanged.connect(
-            self._on_dose_3d_opacity_changed
-        )
-        dv.addLayout(
-            self._labeled_slider("3D opacity:", self.dose_3d_opacity_slider)
-        )
+        self.dose_3d_opacity_slider.valueChanged.connect(self._on_dose_3d_opacity_changed)
+        dv.addLayout(self._labeled_slider("3D opacity:", self.dose_3d_opacity_slider))
 
         self.dose_3d_floor_slider = self._make_slider(1, 90, 20)
         self.dose_3d_floor_slider.setToolTip(
             "Lower display threshold (% of reference maximum) for 3D dose rendering."
         )
-        self.dose_3d_floor_slider.valueChanged.connect(
-            self._on_dose_3d_floor_changed
-        )
-        dv.addLayout(
-            self._labeled_slider("Threshold:", self.dose_3d_floor_slider)
-        )
+        self.dose_3d_floor_slider.valueChanged.connect(self._on_dose_3d_floor_changed)
+        dv.addLayout(self._labeled_slider("Threshold:", self.dose_3d_floor_slider))
 
     def _refresh_isodose_label(self):
         if not hasattr(self, "_isodose_label"):
@@ -782,6 +770,27 @@ class DoseMixin:
         modes = ("off", "wash", "iso", "dose_rate_wash", "dose_rate_iso")
         return modes[idx] if 0 <= idx < len(modes) else "off"
 
+    def _refresh_dr_timing_label(self):
+        lbl = getattr(self, "_dr_timing_lbl", None)
+        if lbl is None:
+            return
+        is_dr = self._dose_display_mode() in ("dose_rate_wash", "dose_rate_iso")
+        lbl.setVisible(is_dr)
+        if not is_dr:
+            return
+        dvh = getattr(self.app, "dvh_panel", None)
+        t_s = float(self._dose_rate_Ttotal or 0.001)
+        t_txt = f"{t_s * 1e6:.2f} µs" if t_s < 1e-3 else (f"{t_s * 1e3:.2f} ms" if t_s < 1.0 else f"{t_s:.3f} s")
+        if dvh and hasattr(dvh, "_prf_spin"):
+            n_p = int(dvh._n_pulses_spin.value())
+            lbl.setText(f"T = {t_txt} ({n_p} pulse{'s' if n_p != 1 else ''} @ {dvh._prf_spin.value():g} Hz, UHDR ≥ {dvh._uhdr_spin.value():g} Gy/s)")
+        else:
+            lbl.setText(f"Delivery time T = {t_txt}")
+
+    def sync_dose_rate_from_dvh(self):
+        if self._dose_display_mode() in ("dose_rate_wash", "dose_rate_iso"):
+            self._on_dose_display_changed(self.dose_display_combo.currentIndex())
+
     def _on_dose_display_changed(self, _idx):
         mode = self._dose_display_mode()
         is_dose_rate = mode in ("dose_rate_wash", "dose_rate_iso")
@@ -812,9 +821,8 @@ class DoseMixin:
         scale_changed = getattr(self, "_applied_dose_scale", None) != prev_scale
 
         if hasattr(self, "_dose_scale_lbl"):
-            self._dose_scale_lbl.setText(
-                "Dose Scale (×, Gy/s)" if is_dose_rate else "Dose Scale (×)"
-            )
+            self._dose_scale_lbl.setText("Dose Scale (×, Gy/s)" if is_dose_rate else "Dose Scale (×)")
+        self._refresh_dr_timing_label()
         if hasattr(self, "_isodose_label"):
             self._refresh_isodose_label()
             if mode == "dose_rate_iso":

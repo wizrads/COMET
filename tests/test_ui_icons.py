@@ -340,9 +340,9 @@ def test_top_navigation_tabs_have_theme_aware_icons(main_win):
             rgba = _icon_rgba(ico, QSize(16, 16))
             assert int(np.count_nonzero(rgba[:, :, 3] > 0)) > 20
             expected_hex = (
-                colors["ready"]
-                if w._tab_ready.get(idx)
-                else (colors["title"] if idx == w.tabs.currentIndex() else colors["muted"])
+                colors["title"]
+                if idx == w.tabs.currentIndex()
+                else (colors["ready"] if w._tab_ready.get(idx) else colors["muted"])
             )
             _assert_rgb_close(_dominant_rgb(rgba), expected_hex)
     finally:

@@ -599,10 +599,10 @@ class MainWindow(QMainWindow):
         cur = self.tabs.currentIndex()
         ready_map = getattr(self, "_tab_ready", {})
         for idx in range(self.tabs.count()):
-            if ready_map.get(idx):
-                bar.setTabTextColor(idx, ready_color)
-            elif idx == cur:
+            if idx == cur:
                 bar.setTabTextColor(idx, active_color)
+            elif ready_map.get(idx):
+                bar.setTabTextColor(idx, ready_color)
             else:
                 bar.setTabTextColor(idx, muted_color)
         icons.apply_tab_icons(self, c)
@@ -629,11 +629,11 @@ class MainWindow(QMainWindow):
         except Exception:
             title = study_file.stem
         try:
-            out = _session.save_study(title, self)
+            out = _session.save_study(title, self, out_path=study_file)
         except Exception as exc:
             QMessageBox.critical(self, "Save Study", f"Could not save study:\n{exc}")
             return
-        self._current_study_path = str(out)
+        self._current_study_path = str(out.resolve())
         self.statusBar().showMessage(f"Study saved: {out}")
 
     def _on_save_study_as(self):
@@ -650,13 +650,35 @@ class MainWindow(QMainWindow):
 
         try:
             out = _session.save_study(title.strip(), self)
-            self._current_study_path = str(out)
+            self._current_study_path = str(out.resolve())
             self.setWindowTitle(f"FLASH TPS — {title.strip()}")
             self.statusBar().showMessage(f"Study saved: {out}")
         except Exception as exc:
             QMessageBox.critical(self, "Save Study", f"Could not save study:\n{exc}")
 
     def _on_open_study(self):
+        if getattr(self.ct_panel, "busy", False):
+            return
+        mc = getattr(self, "mc_panel", None)
+        topas_proc = getattr(mc, "topas_process", None) if mc is not None else None
+        mc_running = bool(
+            (topas_proc is not None and topas_proc.poll() is None)
+            or (mc is not None and hasattr(mc, "is_running") and mc.is_running())
+        )
+        if mc_running:
+            ans = QMessageBox.question(
+                self,
+                "Simulation Running",
+                "A TOPAS Monte Carlo simulation is currently running.\n\n"
+                "Stop the simulation and open another study?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                return
+            if mc is not None and hasattr(mc, "stop_all_processes"):
+                mc.stop_all_processes()
+
         studies_dir = str(_session.get_studies_dir())
         path, _ = QFileDialog.getOpenFileName(
             self, "Open Study", studies_dir, "Study files (*.yaml);;All files (*)"
@@ -665,7 +687,7 @@ class MainWindow(QMainWindow):
             return
         try:
             _session.load_study(path, self)
-            self._current_study_path = path
+            self._current_study_path = str(Path(path).resolve())
         except Exception as exc:
             QMessageBox.critical(self, "Open Study", f"Could not load study:\n{exc}")
 

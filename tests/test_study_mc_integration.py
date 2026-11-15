@@ -478,3 +478,247 @@ def test_live_gamma_window_refresh_on_rtdose_reload_scale_and_normalization(isol
     _settle(app, 4)
     assert float(np.nanmax(gw.last_result.dose_ref)) == pytest.approx(4.0, rel=0.03)
     assert gw.pass_rate >= 97.0
+
+
+def test_halfway_save_resume_and_clean_study_switching(isolated_tps_env):
+    """Verify halfway save/resume, imported mask persistence, study switching, Compute DRVH, and CT dose-rate sync."""
+    app, win, studies_dir, tmp_path = isolated_tps_env
+    ct = win.ct_panel
+    cc = win.cc_panel
+    mc = win.mc_panel
+    dvh = win.dvh_panel
+    seg = win.get_panel("seg")
+
+    ct_file_a = tmp_path / "study_a_ct.nii.gz"
+    ct_file_b = tmp_path / "study_b_ct.nii.gz"
+    _write_coronal_test_ct(ct_file_a)
+    _write_coronal_test_ct(ct_file_b)
+
+    # ── 1a. Halfway stage: CT only ────────────────────────────────────────
+    ct._load_path(str(ct_file_b))
+    _settle(app, 4)
+    study_ct_only_yaml = session.save_study("Halfway_CT_Only", win)
+    assert study_ct_only_yaml.is_file()
+
+    # ── 1b. Halfway stage: CT + drawn contour + unimported Segmentation mask, NO dose
+    dims = ct.image.GetDimensions()
+    sp = ct.image.GetSpacing()
+    ori = ct.image.GetOrigin()
+    zyx_shape = (dims[2], dims[1], dims[0])
+
+    drawn_b = np.zeros(zyx_shape, dtype=np.uint8)
+    drawn_b[18:30, 6:14, 18:30] = 1
+    ct._contour_register_structure("Drawn_OAR_B", drawn_b, (0.9, 0.5, 0.1))
+
+    if seg is not None:
+        seg._sync_ct_volume()
+        raw_mask_b = np.zeros(zyx_shape, dtype=np.uint8)
+        raw_mask_b[20:36, 8:16, 20:36] = 1
+        seg._apply_raw_results(
+            {2: raw_mask_b},
+            {2: {"name": "Lung_Seg_B", "color": (0.2, 0.8, 0.6)}},
+            0.1,
+        )
+
+    study_b_yaml = session.save_study("Halfway_Study_B", win)
+    assert study_b_yaml.is_file()
+
+    # ── 1c. Halfway stage: CT + PTV + BEV aperture without dose ───────────
+    ct.ptv_combo.setCurrentText("Drawn_OAR_B")
+    cc.sync_from_ct()
+    cc.margin_spin.setValue(1.0)
+    cc._on_extract_bev(silent=True)
+    assert len(cc.bev_points) >= 3
+    study_bev_only_yaml = session.save_study("Halfway_BEV_Only", win)
+    assert study_bev_only_yaml.is_file()
+
+    # ── 1d. Halfway stage: completed MC output banner before loading dose ─
+    cx_b, cy_b, cz_b = ct.image.GetCenter()
+    xs_b = (ori[0] + np.arange(dims[0], dtype=np.float64) * sp[0]) - cx_b
+    ys_b = (ori[1] + np.arange(dims[1], dtype=np.float64) * sp[1]) - cy_b
+    zs_b = (ori[2] + np.arange(dims[2], dtype=np.float64) * sp[2]) - cz_b
+    zz_b, _yy_b, xx_b = np.meshgrid(zs_b, ys_b, xs_b, indexing="ij")
+    dose_b_dcm = _write_synthetic_rtdose_dcm(
+        tmp_path / "dose_b_mc_unloaded.dcm",
+        3.0 * np.exp(-((xx_b**2 + zz_b**2) / (2.0 * 2.5**2))),
+        spacing_xyz=sp,
+        origin_xyz=ori,
+    )
+    cc._on_send_to_mc()
+    mc._update_last_dose_banner(str(dose_b_dcm))
+    assert mc._result_bar.isVisible()
+    assert ct._dose_raw is None
+    study_mc_banner_yaml = session.save_study("Halfway_MC_Banner", win)
+    assert study_mc_banner_yaml.is_file()
+
+    # ── 2. Build Full Study A (CT + imported masks + BEV + MC + Dose + Film + Gamma + UHDR + Bio)
+    ct._load_path(str(ct_file_a))
+    _settle(app, 4)
+    imp_ptv = np.zeros(zyx_shape, dtype=np.uint8)
+    imp_ptv[24:40, 8:16, 24:40] = 1
+    imp_lung = np.zeros(zyx_shape, dtype=np.uint8)
+    imp_lung[10:22, 6:16, 10:22] = 1
+    ct.workspace.import_structures(
+        {"Mouse_PTV": imp_ptv, "Mouse_Lung": imp_lung},
+        colors={"Mouse_PTV": (1.0, 0.2, 0.2), "Mouse_Lung": (0.2, 0.7, 1.0)},
+        set_ptv="Mouse_PTV",
+    )
+    _settle(app, 3)
+
+    cc.sync_from_ct()
+    cc.margin_spin.setValue(1.5)
+    cc._on_extract_bev(silent=True)
+    assert len(cc.bev_points) >= 3
+    cc._on_send_to_mc()
+    assert mc.aperture_sent is True and mc.aperture_file is not None
+
+    cx, cy, cz = ct.image.GetCenter()
+    xs = (ori[0] + np.arange(dims[0], dtype=np.float64) * sp[0]) - cx
+    ys = (ori[1] + np.arange(dims[1], dtype=np.float64) * sp[1]) - cy
+    zs = (ori[2] + np.arange(dims[2], dtype=np.float64) * sp[2]) - cz
+    zz, _yy, xx = np.meshgrid(zs, ys, xs, indexing="ij")
+    dose_a_dcm = _write_synthetic_rtdose_dcm(
+        tmp_path / "dose_a_10gy.dcm",
+        10.0 * np.exp(-((xx**2 + zz**2) / (2.0 * 3.0**2))),
+        spacing_xyz=sp,
+        origin_xyz=ori,
+    )
+    ct._on_load_rtdose_path(str(dose_a_dcm))
+    mc._update_last_dose_banner(str(dose_a_dcm))
+    _settle(app, 4)
+
+    film_a_png = _synthesize_ebt3_film_png(
+        ct, tmp_path / "film_a.png", pixel_size=0.15, cal_a=10.0, cal_b=0.0
+    )
+    ct._on_load_rcf_image_path(film_a_png)
+    ct.rcf_pixel_size_spin.setValue(0.15)
+    ct._set_rcf_film_depth()
+    gw = ct._on_open_rcf_gamma()
+    assert gw is not None and gw.isVisible()
+    pw = ct._open_profile_window(
+        "Coronal",
+        (ori[0], cy, cz),
+        (ori[0] + (dims[0] - 1) * sp[0], cy, cz),
+    )
+    assert pw is not None and pw.isVisible()
+    mc.console_output.setPlainText("Study A simulated console output")
+
+    # Verify Compute DRVH switches to DRVH sub-tab and syncs live with CT Dose Rate (Wash)
+    dvh._right_tabs.setCurrentIndex(0)
+    dvh._prf_spin.setValue(90.0)
+    dvh._pulse_us_spin.setValue(3.2)
+    dvh._n_pulses_spin.setValue(5)
+    dvh._uhdr_spin.setValue(50.0)
+    dvh._btn_compute_drvh.click()
+    _settle(app, 3)
+    assert dvh._right_tabs.currentIndex() == 1
+    assert "Mouse_PTV" in dvh._drvhs
+
+    ct.open_section("dose")
+    ct.dose_display_combo.setCurrentText("Dose Rate (Wash)")
+    _settle(app, 2)
+    t_5p = 4.0 / 90.0 + 3.2e-6
+    assert ct._dose_rate_Ttotal == pytest.approx(t_5p, rel=1e-4)
+    max_rate_5p = ct._max_dose
+    assert not ct._dr_timing_lbl.isHidden() and "5 pulses" in ct._dr_timing_lbl.text()
+
+    # Changing Pulses in DVH live-updates CT Dose Rate overlay immediately!
+    dvh._n_pulses_spin.setValue(9)
+    _settle(app, 2)
+    t_9p = 8.0 / 90.0 + 3.2e-6
+    assert ct._dose_rate_Ttotal == pytest.approx(t_9p, rel=1e-4)
+    assert ct._max_dose == pytest.approx(max_rate_5p * (t_5p / t_9p), rel=1e-3)
+
+    if "bio" in getattr(win, "_extensions", {}):
+        win.set_extension_mounted("bio", True)
+        _settle(app, 2)
+
+    study_a_yaml = tmp_path / "custom_folder" / "Full_Study_A.yaml"
+    saved_a = session.save_study("Full_Study_A", win, out_path=study_a_yaml)
+    assert saved_a == study_a_yaml and saved_a.is_file()
+
+    # ── 3. Switch from Full Study A -> Halfway Study B: ZERO stale state may remain!
+    session.load_study(study_b_yaml, win)
+    _settle(app, 4)
+
+    assert ct._gamma_window is None
+    assert not gw.isVisible()
+    assert getattr(ct, "_profile_windows", []) == []
+    assert not pw.isVisible()
+    assert ct._dose_raw is None and ct.dose_image is None
+    assert ct.rcf_image_path is None
+    assert ct.dose_display_combo.currentText() == "Off"
+    assert ct._dose_scale_lbl.text() == "Dose Scale (×)"
+    assert set(ct.structures.keys()) == {"Drawn_OAR_B"}
+    assert cc.bev_points == []
+    assert not cc.btn_export.isEnabled() and not cc.btn_to_mc.isEnabled()
+    assert mc.aperture_file is None and mc.aperture_sent is False
+    assert not mc._result_bar.isVisible()
+    assert mc.console_output.toPlainText() == ""
+    assert dvh._dvhs == {} and dvh._drvhs == {}
+    assert dvh.metrics_table.rowCount() == 0
+    assert dvh.drvh_metrics_table.rowCount() == 0
+    assert dvh._status_lbl.text() == "No RT Dose loaded."
+    assert dvh._right_tabs.currentIndex() == 0
+    assert "bio" not in win._tab_index
+    if "bio" in win.extension_panels:
+        assert win.extension_panels["bio"]._results == {}
+    if seg is not None:
+        assert 2 in seg._post_masks and np.any(seg._post_masks[2])
+
+    # ── 3b. Verify other halfway stages (CT only, BEV only, MC banner before dose)
+    session.load_study(study_ct_only_yaml, win)
+    _settle(app, 3)
+    assert ct.image is not None and ct.structures == {} and ct._dose_raw is None
+    assert cc.bev_points == [] and not mc._result_bar.isVisible()
+
+    session.load_study(study_bev_only_yaml, win)
+    _settle(app, 3)
+    assert ct.ptv_name == "Drawn_OAR_B"
+    assert len(cc.bev_points) >= 3 and cc.btn_to_mc.isEnabled()
+    assert ct._dose_raw is None and not mc._result_bar.isVisible()
+
+    session.load_study(study_mc_banner_yaml, win)
+    _settle(app, 3)
+    assert not mc._result_bar.isHidden()
+    win.navigate_to("mc")
+    _settle(app, 2)
+    assert mc._result_bar.isVisible()
+    assert mc.last_dose_output == str(dose_b_dcm)
+    assert mc.aperture_sent is True and mc.aperture_file is not None
+    assert ct._dose_raw is None and dvh._dvhs == {}
+
+    # ── 4. Switch back from Halfway Study B -> Full Study A + re-save via _on_save_study
+    session.load_study(study_a_yaml, win)
+    _settle(app, 5)
+
+    assert win._current_study_path == str(study_a_yaml.resolve())
+    assert set(ct.structures.keys()) == {"Mouse_PTV", "Mouse_Lung"}
+    assert ct.ptv_name == "Mouse_PTV"
+    assert ct._dose_raw is not None and ct.rcf_image_path == str(film_a_png)
+    assert ct.dose_display_combo.currentText() == "Dose Rate (Wash)"
+    assert ct._dose_rate_Ttotal == pytest.approx(t_9p, rel=1e-4)
+    assert len(cc.bev_points) >= 3
+    assert mc.aperture_sent is True and mc.aperture_file is not None
+    assert not mc._result_bar.isHidden()
+    assert dvh._n_pulses_spin.value() == 9
+    assert dvh._prf_spin.value() == pytest.approx(90.0)
+    assert dvh._uhdr_spin.value() == pytest.approx(50.0)
+    assert dvh._right_tabs.currentIndex() == 1
+    assert set(dvh._drvhs.keys()) == {"Mouse_PTV", "Mouse_Lung"}
+    if "bio" in getattr(win, "_extensions", {}):
+        assert "bio" in win._tab_index
+
+    # Overwrite Study A in-place twice via _on_save_study and verify imported masks survive multiple cycles!
+    win._on_save_study()
+    win._on_save_study()
+    session.load_study(study_b_yaml, win)
+    _settle(app, 3)
+    session.load_study(study_a_yaml, win)
+    _settle(app, 4)
+    assert set(ct.structures.keys()) == {"Mouse_PTV", "Mouse_Lung"}
+    win._on_save_study()
+    session.load_study(study_a_yaml, win)
+    _settle(app, 4)
+    assert set(ct.structures.keys()) == {"Mouse_PTV", "Mouse_Lung"}
+

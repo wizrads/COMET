@@ -21,7 +21,7 @@ DARK = {
     "text":              "#e6e9ef",
     "muted":             "#8a92a0",
     "disabled":          "#555c68",
-    "ready":             "#34d399",
+    "ready":             "#dfe5ef",
     "warn":              "#f59e0b",
     "btn":               "#222733",
     "btn_border":        "#303746",
@@ -41,7 +41,7 @@ DARK = {
     "sel":               "#222938",
     "scroll":            "#2e3442",
     "header_on":         "#1b1f28",
-    "title":             "#f1f3f7",
+    "title":             "#ffffff",
 }
 
 COLORS = DARK
@@ -57,7 +57,8 @@ def _rgba(hex_color, alpha):
 
 
 def _qss(c):
-    ready_tint = _rgba(c["ready"], 0.12)
+    ready_tint = _rgba(c["ready"], 0.10)
+    ready_border = _rgba(c["ready"], 0.22)
     accent_tint = _rgba(c["accent"], 0.14)
     muted_tint = _rgba(c["muted"], 0.10)
 
@@ -105,6 +106,7 @@ QLabel#statusEmpty {{
 }}
 QLabel#stepDone {{
     background: {ready_tint};
+    border: 1px solid {ready_border};
     color: {c['ready']};
     border-radius: 10px;
     padding: 4px 10px;

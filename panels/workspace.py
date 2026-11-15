@@ -320,6 +320,7 @@ class WorkspaceAPI:
                     "overlays": overlays,
                     "visible": True,
                     "roi_number": None,
+                    "imported_mask": vol,
                     "_orig_mask_origin": [float(v) for v in mask_vtk.GetOrigin()],
                 }
                 name_map[base_name] = target_name

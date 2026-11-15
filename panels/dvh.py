@@ -438,6 +438,8 @@ class DVHPanel(BasePanel):
         ct = self.app.ct_panel
         if getattr(ct, "_dose_raw", None) is not None and ct.structures:
             self._recompute_drvh(switch_tab=False)
+        elif hasattr(ct, "sync_dose_rate_from_dvh"):
+            ct.sync_dose_rate_from_dvh()
 
     def _on_tab_changed(self, idx: int):
         if idx == 1 and not self._drvhs:
@@ -1103,6 +1105,8 @@ class DVHPanel(BasePanel):
             self._drvh_status_lbl.setText("No RT Dose loaded.")
             self._refresh_drvh_plot()
             self._refresh_drvh_metrics_table()
+            if switch_tab:
+                self._right_tabs.setCurrentIndex(1)
             return
 
         eff_scale = effective_gy_scale(ct)
@@ -1115,6 +1119,8 @@ class DVHPanel(BasePanel):
         T_total = max((n_pulses - 1) / prf + pulse_s, 1e-12) if n_pulses > 0 else pulse_s
         if hasattr(ct, "_dose_rate_Ttotal"):
             ct._dose_rate_Ttotal = T_total
+        if hasattr(ct, "sync_dose_rate_from_dvh"):
+            ct.sync_dose_rate_from_dvh()
 
         new_drvhs = {}
         skipped = []

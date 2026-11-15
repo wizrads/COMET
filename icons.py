@@ -1222,10 +1222,10 @@ def apply_tab_icons(window: QMainWindow | None, colors: dict | None = None) -> N
         )
         if icon_name is None:
             continue
-        if ready_map.get(idx):
-            raw_col = c["ready"]
-        elif idx == cur:
+        if idx == cur:
             raw_col = c["title"]
+        elif ready_map.get(idx):
+            raw_col = c["ready"]
         else:
             raw_col = c["muted"]
         hex_col = _canonical_hex(raw_col)

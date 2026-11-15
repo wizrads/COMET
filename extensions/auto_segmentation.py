@@ -726,7 +726,7 @@ class AutoSegmentationPanel(BasePanel):
         self._post_masks = {
             lid: seg_engine.postprocess_mask(
                 raw, self._ct_spacing,
-                keep_largest_cc=bool(self._entries[lid]["largest_cc"]),
+                keep_largest_cc=bool((self._entries.get(lid) or {}).get("largest_cc", False)),
                 min_island_mm3=min_mm3,
                 fill_holes_3d=fill_3d,
             )
@@ -898,8 +898,10 @@ class AutoSegmentationPanel(BasePanel):
             self._raw_masks.clear()
             self._post_masks.clear()
             self._entries.clear()
+            self.progress_bar.setValue(0)
             self.slice_slider.setRange(0, 0)
             self.slice_lbl.setText("0 / 0")
+            self.status_lbl.setText("Load a CT volume to run preclinical segmentation.")
             self._populate_table()
             return
         if img_id == self._ct_image_id and self._ct_hu is not None:
@@ -908,10 +910,11 @@ class AutoSegmentationPanel(BasePanel):
         if vol_info is None:
             return
         hu, sp, orig = vol_info
-        if self._ct_hu is not None and self._ct_hu.shape != hu.shape:
+        if self._ct_image_id is not None and img_id != self._ct_image_id:
             self._raw_masks.clear()
             self._post_masks.clear()
             self._entries.clear()
+            self.progress_bar.setValue(0)
             self._populate_table()
         self._ct_hu, self._ct_spacing, self._ct_origin = hu, sp, orig
         self._ct_image_id = img_id
@@ -1060,14 +1063,31 @@ class AutoSegmentationPanel(BasePanel):
         return ok, (f"{len(self._post_masks)} segmented structures" if ok else "Run segmentation on a loaded CT")
 
     def on_study_changed(self) -> None:
+        ct = getattr(self.app, "ct_panel", None) if self.app is not None else None
+        img = getattr(ct, "image", None) if ct is not None else None
+        img_id = id(img) if img is not None else None
+        if img_id != self._ct_image_id and (self._raw_masks or self._post_masks):
+            self._raw_masks.clear()
+            self._post_masks.clear()
+            self._entries.clear()
+            self.progress_bar.setValue(0)
+            self._populate_table()
+            if img is None:
+                self._ct_hu = None
+                self._ct_image_id = None
+                self.status_lbl.setText("Load a CT volume to run preclinical segmentation.")
         if not self.isVisible():
             self._dirty = True
             return
         self._sync_ct_volume()
         self._redraw_preview()
 
-    def save_state(self) -> dict:
-        return {
+    def save_state(
+        self,
+        study_dir: Path | None = None,
+        study_stem: str | None = None,
+    ) -> dict:
+        state: dict[str, Any] = {
             "backend": self.backend_combo.currentText(),
             "model_path": self._model_path,
             "arch_hint": self.arch_combo.currentText(),
@@ -1092,12 +1112,40 @@ class AutoSegmentationPanel(BasePanel):
             "window_preset": self.win_combo.currentText(),
             "overlay_opacity": int(self.opacity_slider.value()),
         }
+        if study_dir is not None and study_stem:
+            npz_path = Path(study_dir) / f"{study_stem}_seg.npz"
+            non_empty = {
+                str(lid): m.astype(np.uint8)
+                for lid, m in self._raw_masks.items()
+                if m is not None and np.any(m)
+            }
+            if non_empty:
+                try:
+                    np.savez_compressed(npz_path, **non_empty)
+                    state["seg_npz"] = npz_path.name
+                    state["entries"] = {
+                        str(lid): {
+                            "name": str(self._entries[lid]["name"]),
+                            "color": [float(c) for c in self._entries[lid]["color"]],
+                            "import": bool(self._entries[lid]["import"]),
+                            "largest_cc": bool(self._entries[lid]["largest_cc"]),
+                        }
+                        for lid in sorted(self._raw_masks)
+                        if str(lid) in non_empty and lid in self._entries
+                    }
+                except Exception:
+                    pass
+            elif npz_path.exists():
+                try:
+                    npz_path.unlink()
+                except OSError:
+                    pass
+        return state
 
-    def load_state(self, state: dict) -> None:
+    def load_state(self, state: dict, study_dir: Path | None = None) -> None:
         if not isinstance(state, dict):
             return
-        if state.get("model_path"):
-            self._model_path = str(state["model_path"])
+        self._model_path = str(state.get("model_path") or "")
         pairs = (
             (self.backend_combo, "setCurrentText", "backend"),
             (self.arch_combo, "setCurrentText", "arch_hint"),
@@ -1139,6 +1187,51 @@ class AutoSegmentationPanel(BasePanel):
         self._on_backend_changed()
         self._on_spacing_mode_changed()
         self._on_patch_mode_changed()
+
+        self._raw_masks.clear()
+        self._post_masks.clear()
+        self._entries.clear()
+        self.progress_bar.setValue(0)
+        self._ct_image_id = None
+        self._sync_ct_volume()
+
+        seg_npz = state.get("seg_npz")
+        if study_dir is not None and seg_npz and self._ct_hu is not None:
+            npz_path = Path(study_dir) / str(seg_npz)
+            if npz_path.is_file():
+                try:
+                    saved_entries = state.get("entries") or {}
+                    with np.load(npz_path) as bundle:
+                        for k in bundle.files:
+                            lid = int(k)
+                            arr = np.asarray(bundle[k], dtype=np.uint8)
+                            if arr.shape != self._ct_hu.shape:
+                                continue
+                            self._raw_masks[lid] = arr
+                            meta = saved_entries.get(str(lid)) or {}
+                            name = str(meta.get("name") or f"Organ_{lid}")
+                            raw_col = meta.get("color") or seg_engine.default_label_color(lid)
+                            col = (float(raw_col[0]), float(raw_col[1]), float(raw_col[2]))
+                            default_lcc = name.lower() in ("mouse_body", "body", "heart", "liver", "brain")
+                            self._entries[lid] = {
+                                "name": name,
+                                "color": col,
+                                "import": bool(meta.get("import", True)),
+                                "largest_cc": bool(meta.get("largest_cc", default_lcc)),
+                            }
+                    if self._raw_masks:
+                        self.reapply_postprocessing()
+                        self.progress_bar.setRange(0, 100)
+                        self.progress_bar.setValue(100)
+                        self.status_lbl.setText(f"Segmented {len(self._post_masks)} structures (restored)")
+                        self._jump_to_informative_slice()
+                except Exception:
+                    self._raw_masks.clear()
+                    self._post_masks.clear()
+                    self._entries.clear()
+        if not self._raw_masks:
+            self._populate_table()
+
         if self.isVisible():
             self._redraw_preview()
         else:

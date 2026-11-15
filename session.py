@@ -83,8 +83,8 @@ def set_studies_dir(path: str | Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def save_study(title: str, app) -> Path:
-    """Snapshot the current session and write it to the studies directory."""
+def save_study(title: str, app, out_path: str | Path | None = None) -> Path:
+    """Snapshot the current session and write it to ``out_path`` or the studies directory."""
     data: dict = {
         "title": title,
         "saved_at": datetime.now().isoformat(timespec="seconds"),
@@ -186,14 +186,21 @@ def save_study(title: str, app) -> Path:
                 "tolerance": cc.tol_spin.value(),
                 "hull": cc.hull_cb.isChecked(),
                 "push_cax": cc.push_cax_cb.isChecked(),
+                "extracted": bool(getattr(cc, "bev_points", None)),
             }
         except Exception:
             pass
 
-    studies_dir = get_studies_dir()
-    studies_dir.mkdir(parents=True, exist_ok=True)
-    safe = re.sub(r"[^A-Za-z0-9_\-]", "_", title) or "study"
-    out_path = studies_dir / f"{safe}.yaml"
+    if out_path is not None:
+        out_path = Path(out_path)
+        studies_dir = out_path.parent
+        studies_dir.mkdir(parents=True, exist_ok=True)
+        safe = out_path.stem or "study"
+    else:
+        studies_dir = get_studies_dir()
+        studies_dir.mkdir(parents=True, exist_ok=True)
+        safe = re.sub(r"[^A-Za-z0-9_\-]", "_", title) or "study"
+        out_path = studies_dir / f"{safe}.yaml"
 
     mc = getattr(app, "mc_panel", None)
     if mc is not None:
@@ -234,6 +241,7 @@ def save_study(title: str, app) -> Path:
                 "auto_load_dose": bool(getattr(mc, "auto_load_dose", False)),
                 "aperture_sent": ap_sent,
                 "aperture_file": ap_file,
+                "last_dose_output": getattr(mc, "last_dose_output", None),
             }
 
             if ap_file and Path(ap_file).is_file():
@@ -263,7 +271,7 @@ def save_study(title: str, app) -> Path:
                 )
                 for i in range(dvh.struct_list.count())
             }
-            data["dvh"] = {
+            dvh_payload = {
                 "dose_axis": dvh.dose_axis_combo.currentIndex(),
                 "vol_axis": dvh.vol_axis_combo.currentIndex(),
                 "dvh_type": dvh.dvh_type_combo.currentIndex(),
@@ -274,6 +282,17 @@ def save_study(title: str, app) -> Path:
                 ),
                 "visibility": dvh_vis,
             }
+            if hasattr(dvh, "_prf_spin"):
+                dvh_payload["prf_hz"] = float(dvh._prf_spin.value())
+            if hasattr(dvh, "_pulse_us_spin"):
+                dvh_payload["pulse_us"] = float(dvh._pulse_us_spin.value())
+            if hasattr(dvh, "_n_pulses_spin"):
+                dvh_payload["n_pulses"] = int(dvh._n_pulses_spin.value())
+            if hasattr(dvh, "_uhdr_spin"):
+                dvh_payload["uhdr_threshold"] = float(dvh._uhdr_spin.value())
+            if hasattr(dvh, "_right_tabs"):
+                dvh_payload["active_tab"] = int(dvh._right_tabs.currentIndex())
+            data["dvh"] = dvh_payload
         except Exception:
             pass
 
@@ -289,7 +308,12 @@ def save_study(title: str, app) -> Path:
         if ext_panel is None or not hasattr(ext_panel, "save_state"):
             continue
         try:
-            ext_state = ext_panel.save_state()
+            try:
+                ext_state = ext_panel.save_state(
+                    study_dir=studies_dir, study_stem=safe
+                )
+            except TypeError:
+                ext_state = ext_panel.save_state()
             payload = dict(ext_state) if isinstance(ext_state, dict) else {}
             payload.setdefault("mounted", True)
             extensions_data[ext_key] = payload
@@ -305,12 +329,20 @@ def save_study(title: str, app) -> Path:
 
 
 def _save_contours(ct, npz_path: Path):
-    """Write drawn structures to ``npz_path``; return the YAML index or None."""
-    volumes = {
+    """Write drawn and workspace-imported structures to ``npz_path``."""
+    drawn = {
         n: v
         for n, v in getattr(ct, "contour_volumes", {}).items()
-        if v is not None and v.any()
+        if v is not None and np.any(v)
     }
+    imported = {
+        n: s["imported_mask"]
+        for n, s in getattr(ct, "structures", {}).items()
+        if n not in drawn
+        and s.get("imported_mask") is not None
+        and np.any(s["imported_mask"])
+    }
+    volumes = {**drawn, **imported}
     if not volumes:
         if npz_path.exists():
             try:
@@ -320,7 +352,7 @@ def _save_contours(ct, npz_path: Path):
         return None
     try:
         np.savez_compressed(
-            npz_path, **{n: v.astype(np.uint8) for n, v in volumes.items()}
+            npz_path, **{n: np.asarray(v, dtype=np.uint8) for n, v in volumes.items()}
         )
     except Exception as exc:
         log.warning("Study: could not write contours: %s", exc)
@@ -329,6 +361,7 @@ def _save_contours(ct, npz_path: Path):
         "file": npz_path.name,
         "structures": {
             name: {
+                "source": "drawn" if name in drawn else "imported",
                 "color": [
                     float(c)
                     for c in ct.structures.get(name, {}).get(
@@ -343,7 +376,7 @@ def _save_contours(ct, npz_path: Path):
 
 
 def _apply_contours(ct, d: dict, study_path: Path) -> None:
-    """Rebuild hand-drawn structures from the study's ``.npz`` sidecar."""
+    """Rebuild hand-drawn and workspace-imported structures from ``.npz`` sidecar."""
     if not d or not getattr(ct, "image", None):
         return
     npz_path = study_path.parent / d.get("file", "")
@@ -353,6 +386,10 @@ def _apply_contours(ct, d: dict, study_path: Path) -> None:
     dims = ct.image.GetDimensions()
     expected = (dims[2], dims[1], dims[0])
     meta = d.get("structures", {})
+    imported_masks: dict[str, np.ndarray] = {}
+    imported_colors: dict[str, tuple[float, float, float]] = {}
+    drawn_entries: list[tuple[str, np.ndarray, tuple[float, float, float], int]] = []
+
     with np.load(npz_path) as bundle:
         for name in bundle.files:
             vol = bundle[name]
@@ -364,9 +401,25 @@ def _apply_contours(ct, d: dict, study_path: Path) -> None:
                 continue
             info = meta.get(name, {})
             color = tuple(float(c) for c in info.get("color", (1.0, 0.65, 0.0)))
-            name_out = f"{name}_drawn" if name in ct.structures else name
-            ct._contour_register_structure(name_out, vol.astype(np.uint8), color)
-            ct.contour_axis_hint[name_out] = int(info.get("axis_hint", 2))
+            if info.get("source") == "imported":
+                imported_masks[name] = vol.astype(np.uint8)
+                imported_colors[name] = color
+            else:
+                drawn_entries.append(
+                    (name, vol.astype(np.uint8), color, int(info.get("axis_hint", 2)))
+                )
+
+    if imported_masks and getattr(ct, "app", None) is not None:
+        from panels.workspace import WorkspaceAPI
+
+        WorkspaceAPI(ct.app).import_structures(
+            imported_masks, colors=imported_colors, replace_existing=True
+        )
+
+    for name, vol_u8, color, axis_hint in drawn_entries:
+        name_out = f"{name}_drawn" if name in ct.structures else name
+        ct._contour_register_structure(name_out, vol_u8, color)
+        ct.contour_axis_hint[name_out] = axis_hint
 
 
 # ---------------------------------------------------------------------------
@@ -394,6 +447,196 @@ def load_study(path: str | Path, app) -> None:
     ct.open_section_for_loaded()
 
 
+def _reset_session_before_load(app, has_valid_ct: bool) -> None:
+    """Clear stale state across all panels before restoring another study."""
+    ct = app.ct_panel
+    for attr in ("_gamma_window", "_profile_window"):
+        win = getattr(ct, attr, None)
+        if win is not None:
+            try:
+                win.close()
+            except Exception:
+                pass
+            setattr(ct, attr, None)
+
+    for win in list(getattr(ct, "_profile_windows", []) or []):
+        try:
+            win.close()
+        except Exception:
+            pass
+    if hasattr(ct, "_profile_windows"):
+        ct._profile_windows = []
+
+    mc = getattr(app, "mc_panel", None)
+    if mc is not None:
+        prev_proc = getattr(mc, "preview_process", None)
+        if prev_proc is not None and prev_proc.poll() is None:
+            try:
+                if hasattr(mc, "_terminate_proc"):
+                    mc._terminate_proc(prev_proc)
+                else:
+                    prev_proc.terminate()
+            except Exception:
+                pass
+            mc.preview_process = None
+
+    # Clear CT overlays & reset CT controls to clean defaults
+    try:
+        ct._clear_rt_overlays()
+        if not has_valid_ct and getattr(ct, "image", None) is not None:
+            if hasattr(ct, "_detach_slice_planes"):
+                ct._detach_slice_planes()
+            for ren in (ct.ren_axial, ct.ren_coronal, ct.ren_sagittal, ct.ren_3d):
+                ren.RemoveAllViewProps()
+            ct.views.clear()
+            ct.image = None
+            ct.reader = None
+            ct.ct_path = None
+            ct.dicom_series_path = None
+            ct.info_label.setText("No CT loaded")
+            for bar in getattr(ct, "_slice_bar_widgets", {}).values():
+                bar.hide()
+
+        ct._dose_rate_Ttotal = None
+        ct._applied_dose_scale = None
+        ct._applied_dose_raw_id = None
+        for w, method, val in (
+            (getattr(ct, "dose_display_combo", None), "setCurrentIndex", 0),
+            (getattr(ct, "dose_opacity_slider", None), "setValue", 40),
+            (getattr(ct, "dose_scale_spin", None), "setValue", 1.0),
+            (getattr(ct, "isodose_width_slider", None), "setValue", 4),
+            (getattr(ct, "isodose_smooth_slider", None), "setValue", 10),
+            (getattr(ct, "dose_3d_cb", None), "setChecked", True),
+            (getattr(ct, "dose_3d_opacity_slider", None), "setValue", 45),
+            (getattr(ct, "dose_3d_floor_slider", None), "setValue", 20),
+            (getattr(ct, "prescription_dose_spin", None), "setValue", 2.0),
+            (getattr(ct, "ref_target_spin", None), "setValue", 100.0),
+            (getattr(ct, "ref_anchor_combo", None), "setCurrentText", "Structure centroid"),
+            (getattr(ct, "ref_dvh_stat_combo", None), "setCurrentText", "D95"),
+            (getattr(ct, "ref_point_radius_spin", None), "setValue", 2.0),
+            (getattr(ct, "struct_opacity_slider", None), "setValue", 50),
+            (getattr(ct, "struct_fill_cb", None), "setChecked", True),
+        ):
+            if w is not None:
+                w.blockSignals(True)
+                _set(w, method, val)
+                w.blockSignals(False)
+        ct.prescription_dose = 2.0
+        ct.ref_target_pct = 100.0
+        ct.ref_anchor_mode = "centroid"
+        ct.ref_dvh_stat = "D95"
+        ct.ref_point_radius_mm = 2.0
+        if hasattr(ct, "_apply_ref_anchor_visibility"):
+            ct._apply_ref_anchor_visibility()
+        if hasattr(ct, "_dose_scale_lbl"):
+            ct._dose_scale_lbl.setText("Dose Scale (×)")
+        if hasattr(ct, "isodose_levels_edit"):
+            ct.isodose_levels_edit.setText("20, 50, 80, 95, 100, 110")
+            ct.isodose_levels_edit.setToolTip(
+                "Comma-separated isodose levels as percentages, e.g. 20, 50, 80, 95, 100, 110."
+            )
+            ct._isodose_levels = list(ct._ISODOSE_LEVELS)
+            ct._isodose_dr_levels = list(ct._ISODOSE_DR_DEFAULTS)
+        if hasattr(ct, "_refresh_dr_timing_label"):
+            ct._refresh_dr_timing_label()
+        if hasattr(ct, "_reset_rcf_registration"):
+            ct._reset_rcf_registration()
+    except Exception as exc:
+        log.debug("Study: CT reset error: %s", exc)
+
+    cc = getattr(app, "cc_panel", None)
+    if cc is not None:
+        try:
+            cc.bev_contours.clear()
+            cc._contour_cache.clear()
+            cc._drr_cache = None
+            cc.bev_points = []
+            cc._ptv_display = None
+            cc.last_roi_name = None
+            cc.last_dicom_shift_mm = (0.0, 0.0)
+            cc.rtstruct_path = None
+            for w, method, val in (
+                (cc.margin_spin, "setValue", 2.0),
+                (cc.simplify_combo, "setCurrentText", "Ramer-Douglas-Peucker"),
+                (cc.tol_spin, "setValue", 0.5),
+                (cc.hull_cb, "setChecked", False),
+                (cc.push_cax_cb, "setChecked", True),
+            ):
+                w.blockSignals(True)
+                _set(w, method, val)
+                w.blockSignals(False)
+            cc.preview.clear()
+            cc.summary_label.setText("")
+            cc.btn_export.setEnabled(False)
+            cc.btn_to_mc.setEnabled(False)
+        except Exception as exc:
+            log.debug("Study: Collimator reset error: %s", exc)
+
+    if mc is not None:
+        try:
+            mc.aperture_file = None
+            mc.aperture_sent = False
+            if hasattr(mc, "aperture_radius_cm"):
+                mc.aperture_radius_cm = None
+            mc.apply_position = False
+            mc.trans_x = 0.0
+            mc.trans_y = 0.0
+            mc.last_dose_output = None
+            mc.last_dose_summary = None
+            mc.last_uncertainty_output = None
+            mc.last_records = None
+            mc.last_records_output = None
+            if hasattr(mc, "_last_composed_run_text"):
+                mc._last_composed_run_text = ""
+            if hasattr(mc, "console_output") and mc.console_output is not None:
+                mc.console_output.clear()
+            for w, method, val in (
+                (getattr(mc, "_apply_pos_cb", None), "setChecked", False),
+                (getattr(mc, "_trans_x_spin", None), "setValue", 0.0),
+                (getattr(mc, "_trans_y_spin", None), "setValue", 0.0),
+            ):
+                if w is not None:
+                    w.blockSignals(True)
+                    _set(w, method, val)
+                    w.blockSignals(False)
+            if hasattr(mc, "_pos_form_widget"):
+                mc._pos_form_widget.setEnabled(False)
+            if hasattr(mc, "_result_bar"):
+                mc._result_bar.setVisible(False)
+        except Exception as exc:
+            log.debug("Study: MC reset error: %s", exc)
+
+    dvh = getattr(app, "dvh_panel", None)
+    if dvh is not None:
+        try:
+            for w, method, val in (
+                (dvh.dose_axis_combo, "setCurrentIndex", 0),
+                (dvh.vol_axis_combo, "setCurrentIndex", 0),
+                (dvh.dvh_type_combo, "setCurrentIndex", 0),
+                (getattr(dvh, "show_unc_cb", None), "setChecked", True),
+                (getattr(dvh, "_prf_spin", None), "setValue", 180.0),
+                (getattr(dvh, "_pulse_us_spin", None), "setValue", 3.2),
+                (getattr(dvh, "_n_pulses_spin", None), "setValue", 1),
+                (getattr(dvh, "_uhdr_spin", None), "setValue", 40.0),
+                (getattr(dvh, "_right_tabs", None), "setCurrentIndex", 0),
+            ):
+                if w is not None:
+                    w.blockSignals(True)
+                    _set(w, method, val)
+                    w.blockSignals(False)
+            dvh._dvhs.clear()
+            dvh._drvhs.clear()
+            dvh._plot_data.clear()
+            dvh._drvh_plot_data.clear()
+            dvh._mask_cache.clear()
+            dvh._dvh_cache_key = None
+            dvh._highlighted_struct = None
+            if hasattr(dvh, "_drvh_status_lbl"):
+                dvh._drvh_status_lbl.setText("")
+        except Exception as exc:
+            log.debug("Study: DVH reset error: %s", exc)
+
+
 def _restore_study(path, app) -> None:
     path = Path(path)
     data = yaml.safe_load(path.read_text())
@@ -406,7 +649,11 @@ def _restore_study(path, app) -> None:
 
     files = data.get("files", {})
     ct_path = files.get("ct")
-    if ct_path and Path(ct_path).exists():
+    has_valid_ct = bool(ct_path and Path(ct_path).exists())
+    _reset_session_before_load(app, has_valid_ct=has_valid_ct)
+    app._current_study_path = str(path.resolve())
+
+    if has_valid_ct:
         app.navigate_to("ct")
         _step("CT", lambda: ct._load_path(ct_path), problems)
         # Flush the deferred 0-ms _refit_after_load timer before applying saved
@@ -464,6 +711,13 @@ def _restore_study(path, app) -> None:
     elif rcf_path:
         missing.append(f"RCF film: {rcf_path}")
 
+    dvh_panel = getattr(app, "dvh_panel", None)
+    dvh_data = data.get("dvh", {})
+    _step(
+        "DVH pulse timing",
+        lambda: _apply_dvh_pulse_state(dvh_panel, dvh_data),
+        problems,
+    )
     _step(
         "normalization",
         lambda: _apply_normalization_state(ct, data.get("normalization", {})),
@@ -488,23 +742,24 @@ def _restore_study(path, app) -> None:
         problems,
     )
     _step(
+        "DVH sync",
+        lambda: ct._sync_dvh_panel(force=True) if hasattr(ct, "_sync_dvh_panel") else None,
+        problems,
+    )
+    _step(
         "DVH",
-        lambda: _apply_dvh_state(
-            getattr(app, "dvh_panel", None), data.get("dvh", {})
-        ),
+        lambda: _apply_dvh_state(dvh_panel, dvh_data),
         problems,
     )
     _step(
         "extensions",
-        lambda: _apply_extensions_state(app, data.get("extensions", {})),
+        lambda: _apply_extensions_state(app, data.get("extensions", {}), path),
         problems,
     )
 
     title = data.get("title") or path.stem
     try:
         getattr(ct, "_render", ct.render_window.Render)()
-        if hasattr(ct, "_sync_dvh_panel"):
-            ct._sync_dvh_panel()
         if hasattr(app, "update_workflow_status"):
             app.update_workflow_status()
         app.home_panel.refresh_status()
@@ -666,18 +921,35 @@ def _apply_rcf_state(ct, d: dict) -> None:
 
 
 def _apply_cc_state(cc, d: dict) -> None:
-    if cc is None or not d:
+    if cc is None:
         return
-    ptv = d.get("ptv") or d.get("roi")
-    if ptv:
-        ct = getattr(cc.app, "ct_panel", None)
-        if ct is not None and hasattr(ct, "ptv_combo"):
-            _set(ct.ptv_combo, "setCurrentText", ptv)
-    _set(cc.margin_spin, "setValue", d.get("margin"))
-    _set(cc.simplify_combo, "setCurrentText", d.get("simplify"))
-    _set(cc.tol_spin, "setValue", d.get("tolerance"))
-    _set(cc.hull_cb, "setChecked", d.get("hull"))
-    _set(cc.push_cax_cb, "setChecked", d.get("push_cax"))
+    if d:
+        ptv = d.get("ptv") or d.get("roi")
+        if ptv:
+            ct = getattr(cc.app, "ct_panel", None)
+            if ct is not None and hasattr(ct, "ptv_combo"):
+                _set(ct.ptv_combo, "setCurrentText", ptv)
+        for w, method, val in (
+            (cc.margin_spin, "setValue", d.get("margin")),
+            (cc.simplify_combo, "setCurrentText", d.get("simplify")),
+            (cc.tol_spin, "setValue", d.get("tolerance")),
+            (cc.hull_cb, "setChecked", d.get("hull")),
+            (cc.push_cax_cb, "setChecked", d.get("push_cax")),
+        ):
+            if val is not None:
+                w.blockSignals(True)
+                _set(w, method, val)
+                w.blockSignals(False)
+        if hasattr(cc, "_on_simplify_changed"):
+            cc._on_simplify_changed(cc.simplify_combo.currentText())
+    if hasattr(cc, "sync_from_ct"):
+        cc.sync_from_ct()
+    if d and d.get("extracted") is False:
+        cc.bev_points = []
+        cc.preview.clear()
+        cc.summary_label.setText("")
+        cc.btn_export.setEnabled(False)
+        cc.btn_to_mc.setEnabled(False)
 
 
 def _is_temp_aperture_path(path_str: str | Path) -> bool:
@@ -711,7 +983,13 @@ def _call_mc_setter(mc, method_name: str, value) -> bool:
 
 
 def _apply_mc_state(mc, d: dict, study_path: Path | None = None) -> None:
-    if mc is None or not d:
+    if mc is None:
+        return
+    if not d:
+        if hasattr(mc, "_update_labels"):
+            mc._update_labels()
+        if hasattr(mc, "_refresh_run_state"):
+            mc._refresh_run_state()
         return
     try:
         # Restore output_dir first so _update_labels() always sees a valid string path.
@@ -850,6 +1128,10 @@ def _apply_mc_state(mc, d: dict, study_path: Path | None = None) -> None:
             if "aperture_sent" in d:
                 mc.aperture_sent = bool(d["aperture_sent"])
 
+        last_dose = d.get("last_dose_output")
+        if last_dose and Path(str(last_dose)).is_file() and hasattr(mc, "_update_last_dose_banner"):
+            mc._update_last_dose_banner(str(last_dose))
+
         if hasattr(mc, "_update_labels"):
             mc._update_labels()
         if hasattr(mc, "_refresh_run_state"):
@@ -858,40 +1140,80 @@ def _apply_mc_state(mc, d: dict, study_path: Path | None = None) -> None:
         log.warning("Study: MC state restore error: %s", exc)
 
 
-def _apply_dvh_state(dvh, d: dict) -> None:
+def _apply_dvh_pulse_state(dvh, d: dict) -> None:
     if dvh is None or not d:
         return
     try:
-        _set(dvh.dose_axis_combo, "setCurrentIndex", d.get("dose_axis"))
-        _set(dvh.vol_axis_combo, "setCurrentIndex", d.get("vol_axis"))
-        _set(dvh.dvh_type_combo, "setCurrentIndex", d.get("dvh_type"))
-        if hasattr(dvh, "show_unc_cb") and d.get("show_uncertainty") is not None:
-            _set(dvh.show_unc_cb, "setChecked", bool(d["show_uncertainty"]))
-        vis = d.get("visibility", {})
-        for i in range(dvh.struct_list.count()):
-            item = dvh.struct_list.item(i)
-            name = item.text()
-            if name in vis:
-                item.setCheckState(Qt.Checked if vis[name] else Qt.Unchecked)
+        for attr, key in (
+            ("_prf_spin", "prf_hz"),
+            ("_pulse_us_spin", "pulse_us"),
+            ("_n_pulses_spin", "n_pulses"),
+            ("_uhdr_spin", "uhdr_threshold"),
+        ):
+            w = getattr(dvh, attr, None)
+            if w is not None and d.get(key) is not None:
+                w.blockSignals(True)
+                _set(w, "setValue", d[key])
+                w.blockSignals(False)
+    except Exception as exc:
+        log.debug("Study: DVH pulse timing restore error: %s", exc)
+
+
+def _apply_dvh_state(dvh, d: dict) -> None:
+    if dvh is None:
+        return
+    try:
+        if d:
+            _set(dvh.dose_axis_combo, "setCurrentIndex", d.get("dose_axis"))
+            _set(dvh.vol_axis_combo, "setCurrentIndex", d.get("vol_axis"))
+            _set(dvh.dvh_type_combo, "setCurrentIndex", d.get("dvh_type"))
+            if hasattr(dvh, "show_unc_cb") and d.get("show_uncertainty") is not None:
+                _set(dvh.show_unc_cb, "setChecked", bool(d["show_uncertainty"]))
+            vis = d.get("visibility", {})
+            for i in range(dvh.struct_list.count()):
+                item = dvh.struct_list.item(i)
+                name = item.text()
+                if name in vis:
+                    item.setCheckState(Qt.Checked if vis[name] else Qt.Unchecked)
+        if hasattr(dvh, "_maybe_auto_compute_drvh"):
+            dvh._maybe_auto_compute_drvh()
+        if d and d.get("active_tab") is not None and hasattr(dvh, "_right_tabs"):
+            _set(dvh._right_tabs, "setCurrentIndex", int(d["active_tab"]))
     except Exception as exc:
         log.warning("Study: DVH state restore error: %s", exc)
 
 
-def _apply_extensions_state(app, d: dict) -> None:
-    if app is None or not isinstance(d, dict) or not d:
+def _apply_extensions_state(app, d: dict, study_path: Path | None = None) -> None:
+    if app is None:
         return
+    d = d if isinstance(d, dict) else {}
     ext_map = getattr(app, "_extensions", {})
-    for ext_key, ext_state in d.items():
-        if ext_key not in ext_map or not isinstance(ext_state, dict):
+    study_dir = Path(study_path).parent if study_path is not None else None
+    for ext_key, entry in ext_map.items():
+        panel = entry.get("panel")
+        if panel is None:
             continue
+        ext_state = d.get(ext_key)
         try:
-            want_mounted = bool(ext_state.get("mounted", True))
-            if hasattr(app, "set_extension_mounted"):
-                app.set_extension_mounted(ext_key, want_mounted)
-            panel = ext_map[ext_key]["panel"]
-            if hasattr(panel, "load_state"):
-                panel.load_state(ext_state)
-            if ext_map[ext_key].get("mounted") and hasattr(panel, "on_study_changed"):
+            if isinstance(ext_state, dict):
+                want_mounted = bool(ext_state.get("mounted", True))
+                if hasattr(app, "set_extension_mounted"):
+                    app.set_extension_mounted(ext_key, want_mounted)
+                if hasattr(panel, "load_state"):
+                    try:
+                        panel.load_state(ext_state, study_dir=study_dir)
+                    except TypeError:
+                        panel.load_state(ext_state)
+            else:
+                default_mount = bool(getattr(panel, "auto_mount", False))
+                if hasattr(app, "set_extension_mounted"):
+                    app.set_extension_mounted(ext_key, default_mount)
+                if hasattr(panel, "load_state"):
+                    try:
+                        panel.load_state({}, study_dir=study_dir)
+                    except TypeError:
+                        panel.load_state({})
+            if hasattr(panel, "on_study_changed"):
                 panel.on_study_changed()
         except Exception as exc:
             log.warning("Study: extension '%s' restore error: %s", ext_key, exc)
