@@ -411,12 +411,17 @@ QToolButton#sectionHeader {{
     border: 1px solid {c['border']};
     border-radius: 5px;
     padding: 5px 8px;
+    margin: 0;
     font-weight: 600;
     color: {c['text']};
     text-align: left;
 }}
 QToolButton#sectionHeader:hover {{
     background: {c['card_hi']};
+    border-color: {c['border_hi']};
+}}
+QToolButton#sectionHeader:pressed {{
+    background: {c['header_on']};
     border-color: {c['border_hi']};
 }}
 QToolButton#sectionHeader:checked {{
@@ -426,12 +431,18 @@ QToolButton#sectionHeader:checked {{
     border-bottom-left-radius: 0;
     border-bottom-right-radius: 0;
 }}
+QToolButton#sectionHeader:checked:hover {{
+    background: {c['card_hi']};
+    border-color: {c['border_hi']};
+}}
 QWidget#sectionBody {{
     background: {c['card']};
     border: 1px solid {c['border']};
     border-top: none;
     border-bottom-left-radius: 5px;
     border-bottom-right-radius: 5px;
+    margin: 0;
+    padding: 0;
 }}
 
 /* ── Group boxes ──────────────────────────────────────────────────────── */
@@ -599,6 +610,11 @@ QScrollBar::handle:vertical {{
 }}
 QScrollBar::handle:vertical:hover {{
     background: {c['muted']};
+}}
+QScrollBar:vertical[empty="true"]::handle,
+QScrollBar:vertical[empty="true"]::handle:hover,
+QScrollBar::handle:vertical:disabled {{
+    background: transparent;
 }}
 QScrollBar:horizontal {{
     background: transparent;

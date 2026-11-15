@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
 
 import theme
-from panels.base import BasePanel, NoScrollSpinBox
+from panels.base import BasePanel, NoScrollSpinBox, SIDEBAR_MIN_WIDTH, stabilize_sidebar_scroll
 from panels.ct.contouring import ContouringMixin
 from panels.ct.dose import DoseMixin
 from panels.ct.film import FilmMixin
@@ -322,8 +322,8 @@ class CTViewerPanel(
         scroll = QScrollArea()
         scroll.setWidget(sidebar_inner)
         scroll.setWidgetResizable(True)
-        scroll.setMinimumWidth(220)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setMinimumWidth(SIDEBAR_MIN_WIDTH)
+        stabilize_sidebar_scroll(scroll)
 
         sidebar = QWidget()
         side = QVBoxLayout(sidebar)
