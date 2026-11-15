@@ -1,9 +1,10 @@
-"""Read-only workspace data access for FLASH TPS panels and extensions.
+"""Workspace data access and structure import for FLASH TPS panels and extensions.
 
 ``WorkspaceAPI`` (available as ``self.workspace`` on every ``BasePanel``) gives
 panels direct NumPy access to the loaded CT volume, prescription-scaled dose and
 Monte Carlo 1-sigma uncertainty grids, anatomical structures, and UHDR pulse
-settings without touching internal VTK or Qt widget attributes.
+settings, plus ``import_structures()`` to register segmented masks onto the CT
+and DVH views without touching internal VTK or Qt widget attributes.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
+from PySide6.QtCore import Qt
 from vtkmodules.util.numpy_support import vtk_to_numpy
 
 import utils
@@ -205,6 +207,147 @@ class WorkspaceAPI:
             "coverage": float(coverage),
             "color": self.structure_color(name),
         }
+
+    def import_structures(
+        self,
+        masks_by_name: dict[str, np.ndarray],
+        *,
+        colors: dict[str, tuple[float, float, float]] | None = None,
+        replace_existing: bool = True,
+        set_ptv: str | None = None,
+    ) -> list[str]:
+        """Register binary ``(Z, Y, X)`` masks on the canonical LPS CT grid.
+
+        Skips empty all-zero masks, cleans up old VTK actors when
+        ``replace_existing`` is ``True``, updates the CT, Collimator, DVH, and
+        Home panels, and returns the imported structure names.
+        """
+        ct = self._ct
+        if not self.has_ct or ct is None:
+            raise ValueError("Load a CT volume before importing structures.")
+
+        dims = tuple(int(d) for d in ct.image.GetDimensions())
+        expected_zyx = (dims[2], dims[1], dims[0])
+
+        prepared: list[tuple[str, np.ndarray]] = []
+        for raw_name, raw_mask in (masks_by_name or {}).items():
+            name = str(raw_name or "").strip()
+            if not name or raw_mask is None:
+                continue
+            arr = np.asarray(raw_mask)
+            if arr.shape != expected_zyx:
+                raise ValueError(
+                    f"Mask {name!r} has shape {arr.shape}; expected canonical LPS "
+                    f"CT shape {expected_zyx}."
+                )
+            vol = np.ascontiguousarray(arr > 0, dtype=np.uint8)
+            if not np.any(vol):
+                continue
+            prepared.append((name, vol))
+
+        if not prepared:
+            return []
+
+        spacing = ct.image.GetSpacing()
+        origin = ct.image.GetOrigin()
+        opacity = (
+            float(ct.struct_opacity_slider.value()) / 100.0
+            if hasattr(ct, "struct_opacity_slider")
+            else 0.5
+        )
+        color_map = colors or {}
+        n_total = len(prepared)
+        prev_ptv = getattr(ct, "ptv_name", None)
+        name_map: dict[str, str] = {}
+        new_structures: dict[str, dict[str, Any]] = {}
+
+        with ct._batch_render():
+            for idx, (base_name, vol) in enumerate(prepared):
+                target_name = base_name
+                old_color = None
+                if replace_existing:
+                    if target_name in ct.structures:
+                        old_entry = ct.structures.pop(target_name)
+                        old_color = old_entry.get("color")
+                        if (
+                            getattr(ct, "_contour_stroke", None)
+                            and ct._contour_stroke.get("name") == target_name
+                        ):
+                            ct._contour_cancel_stroke(render=False)
+                        ct._remove_structure_actors(old_entry)
+                        if hasattr(ct, "contour_volumes"):
+                            ct.contour_volumes.pop(target_name, None)
+                        if hasattr(ct, "contour_axis_hint"):
+                            ct.contour_axis_hint.pop(target_name, None)
+                        if hasattr(ct, "_contour_undo"):
+                            ct._contour_undo = [
+                                u for u in ct._contour_undo if u[0] != target_name
+                            ]
+                        if getattr(ct, "_contour_active", None) == target_name:
+                            ct._contour_active = None
+                        if getattr(ct, "_isodose_body_name", None) == target_name:
+                            ct._isodose_body_reslices = {}
+                        if hasattr(ct, "struct_list"):
+                            ct.struct_list.blockSignals(True)
+                            for row in range(ct.struct_list.count() - 1, -1, -1):
+                                it = ct.struct_list.item(row)
+                                if it is not None and it.data(Qt.UserRole) == target_name:
+                                    ct.struct_list.takeItem(row)
+                            ct.struct_list.blockSignals(False)
+                        self._mask_cache.pop(target_name, None)
+                else:
+                    suffix = 2
+                    while target_name in ct.structures or target_name in new_structures:
+                        target_name = f"{base_name}_{suffix}"
+                        suffix += 1
+
+                raw_col = (
+                    color_map.get(base_name)
+                    or color_map.get(target_name)
+                    or old_color
+                    or ct._auto_color(idx, n_total)
+                )
+                rgb = (float(raw_col[0]), float(raw_col[1]), float(raw_col[2]))
+
+                mask_vtk = ct._build_mask_vtk_image(vol, dims, spacing, origin)
+                actor_3d = ct._make_mask_3d_actor(mask_vtk, rgb, opacity)
+                ct.ren_3d.AddActor(actor_3d)
+                overlays = ct._make_mask_2d_overlays(mask_vtk, rgb, opacity)
+                new_structures[target_name] = {
+                    "color": rgb,
+                    "vtk_mask": mask_vtk,
+                    "actor_3d": actor_3d,
+                    "overlays": overlays,
+                    "visible": True,
+                    "roi_number": None,
+                    "_orig_mask_origin": [float(v) for v in mask_vtk.GetOrigin()],
+                }
+                name_map[base_name] = target_name
+
+            ct._add_structures_to_list(new_structures)
+            if hasattr(ct, "ren_3d") and ct.ren_3d is not None:
+                ct.ren_3d.ResetCameraClippingRange()
+
+            chosen_ptv = (
+                name_map.get(set_ptv, set_ptv)
+                if set_ptv
+                else (prev_ptv if prev_ptv in ct.structures else None)
+            )
+            if chosen_ptv and hasattr(ct, "ptv_combo"):
+                combo_idx = ct.ptv_combo.findText(chosen_ptv)
+                if combo_idx >= 0:
+                    if ct.ptv_combo.currentIndex() != combo_idx:
+                        ct.ptv_combo.setCurrentIndex(combo_idx)
+                    else:
+                        ct._on_ptv_changed(combo_idx)
+
+            if self._app is not None and hasattr(self._app, "home_panel"):
+                self._app.home_panel.refresh_status()
+            if self._app is not None and hasattr(self._app, "update_workflow_status"):
+                self._app.update_workflow_status()
+            ct._render()
+
+        return list(new_structures.keys())
 
     # ── UHDR Delivery Parameters & Window Actions ────────────────────────
 

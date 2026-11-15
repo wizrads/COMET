@@ -191,10 +191,10 @@ def test_workspace_api_exact_arrays_structures_and_uhdr(tmp_path):
     _settle(app, 3)
 
     try:
-        # Default startup preserves the exact 5 core tabs
-        assert w.tabs.count() == 5
+        # Default startup mounts the 5 core tabs plus auto_mount Segmentation
+        assert w.tabs.count() == 6
         assert [w.tabs.tabText(i).removeprefix("✓ ") for i in range(w.tabs.count())] == [
-            "Home", "CT", "Collimator", "Monte Carlo", "DVH"
+            "Home", "CT", "Collimator", "Monte Carlo", "DVH", "Segmentation"
         ]
         assert isinstance(w.ct_panel.workspace, WorkspaceAPI)
 
@@ -325,22 +325,22 @@ def test_extension_discovery_flash_biology_math_theme_and_session_roundtrip(tmp_
 
     w_restored = None
     try:
-        # enable_examples=True mounts FLASHBiologyPanel automatically as tab 6
+        # enable_examples=True mounts FLASHBiologyPanel alongside Segmentation (7 tabs)
         assert "bio" in w.extension_panels
         bio = w.extension_panels["bio"]
         assert isinstance(bio, FLASHBiologyPanel)
         assert "bio" in w._tab_index
-        assert w.tabs.count() == 6
+        assert w.tabs.count() == 7
 
         # Discover custom auto_mount=True extension
         loaded = load_extensions(w, directory=custom_dir)
         assert len(loaded) == 1
         probe = w.extension_panels["probe"]
         assert "probe" in w._tab_index
-        assert w.tabs.count() == 7
+        assert w.tabs.count() == 8
         w.set_extension_mounted("probe", False)
         assert "probe" not in w._tab_index
-        assert w.tabs.count() == 6
+        assert w.tabs.count() == 7
 
         # Toggle View -> Extensions -> FLASH Biology (Example) off and back on
         bio_act = next(
@@ -350,11 +350,11 @@ def test_extension_discovery_flash_biology_math_theme_and_session_roundtrip(tmp_
         bio_act.trigger()
         _settle(app, 2)
         assert "bio" not in w._tab_index
-        assert w.tabs.count() == 5
+        assert w.tabs.count() == 6
         bio_act.trigger()
         _settle(app, 2)
         assert "bio" in w._tab_index
-        assert w.tabs.count() == 6
+        assert w.tabs.count() == 7
 
         # Load synthetic study with PTV + normal-tissue UHDR + low-rate OAR + 1σ uncertainty
         synth = _write_synthetic_study_files(tmp_path / "bio_case")

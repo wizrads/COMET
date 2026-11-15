@@ -87,13 +87,13 @@ def test_tabs_and_menus_use_standard_tps_names(main_win):
         w.tabs.tabText(i).removeprefix("✓ ").strip()
         for i in range(w.tabs.count())
     ]
-    assert tab_labels == ["Home", "CT", "Collimator", "Monte Carlo", "DVH"]
+    assert tab_labels == ["Home", "CT", "Collimator", "Monte Carlo", "DVH", "Segmentation"]
     assert w.cc_panel.title == "Collimator"
     assert w.mc_panel.title == "Monte Carlo"
     assert w.dvh_panel.title == "DVH"
 
     nav_labels = [_strip_accel(a.text()) for a in w._nav_menu.actions() if not a.isSeparator()]
-    assert nav_labels == ["Home", "CT", "Collimator", "Monte Carlo", "DVH"]
+    assert nav_labels == ["Home", "CT", "Collimator", "Monte Carlo", "DVH", "Segmentation"]
 
     file_labels = [_strip_accel(a.text()) for a in w._file_menu.actions() if not a.isSeparator()]
     for expected in (
@@ -295,8 +295,8 @@ def test_sidebar_buttons_and_labels_fit_at_300px(main_win):
                         f"MC button {btn.text()!r} clips: hint={btn.sizeHint().width()} > width={btn.width()}"
                     )
 
-        # Check Collimator and DVH tab 300 px sidebar buttons
-        for tab_key, panel in (("cc", w.cc_panel), ("dvh", w.dvh_panel)):
+        # Check Collimator, DVH, and Segmentation tab 300 px sidebar buttons
+        for tab_key, panel in (("cc", w.cc_panel), ("dvh", w.dvh_panel), ("seg", w.extension_panels["seg"])):
             w.navigate_to(tab_key)
             _settle(app)
             for sec in panel.findChildren(QToolButton, "sectionHeader"):
