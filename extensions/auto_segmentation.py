@@ -305,7 +305,8 @@ class AutoSegmentationPanel(BasePanel):
         self.btn_load_model.setToolTip("Select a trained PyTorch, ONNX, or nnU-Net model.")
         self.btn_load_model.clicked.connect(self._on_load_model)
         sec_m.addWidget(self.btn_load_model)
-        self.model_lbl = QLabel("Using built-in HU segmenter", wordWrap=True, objectName="mutedLabel")
+        self.model_lbl = QLabel("", wordWrap=True, objectName="mutedLabel")
+        self.model_lbl.setVisible(False)
         sec_m.addWidget(self.model_lbl)
 
         self._arch_row = QWidget()
@@ -328,7 +329,8 @@ class AutoSegmentationPanel(BasePanel):
         self.btn_mouse_preset.setToolTip("Apply the 9-organ preclinical mouse thorax and abdomen label preset.")
         self.btn_mouse_preset.clicked.connect(self._on_apply_mouse_preset)
         sec_m.addWidget(self.btn_mouse_preset)
-        self.labels_lbl = QLabel("Labels: Built-in (3 structures)", wordWrap=True, objectName="mutedLabel")
+        self.labels_lbl = QLabel("", wordWrap=True, objectName="mutedLabel")
+        self.labels_lbl.setVisible(False)
         sec_m.addWidget(self.labels_lbl)
 
         # 2. Preprocessing
@@ -489,13 +491,17 @@ class AutoSegmentationPanel(BasePanel):
         self.cli_edit.setVisible(bk == "cli")
         self.btn_load_model.setEnabled(bk != "builtin")
         if bk == "builtin":
-            self.model_lbl.setText("Using built-in Mouse_Body, Lungs & Skeleton HU segmenter")
+            self.model_lbl.setText("")
+            self.model_lbl.setVisible(False)
             if not self._loaded_labels:
-                self.labels_lbl.setText("Labels: Built-in (3 structures)")
+                self.labels_lbl.setText("")
+                self.labels_lbl.setVisible(False)
         elif self._model_path:
             self.model_lbl.setText(Path(self._model_path).name)
+            self.model_lbl.setVisible(True)
         else:
             self.model_lbl.setText("No model file selected")
+            self.model_lbl.setVisible(True)
 
     def _on_spacing_mode_changed(self) -> None:
         self._sp_widget.setVisible(self.spacing_combo.currentIndex() == 1)
@@ -515,10 +521,12 @@ class AutoSegmentationPanel(BasePanel):
         elif suf in (".pt", ".pth", ".ts", ".ckpt"):
             self.backend_combo.setCurrentText("PyTorch / TorchScript (.pt, .pth)")
         self.model_lbl.setText(p.name)
+        self.model_lbl.setVisible(True)
         disc, src = seg_engine.discover_model_labels(p)
         if disc:
             self._loaded_labels = disc
-            self.labels_lbl.setText(f"Labels: {len(disc)} organs ({src.name})")
+            self.labels_lbl.setText(f"{len(disc)} organs ({src.name})")
+            self.labels_lbl.setVisible(True)
 
     def _on_load_model(self) -> None:
         if self._backend_key() == "cli":
@@ -541,11 +549,13 @@ class AutoSegmentationPanel(BasePanel):
             parsed = seg_engine.load_label_metadata(path)
             if parsed:
                 self._loaded_labels = parsed
-                self.labels_lbl.setText(f"Labels: {len(parsed)} organs ({Path(path).name})")
+                self.labels_lbl.setText(f"{len(parsed)} organs ({Path(path).name})")
+                self.labels_lbl.setVisible(True)
 
     def _on_apply_mouse_preset(self) -> None:
         self._loaded_labels = {k: dict(v) for k, v in seg_engine.MOUSE_ORGAN_PRESET.items()}
-        self.labels_lbl.setText(f"Labels: Mouse Thorax & Abdomen ({len(self._loaded_labels)} organs)")
+        self.labels_lbl.setText(f"Mouse Thorax & Abdomen ({len(self._loaded_labels)} organs)")
+        self.labels_lbl.setVisible(True)
         if self._raw_masks:
             for lid, ent in self._entries.items():
                 if lid in self._loaded_labels:

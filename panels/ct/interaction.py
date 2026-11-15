@@ -366,7 +366,8 @@ class InteractionMixin:
                     self.image, self.F, self.G, self.N, "reoriented_scan.nii.gz"
                 )
                 self.app.statusBar().showMessage(
-                    "Exported CT (NIfTI): reoriented_scan.nii.gz"
+                    "Exported CT (NIfTI): reoriented_scan.nii.gz",
+                    4000,
                 )
         elif key == "d":
             if self.image:
@@ -374,7 +375,7 @@ class InteractionMixin:
                     self.image, self.F, self.G, self.N, "dicom_export", self.reader,
                     dicom_series_path=self.dicom_series_path,
                 )
-                self.app.statusBar().showMessage("Exported CT (DICOM): dicom_export/")
+                self.app.statusBar().showMessage("Exported CT (DICOM): dicom_export/", 4000)
         elif key == "Escape" and (
             self._contour_stroke is not None
             or (

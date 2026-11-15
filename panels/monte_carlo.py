@@ -651,9 +651,6 @@ class MonteCarloPanel(BasePanel):
 
         # 1. Beam Source
         _, s1 = self._collapsible_section("Beam Source", sb, expanded=True)
-        s1.addWidget(
-            _muted("Templates are read-only; each run writes a new file in the output folder.")
-        )
 
         self._rb_phsp_mode = QRadioButton("Template + Phase Space")
         self._rb_param_mode = QRadioButton("Parameter File")
@@ -801,6 +798,7 @@ class MonteCarloPanel(BasePanel):
         s4.addWidget(self._pos_form_widget)
 
         self._lbl_pos_state = _muted("")
+        self._lbl_pos_state.setVisible(False)
         s4.addWidget(self._lbl_pos_state)
 
         # 5. Geometry Preview
@@ -948,8 +946,11 @@ class MonteCarloPanel(BasePanel):
             self._lbl_result_summary._refresh_elision()
 
     @staticmethod
-    def _file_caption(path: str, prefix: str = "Current", empty: str = "None selected") -> str:
-        return f"{prefix}: {Path(path).name}" if path and os.path.exists(path) else empty
+    def _file_caption(path: str, prefix: str = "", empty: str = "None selected") -> str:
+        if not path or not os.path.exists(path):
+            return empty
+        name = Path(path).name
+        return f"{prefix}: {name}" if prefix else name
 
     def _is_default_template_selected(self) -> bool:
         if not self.template_file or not os.path.exists(self.template_file):
@@ -978,15 +979,15 @@ class MonteCarloPanel(BasePanel):
         name = Path(self.phsp_file).name
         hdr = self._inspect_phsp_header(self.phsp_file)
         if not hdr:
-            return f"Current: {name}"
+            return name
         parts = []
         if hdr.get("original_histories") is not None:
             parts.append(f"{hdr['original_histories']:,} histories")
         if hdr.get("scored_particles") is not None:
             parts.append(f"{hdr['scored_particles']:,} particles")
         if parts:
-            return f"Current: {name} ({' · '.join(parts)})"
-        return f"Current: {name}"
+            return f"{name} ({' · '.join(parts)})"
+        return name
 
     def _inspect_cached_aperture(self, ap_path: str | None = None) -> dict | None:
         target = ap_path if ap_path is not None else self.aperture_file
@@ -1643,6 +1644,7 @@ class MonteCarloPanel(BasePanel):
     def _sync_histories_ui(self):
         preset_map = {val: i for i, (_lbl, val) in enumerate(self._HISTORIES_PRESETS)}
         idx = preset_map.get(int(self.num_histories), len(self._HISTORIES_PRESETS))
+        is_custom = idx == len(self._HISTORIES_PRESETS)
         for combo_attr in ("_cb_histories", "_cb_sim_histories"):
             combo = getattr(self, combo_attr, None)
             if combo is not None:
@@ -1650,7 +1652,10 @@ class MonteCarloPanel(BasePanel):
                 combo.setCurrentIndex(idx)
                 combo.blockSignals(False)
         if hasattr(self, "_lbl_histories"):
-            self._lbl_histories.setText(f"Active: {int(self.num_histories):,} histories")
+            self._lbl_histories.setText(
+                f"{int(self.num_histories):,} histories" if is_custom else ""
+            )
+            self._lbl_histories.setVisible(is_custom)
         self._refresh_preflight_summary()
 
     def set_num_histories(self, count: int, save: bool = True):
@@ -1841,13 +1846,8 @@ class MonteCarloPanel(BasePanel):
     def _refresh_position_state(self):
         if not hasattr(self, "_lbl_pos_state") or not hasattr(self, "_btn_run"):
             return
-        if self._apply_position_requested():
-            self._lbl_pos_state.setText(
-                f"Override: TransX = {self._trans_x_spin.value():.3f} cm, "
-                f"TransY = {self._trans_y_spin.value():.3f} cm."
-            )
-        else:
-            self._lbl_pos_state.setText("Using patient position from template.")
+        self._lbl_pos_state.setText("")
+        self._lbl_pos_state.setVisible(False)
         self._refresh_run_state()
 
     def _refresh_run_state(self):
@@ -1877,7 +1877,7 @@ class MonteCarloPanel(BasePanel):
             elif not (self.topas_path and os.path.exists(self.topas_path)):
                 msg = "Select a TOPAS executable above."
             else:
-                msg = f"Ready — output saved in {out_name}/."
+                msg = f"Output: {out_name}/"
             self._lbl_run_state.setText(msg)
             self._lbl_run_state.setToolTip(self.output_dir)
 

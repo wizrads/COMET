@@ -595,7 +595,8 @@ class ViewsMixin:
                 s.blockSignals(False)
             self._render()
         self.app.statusBar().showMessage(
-            f"Window/Level: WL {level:g} HU, WW {window:g} HU"
+            f"Window/Level: WL {level:g} HU, WW {window:g} HU",
+            4000,
         )
 
     def _on_reset_windowing(self):
@@ -638,7 +639,8 @@ class ViewsMixin:
                 view["left_axis"].SetVisibility(bool(self.show_rulers))
             self._render()
         self.app.statusBar().showMessage(
-            f"Rulers (mm): {'On' if self.show_rulers else 'Off'}"
+            f"Rulers (mm): {'On' if self.show_rulers else 'Off'}",
+            4000,
         )
 
     def _update_orient_label(self):

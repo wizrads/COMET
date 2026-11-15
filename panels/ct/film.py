@@ -228,7 +228,8 @@ class FilmMixin:
 
         self._refresh_rcf_gamma_window()
         self.app.statusBar().showMessage(
-            f"RCF film loaded: {width} × {height} px — register it in Coronal view."
+            f"RCF film loaded: {width} × {height} px",
+            4000,
         )
 
     def _remove_rcf_actor(self):
@@ -368,9 +369,7 @@ class FilmMixin:
             self.rcf_depth_lbl.setText("Film slice: not set")
             return
         if not self._rcf_orientation_matches():
-            self.rcf_depth_lbl.setText(
-                "Film hidden: CT orientation changed. Restore orientation or reset registration."
-            )
+            self.rcf_depth_lbl.setText("Film hidden: orientation mismatch")
             return
         d = self.views["Coronal"]
         axis = int(d.get("axis", 1))
@@ -379,8 +378,7 @@ class FilmMixin:
         coord = float(image_origin[axis] + self.rcf_film_coronal_index * image_spacing[axis])
         axis_name = "XYZ"[axis]
         self.rcf_depth_lbl.setText(
-            f"Pinned: Coronal slice {self.rcf_film_coronal_index + 1} "
-            f"({axis_name} = {coord:.2f} mm)"
+            f"Pinned: Slice {self.rcf_film_coronal_index + 1} ({axis_name} = {coord:.2f} mm)"
         )
 
     def _update_rcf_visibility(self, _value=None):

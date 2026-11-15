@@ -287,7 +287,8 @@ class DoseMixin:
         if hasattr(self.app, "home_panel"):
             self.app.home_panel.refresh_status()
         self.app.statusBar().showMessage(
-            f"Dose scale ×{float(_value):.3f} — max {format_dose_stat(self._max_dose, 3)} Gy"
+            f"Dose scale ×{float(_value):.3f} — max {format_dose_stat(self._max_dose, 3)} Gy",
+            4000,
         )
 
     def _make_dose_lut(self):
@@ -709,8 +710,7 @@ class DoseMixin:
                     if ny < 0.56:
                         continue
                     if is_dr_iso:
-                        tag = " (FLASH)" if abs(float(val) - 40.0) < 1.0 else ""
-                        legend_txt = f"{float(val):g} Gy/s{tag}"
+                        legend_txt = f"{float(val):g} Gy/s"
                     else:
                         legend_txt = f"{float(val) * 100.0:g}%  {_fmt_dose(level_gy)} Gy"
                     legend = _overlay_text(legend_txt, 0.98, ny, size=10, color=rgb)
@@ -783,9 +783,12 @@ class DoseMixin:
         t_txt = f"{t_s * 1e6:.2f} µs" if t_s < 1e-3 else (f"{t_s * 1e3:.2f} ms" if t_s < 1.0 else f"{t_s:.3f} s")
         if dvh and hasattr(dvh, "_prf_spin"):
             n_p = int(dvh._n_pulses_spin.value())
-            lbl.setText(f"T = {t_txt} ({n_p} pulse{'s' if n_p != 1 else ''} @ {dvh._prf_spin.value():g} Hz, UHDR ≥ {dvh._uhdr_spin.value():g} Gy/s)")
+            if n_p == 1 and hasattr(dvh, "_pulse_us_spin"):
+                lbl.setText(f"Single pulse · τ = {float(dvh._pulse_us_spin.value()):.2f} µs")
+            else:
+                lbl.setText(f"T = {t_txt} · {n_p} pulses @ {dvh._prf_spin.value():g} Hz")
         else:
-            lbl.setText(f"Delivery time T = {t_txt}")
+            lbl.setText(f"T = {t_txt}")
 
     def sync_dose_rate_from_dvh(self):
         if self._dose_display_mode() in ("dose_rate_wash", "dose_rate_iso"):
@@ -830,7 +833,7 @@ class DoseMixin:
                     ", ".join(f"{v:g}" for v, _ in self._isodose_dr_levels)
                 )
                 self.isodose_levels_edit.setToolTip(
-                    "Absolute dose rate levels in Gy/s (40 Gy/s = UHDR threshold)."
+                    "Comma-separated dose rate levels in Gy/s."
                 )
             else:
                 self.isodose_levels_edit.setText(
@@ -908,7 +911,8 @@ class DoseMixin:
             ]
         except ValueError:
             self.app.statusBar().showMessage(
-                f"Invalid isodose levels: {text!r}. Use comma-separated numbers."
+                f"Invalid isodose levels: {text!r}. Use comma-separated numbers.",
+                4000,
             )
             return
         if not values:

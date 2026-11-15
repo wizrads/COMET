@@ -71,7 +71,7 @@ class HomePanel(BasePanel):
         self._brand_title = title
         brand_text_col.addWidget(title)
 
-        subtitle = QLabel("Research Treatment Planning System · For research use only")
+        subtitle = QLabel("Treatment Planning System")
         subtitle.setObjectName("appSubtitle")
         self._brand_subtitle = subtitle
         brand_text_col.addWidget(subtitle)

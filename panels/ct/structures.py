@@ -71,13 +71,6 @@ class StructuresMixin:
     def _build_trim_section(self, sb):
         _, tr = self._collapsible_section("Trim Contours", sb)
 
-        _trim_note = QLabel(
-            "Shift structure masks when CT ImagePositionPatient was not updated (0 = reset)."
-        )
-        _trim_note.setWordWrap(True)
-        _trim_note.setObjectName("mutedLabel")
-        tr.addWidget(_trim_note)
-
         tr.addWidget(QLabel("Row Offset"))
         self._trim_offset_spin = QSpinBox()
         self._trim_offset_spin.setRange(-2000, 2000)
@@ -88,7 +81,7 @@ class StructuresMixin:
         self._trim_offset_spin.setSuffix(" rows")
         tr.addWidget(self._trim_offset_spin)
 
-        self._trim_applied_lbl = QLabel("No offset applied")
+        self._trim_applied_lbl = QLabel("No offset")
         self._trim_applied_lbl.setObjectName("mutedLabel")
         tr.addWidget(self._trim_applied_lbl)
 
@@ -505,14 +498,10 @@ class StructuresMixin:
                 self._update_isodose_overlay(view_name)
 
         _render_panel(self)
-        msg = (
-            "Offset reset (0 rows)"
-            if n_slices == 0
-            else f"Offset applied: {n_slices} rows ({shift_y:.2f} mm along Y)"
-        )
+        msg = "No offset" if n_slices == 0 else f"Shifted {shift_y:+.2f} mm (Y)"
         if hasattr(self, "_trim_applied_lbl"):
             self._trim_applied_lbl.setText(msg)
-        self.app.statusBar().showMessage(msg)
+        self.app.statusBar().showMessage(msg, 4000)
 
     def _on_export_rtstruct(self):
         """Write a new RT Structure Set DICOM with contour Y-coords shifted by trim offset."""
@@ -558,7 +547,8 @@ class StructuresMixin:
 
         self.app.statusBar().showMessage(
             f"Exported Structure Set ({n_pts_moved} points shifted by "
-            f"{shift_y:.2f} mm) to {out_path}"
+            f"{shift_y:.2f} mm) to {out_path}",
+            4000,
         )
         QMessageBox.information(
             self, "Export Complete",
@@ -600,5 +590,6 @@ class StructuresMixin:
 
         if self.ptv_name:
             self.app.statusBar().showMessage(
-                f"Target (PTV): {self.ptv_name} — open Collimator to generate BEV aperture"
+                f"Target (PTV): {self.ptv_name}",
+                4000,
             )

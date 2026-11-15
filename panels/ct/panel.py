@@ -131,6 +131,7 @@ class CTViewerPanel(
         self.ref_dose_scale_factor = 1.0
         self.ref_point_radius_mm = 2.0
         self.ref_point_anchor_value = None
+        self._ref_coverage = None
         self.prescription_dose = 2.0
 
         # ---- RCF film overlay ----
@@ -342,7 +343,6 @@ class CTViewerPanel(
         main_layout.addWidget(self._main_splitter)
 
         self._apply_chrome_theme()
-        self.app.statusBar().showMessage("Ready — Load CT to begin")
 
     def _make_slice_bar(self, view_name):
         bar = QWidget(self._vtk_area)

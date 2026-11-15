@@ -196,8 +196,9 @@ class FLASHBiologyPanel(BasePanel):
                 })
             self._results[name] = entry
 
-        ptv_note = f"PTV: {ptv}" if ptv else "No PTV selected (all normal tissue)"
-        self.summary_lbl.setText(f"UHDR ≥ {thresh:g} Gy/s · T = {t_total * 1e3:.3g} ms · {ptv_note}")
+        t_txt = f"{t_total * 1e6:.2f} µs" if t_total < 1e-3 else f"{t_total * 1e3:.3g} ms"
+        ptv_note = f"PTV: {ptv}" if ptv else "No PTV selected"
+        self.summary_lbl.setText(f"T = {t_txt} · {ptv_note}")
         self._refresh_view()
 
     def _refresh_view(self) -> None:
@@ -222,8 +223,8 @@ class FLASHBiologyPanel(BasePanel):
                 ax.fill_between(xs, _cumulative_pct(r[f"{pfx}_lo"], pos_edges),
                                 _cumulative_pct(r[f"{pfx}_hi"], pos_edges),
                                 color=col, alpha=0.18, lw=0, label="_nolegend_")
-            tag = "PTV" if r["is_ptv"] else f"{r['uhdr_pct']:.0f}% UHDR"
-            ax.plot(xs, _cumulative_pct(vals, pos_edges), color=col, lw=2.1, label=f"{name} ({tag})")
+            lbl = f"{name} (PTV)" if r["is_ptv"] else name
+            ax.plot(xs, _cumulative_pct(vals, pos_edges), color=col, lw=2.1, label=lbl)
             max_x = max(max_x, float(xs[-1]))
 
         ax.set_xlabel("FLASH Effective EQD2 (Gy)" if is_eqd2 else "FLASH Effective BED (Gy)")

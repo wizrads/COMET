@@ -1565,7 +1565,7 @@ class GammaWindow(QDialog):
         kpi_row.setContentsMargins(10, 5, 10, 5)
         kpi_row.setSpacing(14)
 
-        self.pass_rate_lbl = QLabel("Gamma Pass Rate (γ ≤ 1): N/A")
+        self.pass_rate_lbl = QLabel("Pass Rate: N/A")
         kpi_row.addWidget(self.pass_rate_lbl)
 
         self.kpi_details_lbl = QLabel("")
@@ -1933,7 +1933,7 @@ class GammaWindow(QDialog):
         c = theme.current_colors()
         res = self.last_result
         if res is None:
-            self.pass_rate_lbl.setText("Gamma Pass Rate (γ ≤ 1): N/A")
+            self.pass_rate_lbl.setText("Pass Rate: N/A")
             self.pass_rate_lbl.setStyleSheet(
                 f"color: {c['muted']}; font-size: 13.5px; font-weight: 700;"
             )
@@ -1942,37 +1942,28 @@ class GammaWindow(QDialog):
 
         col = self._pass_rate_color(res.pass_rate)
         if np.isfinite(res.pass_rate):
-            self.pass_rate_lbl.setText(f"Gamma Pass Rate (γ ≤ 1): {res.pass_rate:.1f}%")
+            self.pass_rate_lbl.setText(f"Pass Rate: {res.pass_rate:.1f}%")
             mean_str = f"{res.mean_gamma:.2f}"
             max_str = f"{res.max_gamma:.2f}"
         else:
-            self.pass_rate_lbl.setText("Gamma Pass Rate (γ ≤ 1): N/A")
+            self.pass_rate_lbl.setText("Pass Rate: N/A")
             mean_str = "N/A"
             max_str = "N/A"
         self.pass_rate_lbl.setStyleSheet(
             f"color: {col}; font-size: 13.5px; font-weight: 700;"
         )
 
-        norm_tag = "Local" if res.is_local else "Global"
-        cond_bits = []
+        parts = [
+            f"Mean γ: {mean_str}",
+            f"Max γ: {max_str}",
+            f"N = {res.evaluated_points:,}",
+            f"Slice {res.slice_index + 1} ({res.slice_axis_name} = {res.slice_coord_mm:.1f} mm)",
+        ]
         if res.infield_mc_unc_pct is not None and np.isfinite(res.infield_mc_unc_pct):
-            cond_bits.append(f"MC ±{res.infield_mc_unc_pct:.1f}%")
-        if res.use_body_mask and res.body_structure_name:
-            cond_bits.append(f"Clip: {res.body_structure_name}")
-        if res.smooth_mm > 1e-6:
-            cond_bits.append(f"Smooth σ = {res.smooth_mm:.2f} mm")
-        cond_sfx = f"   ·   {' · '.join(cond_bits)}" if cond_bits else ""
-        details = (
-            f"Mean γ: {mean_str}   ·   Max γ: {max_str}   ·   "
-            f"Evaluated Points: {res.evaluated_points:,}   ·   "
-            f"Coronal Slice {res.slice_index + 1} "
-            f"({res.slice_axis_name} = {res.slice_coord_mm:.2f} mm)   ·   "
-            f"{res.dose_pct:.1f}% / {res.dta_mm:.2f} mm ({norm_tag}, ≥{res.cutoff_pct:.0f}% cutoff)"
-            f"{cond_sfx}"
-        )
+            parts.append(f"MC ±{res.infield_mc_unc_pct:.1f}%")
         if res.status_note:
-            details += f"   ·   {res.status_note}"
-        self.kpi_details_lbl.setText(details)
+            parts.append(res.status_note)
+        self.kpi_details_lbl.setText("   ·   ".join(parts))
 
     # ── 2x2 Plotting & Live Crosshair Redraw ────────────────────────────────
 
@@ -2115,12 +2106,7 @@ class GammaWindow(QDialog):
             aspect="equal",
             interpolation="nearest",
         )
-        pr_txt = f"{res.pass_rate:.1f}% pass" if np.isfinite(res.pass_rate) else "N/A"
-        ax_gamma.set_title(
-            f"2D Gamma Map ({pr_txt})",
-            fontsize=11.5,
-            pad=6,
-        )
+        ax_gamma.set_title("2D Gamma Map", fontsize=11.5, pad=6)
 
         ch_color = "#111827" if publication else "#f8fafc"
         is_x_prof = self.profile_axis_combo.currentText() == PROFILE_X
@@ -2459,7 +2445,7 @@ class GammaWindow(QDialog):
             pr_txt = f"{res.pass_rate:.1f}%" if np.isfinite(res.pass_rate) else "N/A"
             norm_tag = "Local" if res.is_local else "Global"
             fig.suptitle(
-                f"2D Film Gamma Analysis  ·  Pass Rate (γ ≤ 1): {pr_txt}  ·  "
+                f"2D Film Gamma Analysis  ·  Pass Rate: {pr_txt}  ·  "
                 f"{res.dose_pct:.1f}% / {res.dta_mm:.2f} mm ({norm_tag}){mc_tag}  ·  "
                 f"Coronal Slice {res.slice_index + 1} ({res.slice_axis_name} = {res.slice_coord_mm:.2f} mm)",
                 fontsize=12.0,

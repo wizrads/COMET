@@ -451,6 +451,7 @@ class NormalizationMixin:
         self.ref_target_pct = float(self.ref_target_spin.value())
         self.prescription_dose = float(self.prescription_dose_spin.value())
 
+        self._ref_coverage = None
         if getattr(self, "_dose_raw", None) is None:
             self.ref_dose_scale_factor = 1.0
             self.ref_point_anchor_value = None
@@ -525,6 +526,7 @@ class NormalizationMixin:
             anchor_value, n_voxels, coverage = self._compute_dvh_stat(
                 self.ref_structure_name, self.ref_dvh_stat
             )
+            self._ref_coverage = float(coverage) if coverage is not None else None
             if anchor_value is None:
                 return self._normalize_failed(
                     interactive,
@@ -598,8 +600,8 @@ class NormalizationMixin:
         if hasattr(self, "_refresh_rcf_gamma_window"):
             self._refresh_rcf_gamma_window()
         self.app.statusBar().showMessage(
-            f"Dose normalized: {summary} — ×{new_scale:.3f} so anchor = "
-            f"{target_dose:.2f} Gy."
+            f"Normalized: anchor = {target_dose:.2f} Gy (×{new_scale:.3f})",
+            4000,
         )
         if interactive:
             QMessageBox.information(
@@ -614,6 +616,15 @@ class NormalizationMixin:
                 "(does not replace independent Gy/history beam calibration).",
             )
 
+    def _format_anchor_unc_line(self):
+        unc_line = compute_anchor_uncertainty_line(self)
+        if not unc_line:
+            return None
+        if unc_line.startswith("MC uncertainty: "):
+            tail = unc_line[len("MC uncertainty: "):]
+            return f"ROI {tail}" if self.ref_anchor_mode in ("click", "centroid") else tail
+        return unc_line
+
     def _refresh_ref_point_label(self, summary="", zero=False):
         if hasattr(self, "_refresh_isodose_label"):
             self._refresh_isodose_label()
@@ -624,34 +635,31 @@ class NormalizationMixin:
         head = {"click": "Click", "centroid": "Centroid", "dvh_stat": "DVH"}[
             self.ref_anchor_mode
         ]
-        unc_line = compute_anchor_uncertainty_line(self)
+        unc_line = self._format_anchor_unc_line()
         if self.ref_point_anchor_value is None:
             txt = f"{head}: not set"
             if unc_line:
                 txt += f"\n{unc_line}"
             self.ref_point_lbl.setText(txt)
             return
-        target_dose = self.prescription_dose * (self.ref_target_pct / 100.0)
-        coord = ""
-        if self.ref_point_world is not None and self.ref_anchor_mode != "dvh_stat":
+
+        if self.ref_anchor_mode == "dvh_stat":
+            struct_lbl = self.ref_structure_name or "(none)"
+            lines = [f"{self.ref_dvh_stat} ({struct_lbl}): Raw {self.ref_point_anchor_value:.6g} Gy"]
+            cov = getattr(self, "_ref_coverage", None)
+            if cov is not None and cov < utils.DOSE_COVERAGE_WARN_THRESHOLD:
+                lines.append(f"Coverage: {100.0 * cov:.1f}%")
+        elif self.ref_point_world is not None:
             wx, wy, wz = self.ref_point_world
-            coord = f"[{wx:.1f}, {wy:.1f}, {wz:.1f}] mm\n"
-        if zero:
-            self.ref_point_lbl.setText(f"{coord}{summary}\nValue: 0 Gy (cannot normalize)")
+            lines = [f"[{wx:.1f}, {wy:.1f}, {wz:.1f}] mm · Raw {self.ref_point_anchor_value:.6g} Gy"]
         else:
-            eff_scale = (
-                float(self.dose_scale_spin.value())
-                if hasattr(self, "dose_scale_spin") else 1.0
-            )
-            txt = (
-                f"{coord}{summary}\n"
-                f"Raw {self.ref_point_anchor_value:.6g} Gy, scaled to "
-                f"{target_dose:.2f} Gy "
-                f"({self.ref_target_pct:.1f}% × Rx, ×{eff_scale:.3f})"
-            )
-            if unc_line:
-                txt += f"\n{unc_line}"
-            self.ref_point_lbl.setText(txt)
+            lines = [f"Raw {self.ref_point_anchor_value:.6g} Gy"]
+
+        if zero:
+            lines[0] += " (cannot normalize)"
+        elif unc_line:
+            lines.append(unc_line)
+        self.ref_point_lbl.setText("\n".join(lines))
 
     def _on_prescription_dose_changed(self, value):
         self.prescription_dose = float(value)

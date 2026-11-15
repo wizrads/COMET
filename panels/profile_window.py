@@ -82,7 +82,7 @@ class ProfileWindow(QDialog):
         self._mode_combo = QComboBox()
         self._mode_combo.addItems([MODE_DOSE, MODE_DOSE_RATE])
         self._mode_combo.setCurrentIndex(1 if init_rate else 0)
-        self._mode_combo.setToolTip("Switch vertical axis between Dose (Gy) and UHDR Dose Rate (Gy/s).")
+        self._mode_combo.setToolTip("Switch vertical axis between Dose (Gy) and Dose Rate (Gy/s).")
         can_switch_mode = profile.get("dose") is not None and (has_deliv or init_rate)
         self._mode_combo.setVisible(can_switch_mode)
         self._mode_combo.setEnabled(can_switch_mode)
@@ -387,7 +387,7 @@ class ProfileWindow(QDialog):
                     mean_sig, mean_pct = summary
                     short_u = "Gy/s" if self._is_rate_mode() else "Gy"
                     bits.append(
-                        f"In-field (±1σ): ±{format_dose_stat(mean_sig)} {short_u} / {mean_pct:.1f}%"
+                        f"In-field ±1σ: ±{format_dose_stat(mean_sig)} {short_u} ({mean_pct:.1f}%)"
                     )
         if hu is not None:
             h = np.asarray(hu, dtype=float)

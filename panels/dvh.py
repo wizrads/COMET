@@ -548,13 +548,13 @@ class DVHPanel(BasePanel):
             if fig.axes:
                 leg = fig.axes[0].get_legend()
                 if leg is not None:
+                    thresh_lbl = f"{self._uhdr_spin.value():g} Gy/s"
                     for txt in leg.get_texts():
                         lbl = txt.get_text()
                         is_match = active and (lbl == target or lbl.startswith(f"{target}  ("))
+                        is_ref = lbl == thresh_lbl or lbl.startswith(("UHDR", "Rx ("))
                         txt.set_alpha(
-                            1.0
-                            if (not active or is_match or lbl.startswith(("UHDR", "Rx (")))
-                            else 0.55
+                            1.0 if (not active or is_match or is_ref) else 0.55
                         )
             canvas.draw_idle()
 
@@ -658,15 +658,15 @@ class DVHPanel(BasePanel):
         self._dvh_cache_key = cache_key
         if self._highlighted_struct and self._highlighted_struct not in new_dvhs:
             self._highlighted_struct = None
-        scale_txt = format_dose_stat(eff_scale) if eff_scale < 0.01 else f"{eff_scale:.3f}"
-        msg = f"{len(new_dvhs)} structure(s) · scale ×{scale_txt}"
+        n_ok = len(new_dvhs)
+        msg = f"{n_ok} structure{'s' if n_ok != 1 else ''}"
         unc_raw = getattr(ct, "_dose_unc_raw", None)
         if unc_raw is not None and unc_raw.shape == ct._dose_raw.shape:
             unc_sum = infield_uncertainty_summary(ct._dose_raw * eff_scale, unc_raw * eff_scale)
             if unc_sum is not None:
-                msg += f" · MC ±{unc_sum[1]:.1f}% (1σ)"
+                msg += f" · MC ±{unc_sum[1]:.1f}%"
             else:
-                msg += " · MC 1σ"
+                msg += " · MC ±1σ"
         if skipped:
             msg += f" · skipped: {', '.join(skipped[:3])}"
             if len(skipped) > 3:
@@ -1142,10 +1142,7 @@ class DVHPanel(BasePanel):
             t_txt = f"{T_total * 1e3:.2f} ms"
         else:
             t_txt = f"{T_total:.3f} s"
-        msg = (
-            f"UHDR ≥ {uhdr:g} Gy/s · PRF {prf:g} Hz · τ {pulse_s * 1e6:.2f} µs · "
-            f"{n_pulses} pulse{'s' if n_pulses != 1 else ''} (T = {t_txt})"
-        )
+        msg = f"T = {t_txt}"
         if skipped:
             msg += f" · skipped: {', '.join(skipped[:3])}"
         self._drvh_status_lbl.setText(msg)
@@ -1251,7 +1248,7 @@ class DVHPanel(BasePanel):
             lw = 3.0 if active_hl == name else (1.75 if active_hl else 2.1)
             alpha = 1.0 if (not active_hl or active_hl == name) else 0.40
             zord = 4 if active_hl == name else (2 if active_hl else 3)
-            label = f"{name}  ({d['v_uhdr_pct']:.0f}% ≥ UHDR)"
+            label = name
             y_lo = None
             y_hi = None
             if show_unc and "volume_pct_lo" in d and "volume_pct_hi" in d:
@@ -1313,6 +1310,7 @@ class DVHPanel(BasePanel):
             ax.set_yticks([0, 20, 40, 60, 80, 100])
             self._home_limits["drvh"] = (x_lim, y_lim)
 
+            thresh_lbl = f"{uhdr:g} Gy/s"
             if x_top >= uhdr:
                 ax.axvline(
                     uhdr,
@@ -1320,7 +1318,7 @@ class DVHPanel(BasePanel):
                     linestyle=(0, (4, 3)),
                     linewidth=1.25,
                     zorder=1,
-                    label=f"UHDR ({uhdr:g} Gy/s)",
+                    label=thresh_lbl,
                 )
                 if x_top > uhdr:
                     ax.axvspan(
@@ -1330,24 +1328,6 @@ class DVHPanel(BasePanel):
                         color=UHDR_GREEN,
                         lw=0,
                         zorder=0,
-                    )
-                    curve_ys_at_uhdr = [
-                        float(np.interp(uhdr, c_item["x_disp"], c_item["y"]))
-                        for c_item in self._drvh_plot_data
-                        if len(c_item["x_disp"]) > 0 and uhdr <= float(c_item["x_disp"][-1])
-                    ]
-                    top_busy = any(yv > 88.0 for yv in curve_ys_at_uhdr)
-                    ax.text(
-                        uhdr,
-                        0.915 if top_busy else 0.965,
-                        f" FLASH ≥ {uhdr:g} Gy/s ",
-                        transform=ax.get_xaxis_transform(),
-                        color=UHDR_GREEN,
-                        fontsize=10.0,
-                        fontweight="normal",
-                        ha="left" if uhdr < 0.55 * x_top else "right",
-                        va="top",
-                        zorder=2,
                     )
 
             leg = ax.legend(
@@ -1361,7 +1341,7 @@ class DVHPanel(BasePanel):
                 txt.set_color(c["text"])
                 txt.set_fontweight("normal")
                 lbl = txt.get_text()
-                if active_hl and not (lbl.startswith(f"{active_hl}  (") or lbl.startswith("UHDR")):
+                if active_hl and lbl not in (active_hl, thresh_lbl):
                     txt.set_alpha(0.55)
         else:
             self._home_limits["drvh"] = None

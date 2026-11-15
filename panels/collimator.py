@@ -667,7 +667,7 @@ class BEVPreview(QWidget):
                 kx += tw + item_gap
 
         # ── 5. Top-left minimal clinical summary pill ────────────────────
-        max_left_w = max(140.0, view_rect.width() * 0.43)
+        max_left_w = max(180.0, view_rect.width() * 0.60)
         if self._points:
             pts_arr = np.asarray(self._points, dtype=np.float64)
             px0, py0 = pts_arr.min(axis=0)
@@ -680,11 +680,10 @@ class BEVPreview(QWidget):
             lines = []
             if self._roi_name:
                 lines.append(f"Target: {self._roi_name}")
-            lines.append(
-                f"Field {fw:.1f} × {fh:.1f} mm · {area_mm2:.1f} mm² ({area_cm2:.2f} cm²) · {n_uniq} pts"
-            )
+            summary = f"{fw:.1f} × {fh:.1f} mm · {area_cm2:.2f} cm² · {n_uniq} pts"
             if self._meta:
-                lines.append(self._meta)
+                summary = f"{summary} · {self._meta}"
+            lines.append(summary)
             top_left_txt = "\n".join(lines)
         else:
             top_left_txt = self._meta
@@ -712,9 +711,7 @@ class BEVPreview(QWidget):
             hx, hy = self._hover_mm
             bl_txt = f"CAX (X, Y): ({_fmt_signed_mm(hx)}, {_fmt_signed_mm(hy)}) mm"
         elif abs(self._zoom - 1.0) > 0.02 or abs(self._pan_mm[0]) > 1e-3 or abs(self._pan_mm[1]) > 1e-3:
-            bl_txt = f"Zoom {self._zoom:.1f}× · Double-click to reset"
-        elif self._points:
-            bl_txt = "CAX (0, 0) mm · Scroll to zoom"
+            bl_txt = f"Zoom {self._zoom:.1f}×"
 
         if bl_txt:
             bl_box = QRectF(
@@ -1215,6 +1212,7 @@ class CollimatorPanel(BasePanel):
         self.summary_label = QLabel("")
         self.summary_label.setWordWrap(True)
         self.summary_label.setObjectName("mutedLabel")
+        self.summary_label.setVisible(False)
         sb.addWidget(self.summary_label)
         sb.addStretch()
 
@@ -1366,7 +1364,7 @@ class CollimatorPanel(BasePanel):
         self._ptv_display = display
 
         if display is not None:
-            self.ptv_label.setText(f"Target (PTV): {self.bev_contours[display]['roi_name']}")
+            self.ptv_label.setText(self.bev_contours[display]["roi_name"])
             self._on_extract_bev(silent=silent)
         else:
             self.bev_points = []
@@ -1374,6 +1372,7 @@ class CollimatorPanel(BasePanel):
             self.btn_to_mc.setEnabled(False)
             self.preview.clear()
             self.summary_label.setText("")
+            self.summary_label.setVisible(False)
             if not self.bev_contours:
                 self.ptv_label.setText(
                     "No structures loaded. Load a Structure Set or segmentation in the CT tab."
@@ -1451,6 +1450,7 @@ class CollimatorPanel(BasePanel):
                 QMessageBox.warning(self, "No CT Loaded", str(exc))
             else:
                 self.summary_label.setText(str(exc))
+                self.summary_label.setVisible(True)
             return
 
         payload = self.bev_contours[display]
@@ -1462,18 +1462,17 @@ class CollimatorPanel(BasePanel):
                 display, payload["vtk_mask"], proj_axis_ijk
             )
             pts_3d = [pt for lp in loops_3d for pt in lp]
-            origin_text = f"{len(pts_3d)} contour pts"
         else:
             planes = payload.get("planes")
             pts_3d = max(planes, key=len) if planes else payload.get("points_3d", [])
             loops_3d = [pts_3d] if pts_3d else []
-            origin_text = f"{len(pts_3d)} source pts"
 
         if not pts_3d:
             if not silent:
                 QMessageBox.warning(self, "No Contour Data", "Selected Target (PTV) has no usable contour points.")
             else:
                 self.summary_label.setText("Selected Target (PTV) contains no contour points.")
+                self.summary_label.setVisible(True)
             return
 
         proj_mat = np.column_stack((r_img, u_img))
@@ -1520,6 +1519,7 @@ class CollimatorPanel(BasePanel):
                 self.summary_label.setText(
                     "Fewer than 3 vertices remain — reduce simplification tolerance."
                 )
+                self.summary_label.setVisible(True)
             return
 
         processed = _ensure_closed(processed)
@@ -1530,13 +1530,7 @@ class CollimatorPanel(BasePanel):
             r_img, u_img, proj_axis_ijk, roi_cx, roi_cy
         )
         dx, dy = self.last_dicom_shift_mm
-        parts = [f"Margin {margin:.2f} mm"]
-        if method != "None":
-            parts.append(f"{method} ({tol:.2f})")
-        if use_hull:
-            parts.append("Hull")
-        parts.append(f"CAX shift ({_fmt_signed_mm(dx, 1)}, {_fmt_signed_mm(dy, 1)}) mm")
-        meta = " · ".join(parts)
+        meta = f"CAX ({_fmt_signed_mm(dx, 1)}, {_fmt_signed_mm(dy, 1)}) mm"
 
         orient_labels = self._bev_orientation_labels(r_img, u_img)
         self.preview.set_bev(
@@ -1552,10 +1546,9 @@ class CollimatorPanel(BasePanel):
 
         n_uniq = _unique_vertex_count(processed)
         area_mm2 = _polygon_area_mm2(processed)
-        warn_txt = ("\n" + "\n".join(f"Note: {w}" for w in warnings)) if warnings else ""
-        self.summary_label.setText(
-            f"Aperture: {n_uniq} vertices · {area_mm2:.1f} mm² · {origin_text}{warn_txt}"
-        )
+        warn_txt = "\n".join(f"Note: {w}" for w in warnings) if warnings else ""
+        self.summary_label.setText(warn_txt)
+        self.summary_label.setVisible(bool(warn_txt))
         self.btn_export.setEnabled(True)
         self.btn_to_mc.setEnabled(True)
         self.app.statusBar().showMessage(

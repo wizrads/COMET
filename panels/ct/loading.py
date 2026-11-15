@@ -413,7 +413,7 @@ class LoadingMixin:
 
         QTimer.singleShot(0, self._refit_after_load)
         self.open_section("view")
-        self.app.statusBar().showMessage(f"CT loaded: {path}")
+        self.app.statusBar().showMessage(f"CT loaded: {path}", 4000)
 
     def _refit_after_load(self):
         if not self.image:
@@ -434,7 +434,7 @@ class LoadingMixin:
         )
         if path:
             utils.save_nifti(self.image, self.F, self.G, self.N, path)
-            self.app.statusBar().showMessage(f"Exported CT (NIfTI): {path}")
+            self.app.statusBar().showMessage(f"Exported CT (NIfTI): {path}", 4000)
 
     def _on_save_dicom(self):
         if getattr(self, "busy", False) or not self.image:
@@ -449,7 +449,7 @@ class LoadingMixin:
                 self.image, self.F, self.G, self.N, path, self.reader,
                 dicom_series_path=self.dicom_series_path,
             )
-            self.app.statusBar().showMessage(f"Exported CT (DICOM): {path}")
+            self.app.statusBar().showMessage(f"Exported CT (DICOM): {path}", 4000)
             QMessageBox.information(
                 self,
                 "Export Complete",
@@ -534,6 +534,7 @@ class LoadingMixin:
         self.ref_point_world = None
         self.ref_point_voxel = None
         self.ref_point_anchor_value = None
+        self._ref_coverage = None
         self.ref_structure_name = None
         self.ref_dose_scale_factor = 1.0
         if self.ref_point_actor is not None:
@@ -637,7 +638,8 @@ class LoadingMixin:
         self.app.home_panel.refresh_status()
         note = f" (skipped {', '.join(skipped)})" if skipped else ""
         self.app.statusBar().showMessage(
-            f"Structure Set loaded: {len(new_structures)} structure(s){note} — {path}"
+            f"Structure Set loaded: {len(new_structures)} structure(s){note} — {path}",
+            4000,
         )
 
     def _rtstruct_roi_colors(self, rtstruct_path):
@@ -723,7 +725,8 @@ class LoadingMixin:
             f" using {os.path.basename(label_sidecar)}" if label_metadata else ""
         )
         self.app.statusBar().showMessage(
-            f"Segmentation loaded: {len(new_structures)} structure(s){metadata_note} — {path}"
+            f"Segmentation loaded: {len(new_structures)} structure(s){metadata_note} — {path}",
+            4000,
         )
 
     def _on_load_rtdose(self):
@@ -805,8 +808,6 @@ class LoadingMixin:
             self._refresh_rcf_gamma_window()
         if n_dvhs:
             dvh_msg = f"  ·  {n_dvhs} DVH(s) ready"
-        elif not self.structures:
-            dvh_msg = "  ·  load structures for DVH"
         else:
             dvh_msg = ""
 
@@ -819,5 +820,6 @@ class LoadingMixin:
                 unc_msg = "  ·  MC 1σ loaded"
 
         self.app.statusBar().showMessage(
-            f"RT Dose loaded: max {format_dose_stat(self._max_dose, 3)} Gy{unc_msg}{dvh_msg} — {path}"
+            f"RT Dose loaded: max {format_dose_stat(self._max_dose, 3)} Gy{unc_msg}{dvh_msg} — {path}",
+            4000,
         )

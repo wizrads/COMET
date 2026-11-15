@@ -302,7 +302,7 @@ def test_normalization_numpy_scalars_radius_and_cleanup(tiny_ct_window):
     ct.prescription_dose_spin.setValue(10.0)
     ct.ref_target_spin.setValue(100.0)
     ct._update_ref_point_dose(interactive=False)
-    assert "r=0.25 mm" in ct.ref_point_lbl.text()
+    assert "Raw 2.5e-07 Gy" in ct.ref_point_lbl.text()
     assert ct._max_dose == pytest.approx(10.0, rel=1e-5)
 
     # _clear_rt_overlays removes both 3D sphere and all 2D MPR rings + dose legends

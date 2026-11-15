@@ -196,7 +196,8 @@ class ContouringMixin:
         name = self._contour_active
         if not name or name not in self.contour_volumes:
             self.app.statusBar().showMessage(
-                "Create or select a structure first (Contouring, New…)"
+                "Create or select a structure first",
+                4000,
             )
             return False
         view_name = next(
@@ -334,7 +335,8 @@ class ContouringMixin:
         if not changed:
             _render_panel(self)
             self.app.statusBar().showMessage(
-                "Stroke too small — nothing changed on this slice."
+                "Stroke too small — nothing changed on this slice.",
+                4000,
             )
             return
 
@@ -348,7 +350,8 @@ class ContouringMixin:
         self._refresh_contour_status()
         self.app.statusBar().showMessage(
             f"{'Erased' if erase else 'Added'} {changed} voxels on "
-            f"{contouring.AXIS_NAMES[axis]} slice {index} of '{name}'"
+            f"{contouring.AXIS_NAMES[axis]} slice {index} of '{name}'",
+            4000,
         )
 
     # ------------------------------------------------------------------
@@ -423,7 +426,8 @@ class ContouringMixin:
             self.contour_struct_combo.setCurrentIndex(idx)
         self.contour_draw_btn.setChecked(True)
         self.app.statusBar().showMessage(
-            f"'{name}' created — drag in any MPR view to trace it."
+            f"Structure '{name}' created",
+            4000,
         )
 
     def _contour_register_structure(self, name, vol, color):
@@ -552,7 +556,8 @@ class ContouringMixin:
         self._btn_contour_undo.setEnabled(bool(self._contour_undo))
         self._refresh_contour_status()
         self.app.statusBar().showMessage(
-            f"Undid last stroke on {contouring.AXIS_NAMES[axis]} slice {index}"
+            f"Undid last stroke on {contouring.AXIS_NAMES[axis]} slice {index}",
+            4000,
         )
 
     def _on_contour_clear_slice(self):
@@ -577,7 +582,8 @@ class ContouringMixin:
         self._contour_push_volume(name, sel=sel)
         self._refresh_contour_status()
         self.app.statusBar().showMessage(
-            f"Cleared {contouring.AXIS_NAMES[axis]} slice {index} of '{name}'"
+            f"Cleared {contouring.AXIS_NAMES[axis]} slice {index} of '{name}'",
+            4000,
         )
 
     def _on_contour_interpolate(self):
@@ -608,7 +614,8 @@ class ContouringMixin:
         QApplication.setOverrideCursor(Qt.WaitCursor)
         self.app.statusBar().showMessage(
             f"Interpolating '{name}' across {keys[-1] - keys[0]} "
-            f"{contouring.AXIS_NAMES[axis]} slices…"
+            f"{contouring.AXIS_NAMES[axis]} slices…",
+            4000,
         )
         try:
             filled, skipped = contouring.interpolate_missing(
@@ -637,7 +644,7 @@ class ContouringMixin:
                 f"\n\n{skipped} gap(s) exceeded the "
                 f"{self.contour_gap_spin.value()}-slice limit and were left empty."
             )
-        self.app.statusBar().showMessage(msg.replace("\n\n", " "))
+        self.app.statusBar().showMessage(msg.replace("\n\n", " "), 4000)
         QMessageBox.information(self, "Interpolation Complete", msg)
 
     # ------------------------------------------------------------------
@@ -675,7 +682,7 @@ class ContouringMixin:
         except Exception as exc:
             QMessageBox.critical(self, "Export Failed", f"Could not write:\n{exc}")
             return
-        self.app.statusBar().showMessage(f"Exported mask '{name}' to {path}")
+        self.app.statusBar().showMessage(f"Exported mask '{name}' to {path}", 4000)
         QMessageBox.information(
             self, "Export Complete",
             f"'{name}' saved as a binary mask:\n{path}\n\n"
@@ -734,7 +741,8 @@ class ContouringMixin:
             QApplication.restoreOverrideCursor()
 
         self.app.statusBar().showMessage(
-            f"Exported {len(targets)} structure(s) to {path}"
+            f"Exported {len(targets)} structure(s) to {path}",
+            4000,
         )
         QMessageBox.information(
             self, "Export Complete",
