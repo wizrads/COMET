@@ -1,0 +1,154 @@
+# === Phase Space TOPAS template ===
+# Rendered at run time by FLASH TPS MonteCarloPanel without modifying this file.
+# The two PLACEHOLDER lines below are substituted with a PhaseSpace source
+# block and a histories count respectively. Do not delete them.
+#
+# Downstream geometry matches beam_model_aperture.txt for phase space files
+# scored at SlotOne (Z = 57.4 cm, beam traveling in +Z).
+
+# --- Physics & runtime ---
+sv:Ph/Default/Modules = 1 "g4em-standard_opt3"
+b:Ge/QuitIfOverlapDetected = "True"
+i:Ts/NumberOfThreads = 0
+i:Ts/ShowHistoryCountAtInterval = 25
+b:Ts/ShowHistoryCountLessFrequentlyAsSimulationProgresses = "True"
+b:Ph/ListProcesses = "False"
+
+# --- World ---
+s:Ge/World/Material  = "Air"
+d:Ge/World/HLX       = 0.5 m
+d:Ge/World/HLY       = 0.5 m
+d:Ge/World/HLZ       = 2.0 m
+b:Ge/World/Invisible = "True"
+
+# --- Beam source (rendered at run time) ---
+# PHASESPACE_FILE_PLACEHOLDER
+# HISTORIES_PLACEHOLDER
+
+# --- Collimator & frame materials ---
+sv:Ma/Cerrobend/Components = 4 "Bismuth" "Lead" "Tin" "Cadmium"
+uv:Ma/Cerrobend/Fractions  = 4 0.50 0.267 0.133 0.10
+d:Ma/Cerrobend/Density     = 9.4 g/cm3
+
+sv:Ma/PLA/Components = 3 "Hydrogen" "Carbon" "Oxygen"
+uv:Ma/PLA/Fractions  = 3 0.05595 0.50001 0.44404
+d:Ma/PLA/Density     = 1.24 g/cm3
+
+# --- Toroid assembly at SlotOne (Z = 57.4 cm) ---
+d:Ge/SlotOne = 57.4 cm
+s:Ge/ToroidFrame/Type         = "TsCylinder"
+s:Ge/ToroidFrame/Parent       = "World"
+s:Ge/ToroidFrame/Material     = "PLA"
+d:Ge/ToroidFrame/RMin         = Ge/Toroid/RMin cm
+d:Ge/ToroidFrame/RMax         = Ge/Toroid/RMax cm
+d:Ge/ToroidFrame/SPhi         = 0 deg
+d:Ge/ToroidFrame/DPhi         = 360 deg
+d:Ge/ToroidFrame/HL           = 0.25 cm
+d:Ge/ToroidFrame/TransX       = 0. cm
+d:Ge/ToroidFrame/TransY       = 0. cm
+d:Ge/ToroidFrame/TransZ       = Ge/SlotOne + Ge/ToroidFrame/HL cm
+d:Ge/ToroidFrame/RotX         = 0. deg
+d:Ge/ToroidFrame/RotY         = 0. deg
+d:Ge/ToroidFrame/RotZ         = 0. deg
+s:Ge/ToroidFrame/Color        = "aqua"
+s:Ge/ToroidFrame/DrawingStyle = "Solid"
+
+s:Ge/Toroid/Type         = "TsCylinder"
+s:Ge/Toroid/Parent       = "World"
+s:Ge/Toroid/Material     = "G4_Cu"
+d:Ge/Toroid/RMin         = 2.89 cm
+d:Ge/Toroid/RMax         = 4.41 cm
+d:Ge/Toroid/SPhi         = 0 deg
+d:Ge/Toroid/DPhi         = 360 deg
+d:Ge/Toroid/HL           = 1.45 cm
+d:Ge/Toroid/TransX       = 0. cm
+d:Ge/Toroid/TransY       = 0. cm
+d:Ge/ToroidParam         = Ge/ToroidFrame/TransZ + Ge/ToroidFrame/HL cm
+dc:Ge/Toroid/TransZ      = Ge/ToroidParam + Ge/Toroid/HL cm
+d:Ge/Toroid/RotX         = 0. deg
+d:Ge/Toroid/RotY         = 0. deg
+d:Ge/Toroid/RotZ         = 0. deg
+sc:Ge/Toroid/Color       = "olive"
+s:Ge/Toroid/DrawingStyle = "Solid"
+
+# --- Multi-layer collimator apertures (overwritten when a .ap file is loaded) ---
+d:Ge/ApertureAirGap = 0.5 cm
+
+s:Ge/Aperture1/Type          = "TsAperture"
+s:Ge/Aperture1/Parent        = "World"
+s:Ge/Aperture1/Material      = "PLA"
+d:Ge/Aperture1/RMax          = 6 cm
+d:Ge/Aperture1/HL            = 0.355 cm
+d:Ge/Aperture1/TransX        = 0.0 cm
+d:Ge/Aperture1/TransY        = 0.0 cm
+d:Ge/Aperture1/TransZ        = 61.355 cm
+d:Ge/Aperture1/RotX          = 0.0 deg
+d:Ge/Aperture1/RotY          = 0.0 deg
+d:Ge/Aperture1/RotZ          = 0.0 deg
+s:Ge/Aperture1/InputFile     = "../apertures_templates/whole_abdomen.ap"
+s:Ge/Aperture1/FileFormat    = "XYCoordinates"
+b:Ge/Aperture1/PrintPoints   = "True"
+sc:Ge/Aperture1/DrawingStyle = "WireFrame"
+
+s:Ge/Aperture2/Type          = "TsAperture"
+s:Ge/Aperture2/Parent        = "World"
+s:Ge/Aperture2/Material      = "Cerrobend"
+d:Ge/Aperture2/RMax          = 6 cm
+d:Ge/Aperture2/HL            = 0.7 cm
+d:Ge/Aperture2/TransX        = 0.0 cm
+d:Ge/Aperture2/TransY        = 0.0 cm
+d:Ge/Aperture2/TransZ        = 62.41 cm
+d:Ge/Aperture2/RotX          = 0.0 deg
+d:Ge/Aperture2/RotY          = 0.0 deg
+d:Ge/Aperture2/RotZ          = 0.0 deg
+s:Ge/Aperture2/InputFile     = "../apertures_templates/whole_abdomen.ap"
+s:Ge/Aperture2/FileFormat    = "XYCoordinates"
+b:Ge/Aperture2/PrintPoints   = "True"
+sc:Ge/Aperture2/DrawingStyle = "WireFrame"
+
+s:Ge/Aperture3/Type          = "TsAperture"
+s:Ge/Aperture3/Parent        = "World"
+s:Ge/Aperture3/Material      = "Cerrobend"
+d:Ge/Aperture3/RMax          = 6 cm
+d:Ge/Aperture3/HL            = 0.100 cm
+d:Ge/Aperture3/TransX        = 0.0 cm
+d:Ge/Aperture3/TransY        = 0.0 cm
+d:Ge/Aperture3/TransZ        = 63.21 cm
+d:Ge/Aperture3/RotX          = 0.0 deg
+d:Ge/Aperture3/RotY          = 0.0 deg
+d:Ge/Aperture3/RotZ          = 0.0 deg
+s:Ge/Aperture3/InputFile     = "../apertures_templates/whole_abdomen.ap"
+s:Ge/Aperture3/FileFormat    = "XYCoordinates"
+b:Ge/Aperture3/PrintPoints   = "True"
+sc:Ge/Aperture3/DrawingStyle = "WireFrame"
+
+# --- Patient (DICOM volume; DicomDirectory is overwritten by FLASH TPS at run time) ---
+d:Ge/PhantomAirgap = 1.5 cm
+d:Ge/c             = Ge/Aperture3/TransZ + Ge/Aperture3/HL cm
+d:Ge/PhantomSSD    = Ge/c + Ge/PhantomAirgap cm
+d:Ge/PatientHL     = 2.371875 cm
+
+s:Ge/Patient/Type                = "TsDicomPatient"
+s:Ge/Patient/Parent              = "World"
+s:Ge/Patient/Material            = "G4_WATER"
+s:Ge/Patient/DicomDirectory      = "../MousePhantomCT"
+d:Ge/Patient/TransX              = 0 cm
+d:Ge/Patient/TransY              = 0 cm
+dc:Ge/Patient/TransZ             = Ge/PhantomSSD + Ge/PatientHL cm
+d:Ge/Patient/RotX                = 90. deg
+d:Ge/Patient/RotY                = 0. deg
+d:Ge/Patient/RotZ                = 180. deg
+iv:Ge/Patient/ShowSpecificSlicesZ = 1 111
+
+# --- Dose scorer on the CT grid ---
+s:Sc/DoseOnCTGrid/Quantity                  = "DoseToMedium"
+s:Sc/DoseOnCTGrid/Component                 = "Patient"
+b:Sc/DoseOnCTGrid/OutputToConsole           = "False"
+s:Sc/DoseOnCTGrid/OutputType                = "DICOM"
+s:Sc/DoseOnCTGrid/OutputFile                = "dose_phsp"
+s:Sc/DoseOnCTGrid/IfOutputFileAlreadyExists = "Overwrite"
+b:Sc/DoseOnCTGrid/OutputAfterRun            = "True"
+b:Sc/DoseOnCTGrid/DICOMOutput32BitsPerPixel = "True"
+
+# --- HU-to-material lookup table (Schneider) ---
+includeFile = ../HUtoMaterialSchneider.txt

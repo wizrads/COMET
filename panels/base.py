@@ -1,51 +1,36 @@
-"""Shared base class and UI helpers for app panels.
+"""Shared base class and UI helpers for application panels."""
 
-Every panel:
-- Subclasses ``BasePanel`` (a ``QWidget``).
-- Receives the main window as ``self.app`` so it can read shared state
-  (``app.recents``, ``app.ct_panel``, ``app.statusBar()``, ``app.navigate_to(i)``).
-- Implements ``_build()`` to construct its UI.
-
-The helper methods (``_collapsible_section``, ``_separator``, ``_make_slider``,
-``_labeled_slider``) give every panel a consistent look without forcing a
-specific layout.
-"""
-
-from PySide6.QtCore import QSettings, Qt, QTimer
+from PySide6.QtCore import QCoreApplication, QEvent, QSettings, Qt, QTimer
 from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMainWindow,
+    QScrollArea,
     QSizePolicy,
     QSlider,
     QSpinBox,
     QSplitter,
+    QTabWidget,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
-# ---------------------------------------------------------------------------
-# Shared sidebar width — every panel's options pane is the same width
-# ---------------------------------------------------------------------------
-#
-# Panels build their content/sidebar split through
-# :meth:`BasePanel._make_sidebar_splitter`, which registers the splitter here.
-# Dragging any handle writes the new width into ``_sidebar_state`` and pushes
-# it to every other registered splitter, so the sidebar stays the same width
-# on all tabs. The value persists across sessions via QSettings.
+import icons
+from panels.workspace import WorkspaceAPI
 
 SIDEBAR_MIN_WIDTH = 200
 SIDEBAR_MAX_WIDTH = 900
 SIDEBAR_DEFAULT_WIDTH = 300
-_CONTENT_MIN_WIDTH = 180          # never let a drag swallow the main view
+_CONTENT_MIN_WIDTH = 180
 
 _SETTINGS_ORG = "FLASH TPS"
 _SETTINGS_APP = "FLASH TPS"
 
 _sidebar_state = {"width": None}
-_sidebar_splitters = []           # list of (QSplitter, sidebar_index)
+_sidebar_splitters = []
 
 
 def _clamp_sidebar(width):
@@ -70,7 +55,7 @@ def _apply_sidebar_width(splitter, index, width):
     """Resize one registered splitter so its sidebar is ``width`` px wide."""
     try:
         sizes = splitter.sizes()
-    except RuntimeError:          # underlying C++ object already deleted
+    except RuntimeError:
         return
     if len(sizes) != 2:
         return
@@ -97,6 +82,85 @@ def set_sidebar_width(width, source=None):
         _apply_sidebar_width(splitter, index, width)
 
 
+def stabilize_sidebar_scroll(scroll: QScrollArea) -> QScrollArea:
+    """Keep a sidebar ``QScrollArea`` viewport width constant across toggles.
+
+    Reserves the thin vertical scrollbar gutter at all times so expanding a
+    collapsible section never shrinks sibling headers by the scrollbar width,
+    while marking ``empty="true"`` on the scrollbar when there is no overflow
+    so ``theme._qss`` keeps the idle handle transparent.
+    """
+    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
+    vsb = scroll.verticalScrollBar()
+
+    def _sync_empty(lo, hi, bar=vsb):
+        empty = hi <= lo
+        if bar.property("empty") != empty:
+            bar.setProperty("empty", empty)
+            style = bar.style()
+            if style is not None:
+                style.unpolish(bar)
+                style.polish(bar)
+            bar.update()
+
+    _sync_empty(vsb.minimum(), vsb.maximum())
+    vsb.rangeChanged.connect(_sync_empty)
+    return scroll
+
+
+def _find_collapsible_root(widget: QWidget) -> QWidget | None:
+    """Return the enclosing sidebar ``QScrollArea`` or local container widget."""
+    top = None
+    cur = widget.parentWidget()
+    while cur is not None:
+        if isinstance(cur, QScrollArea):
+            return cur
+        if isinstance(cur, (QSplitter, QTabWidget, QMainWindow)):
+            break
+        top = cur
+        if cur.isWindow():
+            break
+        cur = cur.parentWidget()
+    return top
+
+
+def _settle_collapsible_layouts(leaves: list[QWidget], root: QWidget) -> None:
+    """Synchronously settle collapsible ``leaves`` and ancestors up to ``root``."""
+    top_down = []
+    seen = set()
+    for leaf in leaves:
+        chain = []
+        cur = leaf
+        while cur is not None:
+            chain.append(cur)
+            if cur is root:
+                break
+            cur = cur.parentWidget()
+        for w in reversed(chain):
+            if w not in seen:
+                seen.add(w)
+                top_down.append(w)
+    bottom_up = list(reversed(top_down))
+
+    scroll_widget = root.widget() if isinstance(root, QScrollArea) else None
+    for _ in range(2):
+        for w in bottom_up:
+            lay = w.layout()
+            if lay is not None:
+                lay.invalidate()
+            w.updateGeometry()
+        if scroll_widget is not None:
+            QCoreApplication.sendEvent(scroll_widget, QEvent(QEvent.LayoutRequest))
+        QCoreApplication.sendEvent(root, QEvent(QEvent.LayoutRequest))
+        for w in top_down:
+            lay = w.layout()
+            if lay is not None:
+                lay.activate()
+    for w in bottom_up:
+        QCoreApplication.removePostedEvents(w, int(QEvent.LayoutRequest))
+
+
 def register_sidebar_splitter(splitter, sidebar_index):
     """Join ``splitter`` to the app-wide sidebar-width group."""
     _sidebar_splitters.append((splitter, sidebar_index))
@@ -111,19 +175,10 @@ def register_sidebar_splitter(splitter, sidebar_index):
 
 
 class NoScrollDoubleSpinBox(QDoubleSpinBox):
-    """QDoubleSpinBox that only responds to wheel events when it has focus.
+    """QDoubleSpinBox that only responds to wheel events when focused."""
 
-    The default focus policy for QDoubleSpinBox is Qt.WheelFocus, which means
-    a wheel event grants focus to the widget *before* wheelEvent fires — so
-    hasFocus() is always True by the time we check it.  Setting StrongFocus
-    prevents the wheel from granting focus, making the check reliable.
-
-    Result: scrolling the sidebar scrolls normally; only after clicking into a
-    spinbox does scrolling change its value.
-    """
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
+    def __init__(self, parent=None, **kwargs):
+        super().__init__(parent, **kwargs)
         self.setFocusPolicy(Qt.StrongFocus)
 
     def wheelEvent(self, event):
@@ -134,10 +189,10 @@ class NoScrollDoubleSpinBox(QDoubleSpinBox):
 
 
 class NoScrollSpinBox(QSpinBox):
-    """QSpinBox equivalent of NoScrollDoubleSpinBox."""
+    """QSpinBox that only responds to wheel events when focused."""
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
+    def __init__(self, parent=None, **kwargs):
+        super().__init__(parent, **kwargs)
         self.setFocusPolicy(Qt.StrongFocus)
 
     def wheelEvent(self, event):
@@ -148,34 +203,53 @@ class NoScrollSpinBox(QSpinBox):
 
 
 class BasePanel(QWidget):
-    """Base class for panels. Override ``_build()`` to construct UI."""
+    """Base class for core and extension panels.
 
-    title = "Panel"
+    Subclasses set ``key``, ``title``, ``icon_name``, and ``auto_mount``, build
+    their widgets in ``_build()``, and read study data via ``self.workspace``.
+    """
+
+    key: str = ""
+    title: str = "Panel"
+    icon_name: str = "sliders"
+    auto_mount: bool = True
 
     def __init__(self, app):
-        super().__init__()
+        super().__init__(app if isinstance(app, QWidget) else None)
         self.app = app
+        self.workspace = WorkspaceAPI(app)
         self._build()
 
     def _build(self):
-        """Subclasses override this to build their UI."""
         raise NotImplementedError
 
-    # ── Shared content / sidebar split ───────────────────────────────────
+    def on_study_changed(self) -> None:
+        """Called when the loaded CT, structures, target PTV, or dose updates."""
+
+    def is_ready(self) -> tuple[bool, str] | None:
+        """Return ``(ok, tooltip)`` for the tab readiness checkmark, or ``None``."""
+        return None
+
+    def save_state(self) -> dict:
+        """Return a YAML-safe dictionary of panel settings for Save Study."""
+        return {}
+
+    def load_state(self, state: dict) -> None:
+        """Restore panel settings previously returned by ``save_state()``."""
 
     def _make_sidebar_splitter(self, content, sidebar, sidebar_side="right"):
-        """Return a draggable :class:`QSplitter` holding ``content`` + ``sidebar``.
-
-        The handle is draggable in every panel and all panels share one
-        sidebar width — dragging here resizes the options pane on every other
-        tab too (see the module-level sidebar-width group).
-        """
+        """Return a draggable horizontal splitter with synchronized sidebar width."""
         sidebar.setMinimumWidth(SIDEBAR_MIN_WIDTH)
         sidebar.setMaximumWidth(SIDEBAR_MAX_WIDTH)
+        if isinstance(sidebar, QScrollArea):
+            stabilize_sidebar_scroll(sidebar)
+        else:
+            for sc in sidebar.findChildren(QScrollArea):
+                stabilize_sidebar_scroll(sc)
 
         splitter = QSplitter(Qt.Horizontal)
         splitter.setObjectName("panelSplitter")
-        splitter.setHandleWidth(6)
+        splitter.setHandleWidth(5)
         splitter.setChildrenCollapsible(False)
 
         if sidebar_side == "left":
@@ -196,67 +270,88 @@ class BasePanel(QWidget):
         return splitter
 
     def showEvent(self, event):
-        """Re-apply the shared sidebar width — a hidden tab has no usable
-        geometry, so its splitter can only be sized once it is shown."""
         super().showEvent(event)
         splitter = getattr(self, "_sidebar_splitter", None)
         if splitter is not None:
             index = getattr(self, "_sidebar_index", 1)
             QTimer.singleShot(
                 0,
-                lambda s=splitter, i=index: _apply_sidebar_width(
-                    s, i, sidebar_width()
-                ),
+                lambda s=splitter, i=index: _apply_sidebar_width(s, i, sidebar_width()),
             )
 
-    # ── Common UI helpers ────────────────────────────────────────────────
-
     @staticmethod
-    def _collapsible_section(title, parent_layout, expanded=False):
-        """Add a uniform card-style collapsible section to parent_layout.
-
-        Header (QToolButton, objectName ``sectionHeader``) and body
-        (QWidget, objectName ``sectionBody``) are styled by the global
-        theme stylesheet so every section looks identical.
-
-        Returns ``(body_widget, body_layout)`` so the caller can populate it.
-        """
+    def _collapsible_section(title, parent_layout, expanded=False, group=None):
+        """Add a themed collapsible section (optional accordion ``group`` list)."""
         wrap = QWidget()
+        wrap.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
         wrap_layout = QVBoxLayout(wrap)
         wrap_layout.setContentsMargins(0, 0, 0, 0)
         wrap_layout.setSpacing(0)
+        wrap_layout.setAlignment(Qt.AlignTop)
 
         btn = QToolButton()
         btn.setObjectName("sectionHeader")
-        btn.setText(f"{'▼' if expanded else '▶'}  {title}")
+        btn.setProperty("_section_title", title)
+        btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        btn.setText(f"{'▾' if expanded else '▸'}  {title}")
+        icons.apply_section_header_icon(btn)
         btn.setCheckable(True)
         btn.setChecked(expanded)
+        btn.setCursor(Qt.PointingHandCursor)
         btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         wrap_layout.addWidget(btn)
 
         body = QWidget()
         body.setObjectName("sectionBody")
-        body._section_btn = btn   # lets callers expand/collapse programmatically
+        body.setAttribute(Qt.WA_StyledBackground, True)
+        body.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        body._section_btn = btn
+        btn._section_body = body
         body.setVisible(expanded)
         body_layout = QVBoxLayout(body)
-        body_layout.setContentsMargins(10, 8, 10, 10)
-        body_layout.setSpacing(6)
+        body_layout.setContentsMargins(6, 4, 6, 6)
+        body_layout.setSpacing(4)
+        body_layout.setAlignment(Qt.AlignTop)
         wrap_layout.addWidget(body)
 
         parent_layout.addWidget(wrap)
 
         def _toggle(checked):
-            body.setVisible(checked)
-            btn.setText(f"{'▼' if checked else '▶'}  {title}")
+            root = _find_collapsible_root(wrap)
+            settle = (
+                root is not None
+                and root.isVisible()
+                and not getattr(root, "_in_collapsible_toggle", False)
+            )
+            leaves = [body]
+            if settle:
+                root._in_collapsible_toggle = True
+            try:
+                if checked and group is not None:
+                    for other in group:
+                        if other is not btn and other.isChecked():
+                            other_body = getattr(other, "_section_body", None)
+                            leaves.append(other_body or other.parentWidget())
+                            other.setChecked(False)
+                body.setVisible(checked)
+                btn.setText(f"{'▾' if checked else '▸'}  {title}")
+                if settle:
+                    _settle_collapsible_layouts(leaves, root)
+            finally:
+                if settle:
+                    root._in_collapsible_toggle = False
 
+        if group is not None:
+            group.append(btn)
         btn.toggled.connect(_toggle)
         return body, body_layout
 
     @staticmethod
     def _separator():
         line = QFrame()
+        line.setObjectName("separator")
         line.setFrameShape(QFrame.HLine)
-        line.setFrameShadow(QFrame.Sunken)
+        line.setFrameShadow(QFrame.Plain)
         return line
 
     @staticmethod
@@ -264,7 +359,6 @@ class BasePanel(QWidget):
         s = QSlider(Qt.Horizontal)
         s.setRange(lo, hi)
         s.setValue(val)
-        s.setAutoFillBackground(True)
         return s
 
     @staticmethod

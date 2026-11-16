@@ -11,12 +11,9 @@ class AIPanel(BasePanel):
 
     def _build(self):
         layout = QVBoxLayout(self)
-        label = QLabel("AI Panel — coming soon")
+        label = QLabel("AI tools — coming soon")
+        label.setObjectName("appSubtitle")
         label.setAlignment(Qt.AlignCenter)
-        f = label.font()
-        f.setPointSize(18)
-        label.setFont(f)
-        label.setStyleSheet("color: gray;")
         layout.addStretch()
         layout.addWidget(label)
         layout.addStretch()

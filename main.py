@@ -2,7 +2,8 @@
 
 Usage:
     python main.py [path]
-    python main.py [path] --vtk    # pure-VTK fallback (legacy script)
+    python main.py [path] --examples   # mount bundled example extension panels
+    python main.py [path] --vtk        # pure-VTK fallback (legacy script)
 """
 
 import os
@@ -10,26 +11,38 @@ import sys
 
 os.environ["QT_API"] = "pyside6"
 
-# Force QOpenGLWidget base — QWidget has no GL context on macOS.
-import vtkmodules.qt
+import vtkmodules.qt  # noqa: E402
 
 vtkmodules.qt.QVTKRWIBase = "QOpenGLWidget"
 
-from PySide6.QtCore import QTimer, qInstallMessageHandler
-from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QTimer, qInstallMessageHandler  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from main_window import (
+import icons  # noqa: E402
+from main_window import (  # noqa: E402
     MainWindow,
     activate_macos_app,
     install_qt_message_filter,
     qt_message_filter,
 )
+from theme import apply_theme  # noqa: E402
+
+
+def parse_cli_args(argv: list[str] | None = None) -> tuple[list[str], bool, bool]:
+    """Extract ``--vtk`` and ``--examples`` flags and return ``(qt_argv, use_vtk, enable_examples)``."""
+    args = list(sys.argv if argv is None else argv)
+    use_vtk = "--vtk" in args
+    if use_vtk:
+        args = [a for a in args if a != "--vtk"]
+    enable_examples = "--examples" in args
+    if enable_examples:
+        args = [a for a in args if a != "--examples"]
+    return args, use_vtk, enable_examples
 
 
 def main():
-    if "--vtk" in sys.argv:
-        sys.argv.remove("--vtk")
+    sys.argv, use_vtk, enable_examples = parse_cli_args(sys.argv)
+    if use_vtk:
         if len(sys.argv) < 2:
             print("Usage: python main.py <path> --vtk")
             sys.exit(1)
@@ -42,18 +55,15 @@ def main():
 
     app = QApplication(sys.argv)
     app.setApplicationName("FLASH TPS")
-
-    from theme import apply_theme
     apply_theme(app)
-
-    _icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.png")
-    app.setWindowIcon(QIcon(_icon_path))
+    app.setWindowIcon(icons.get_app_icon())
 
     if sys.platform == "darwin":
         activate_macos_app()
 
-    window = MainWindow()
-    window.show()
+    window = MainWindow(enable_examples=enable_examples)
+    window.fit_to_screen()
+    window.showFullScreen()
     window.raise_()
     window.activateWindow()
     window.ct_panel.vtk_widget.Initialize()

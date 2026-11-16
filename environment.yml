@@ -23,3 +23,7 @@ dependencies:
   - pip
   - pip:
       - -r requirements.txt
+      - pymedphys>=0.38
+      - nibabel>=5.0
+      - onnxruntime>=1.17
+      - psutil>=5.9

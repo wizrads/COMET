@@ -64,7 +64,7 @@ class RecentFilesManager:
 
 def make_lut(lo, hi):
     lut = vtk.vtkLookupTable()
-    lut.SetRange(lo, hi)
+    lut.SetRange(float(lo), float(hi))
     lut.SetValueRange(0.0, 1.0)
     lut.SetSaturationRange(0.0, 0.0)
     lut.SetRampToLinear()
@@ -76,85 +76,190 @@ def dot(a, b):
     return sum(x * y for x, y in zip(a, b))
 
 
-def make_ruler_axis(color=(0.5, 1.0, 0.5)):
+def make_ruler_axis(color=(0.72, 0.76, 0.82)):
+    rgb = tuple(float(c) for c in color)
     axis = vtk.vtkAxisActor2D()
     axis.GetPoint1Coordinate().SetCoordinateSystemToWorld()
     axis.GetPoint2Coordinate().SetCoordinateSystemToWorld()
-    axis.GetProperty().SetColor(*color)
-    axis.GetLabelTextProperty().SetColor(*color)
-    axis.GetTitleTextProperty().SetColor(*color)
+    axis.GetProperty().SetColor(*rgb)
+    axis.GetProperty().SetLineWidth(1.0)
+    for prop in (axis.GetLabelTextProperty(), axis.GetTitleTextProperty()):
+        prop.SetColor(*rgb)
+        prop.SetFontFamilyToArial()
+        prop.BoldOff()
+        prop.ItalicOff()
+        prop.ShadowOff()
     axis.SetTitle("mm")
     axis.SetLabelFormat("%.0f")
     axis.RulerModeOff()
-    axis.SetTickLength(5)
-    axis.SetFontFactor(0.6)
+    axis.SetTickLength(4)
+    axis.SetFontFactor(0.65)
     axis.AdjustLabelsOff()
     return axis
+
 
 # ---------------------------------------------------------------------------
 # Volume load (SimpleITK-backed) — canonical LPS for DICOM, NIfTI, masks
 # ---------------------------------------------------------------------------
 
-def _sitk_to_vtk_image(sitk_img):
-    """Convert a SimpleITK image (assumed LPS-canonical) to vtkImageData.
 
-    sitk arrays are (z, y, x) C-contiguous, which matches vtkImageData's
-    scalar indexing (i + j*nx + k*nx*ny), so a plain ravel is the right
-    pixel buffer.
+def arrays_to_vtk_image(arr, spacing, origin):
+    """Wrap a (Z, Y, X) numpy array as vtkImageData.
+
+    SimpleITK arrays are (Z, Y, X) C-contiguous, matching vtkImageData scalar
+    indexing (i + j*nx + k*nx*ny), so a contiguous ravel maps directly.
     """
-    import SimpleITK as sitk
     from vtk.util import numpy_support
 
-    arr = sitk.GetArrayFromImage(sitk_img)
+    contig = np.ascontiguousarray(arr)
     vtk_img = vtk.vtkImageData()
-    vtk_img.SetDimensions(arr.shape[2], arr.shape[1], arr.shape[0])
-    vtk_img.SetSpacing(*sitk_img.GetSpacing())
-    vtk_img.SetOrigin(*sitk_img.GetOrigin())
-    flat = np.ascontiguousarray(arr).ravel()
+    vtk_img.SetDimensions(int(contig.shape[2]), int(contig.shape[1]), int(contig.shape[0]))
+    vtk_img.SetSpacing(float(spacing[0]), float(spacing[1]), float(spacing[2]))
+    vtk_img.SetOrigin(float(origin[0]), float(origin[1]), float(origin[2]))
     vtk_arr = numpy_support.numpy_to_vtk(
-        flat,
+        contig.ravel(),
         deep=True,
-        array_type=numpy_support.get_vtk_array_type(arr.dtype),
+        array_type=numpy_support.get_vtk_array_type(contig.dtype),
     )
     vtk_img.GetPointData().SetScalars(vtk_arr)
     return vtk_img
 
 
-def _sitk_lps_fgn(sitk_img):
-    """Extract (F, G, N) LPS direction columns from a sitk image already in LPS."""
+arrays_to_vtk = arrays_to_vtk_image
+
+
+def _sitk_arrays(sitk_img):
+    """Extract (arr, spacing, origin, F, G, N) from an LPS SimpleITK image (no VTK)."""
+    import SimpleITK as sitk
+
     d = sitk_img.GetDirection()
-    return [d[0], d[3], d[6]], [d[1], d[4], d[7]], [d[2], d[5], d[8]]
+    return (
+        sitk.GetArrayFromImage(sitk_img),
+        tuple(float(s) for s in sitk_img.GetSpacing()),
+        tuple(float(o) for o in sitk_img.GetOrigin()),
+        [float(d[0]), float(d[3]), float(d[6])],
+        [float(d[1]), float(d[4]), float(d[7])],
+        [float(d[2]), float(d[5]), float(d[8])],
+    )
 
 
-def read_dicom_to_vtk(path):
-    """Read a DICOM series, return (vtkImageData, F, G, N) in canonical LPS.
+def read_dicom_arrays(path):
+    """Read a DICOM series in canonical LPS as (arr, spacing, origin, F, G, N).
 
-    Uses SimpleITK's ImageSeriesReader (sorts by IPP-along-normal per the
-    SITK docs) and reorients to LPS, so F, G, N are columns of the LPS
-    direction matrix and voxel(0,0,0) sits at GetOrigin() in patient
-    coordinates. Pixel values are in HU (rescale already applied by sitk).
+    Pure SimpleITK + NumPy (zero VTK calls) so it runs safely on worker threads.
     """
     import SimpleITK as sitk
 
     files = list(sitk.ImageSeriesReader.GetGDCMSeriesFileNames(str(path)))
     if not files:
         raise FileNotFoundError(f"No DICOM series found in {path}")
-    img = sitk.DICOMOrient(sitk.ReadImage(files), "LPS")
-    return _sitk_to_vtk_image(img), *_sitk_lps_fgn(img)
+    return _sitk_arrays(sitk.DICOMOrient(sitk.ReadImage(files), "LPS"))
 
 
-def read_nifti_to_vtk(path):
-    """Read a NIfTI file, return (vtkImageData, F, G, N) in canonical LPS.
+def repair_nifti_unit_sform_if_needed(nii_or_path):
+    """Detect and repair broken unit sform=eye(4) headers when qform/pixdim carries mm spacing.
 
-    Symmetric with read_dicom_to_vtk so segmentation masks and CT/dose
-    NIfTIs sit in the same LPS frame as the DICOM-loaded CT.
-    vtkNIFTIImageReader leaves origin at (0,0,0) and skips reorientation;
-    sitk handles both correctly.
+    Accepts a nibabel image or a NIfTI file path and returns
+    ``(repaired_affine_ras_4x4, was_repaired)``. When a nibabel image object is
+    passed and repaired, its in-memory sform is updated as well.
+    """
+    import nibabel as nib
+
+    is_obj = not isinstance(nii_or_path, (str, os.PathLike))
+    img = nii_or_path if is_obj else nib.load(str(nii_or_path))
+    affine = np.array(img.affine, dtype=np.float64)
+    zooms = tuple(float(z) for z in img.header.get_zooms()[:3])
+    if hasattr(img, "get_sform") and hasattr(img, "get_qform"):
+        sform, scode = img.get_sform(coded=True)
+        qform, qcode = img.get_qform(coded=True)
+        off_diag = sform[:3, :3] - np.diag(np.diag(sform[:3, :3]))
+        if (
+            int(scode) > 0
+            and np.allclose(np.abs(np.diag(sform)[:3]), 1.0, atol=1e-3)
+            and np.allclose(off_diag, 0.0, atol=1e-3)
+            and not np.allclose(zooms, 1.0, atol=1e-3)
+        ):
+            if int(qcode) > 0 and not np.allclose(np.linalg.norm(qform[:3, :3], axis=0), 1.0, atol=1e-3):
+                repaired = np.array(qform, dtype=np.float64)
+            else:
+                repaired = np.diag([zooms[0], zooms[1], zooms[2], 1.0])
+                repaired[:3, 3] = sform[:3, 3]
+            if is_obj and hasattr(img, "set_sform"):
+                img.set_sform(repaired, code=int(scode))
+            return repaired, True
+    return affine, False
+
+
+def nifti_ras_affine_to_lps_geometry(affine_ras, dims_xyz=None, qfac=1.0):
+    """Convert a 4x4 NIfTI RAS affine to LPS ``(spacing, origin, F, G, N)``.
+
+    When ``qfac < 0`` and ``dims_xyz`` is supplied, adjusts the slice axis and
+    origin to match ``vtkNIFTIImageReader``'s Z-reversed buffer.
+    """
+    A = np.array(affine_ras, dtype=np.float64)
+    if float(qfac) < 0.0 and dims_xyz is not None and int(dims_xyz[2]) > 0:
+        A[:3, 3] = A[:3, 3] + (int(dims_xyz[2]) - 1) * A[:3, 2]
+        A[:3, 2] = -A[:3, 2]
+
+    col0 = [-float(A[0, 0]), -float(A[1, 0]), float(A[2, 0])]
+    col1 = [-float(A[0, 1]), -float(A[1, 1]), float(A[2, 1])]
+    col2 = [-float(A[0, 2]), -float(A[1, 2]), float(A[2, 2])]
+    spacing = (
+        float(math.sqrt(sum(v * v for v in col0))),
+        float(math.sqrt(sum(v * v for v in col1))),
+        float(math.sqrt(sum(v * v for v in col2))),
+    )
+    F = normalize(col0)
+    G = normalize(col1)
+    N = normalize(col2)
+    origin = (-float(A[0, 3]), -float(A[1, 3]), float(A[2, 3]))
+    return spacing, origin, F, G, N
+
+
+def lps_to_nifti_ras_affine(F, G, N, spacing_xyz, origin_xyz):
+    """Build a 4x4 NIfTI RAS affine from LPS direction cosines, spacing, and origin."""
+    sx, sy, sz = float(spacing_xyz[0]), float(spacing_xyz[1]), float(spacing_xyz[2])
+    ox, oy, oz = float(origin_xyz[0]), float(origin_xyz[1]), float(origin_xyz[2])
+    aff = np.eye(4, dtype=np.float64)
+    aff[0, 0], aff[1, 0], aff[2, 0] = -float(F[0]) * sx, -float(F[1]) * sx, float(F[2]) * sx
+    aff[0, 1], aff[1, 1], aff[2, 1] = -float(G[0]) * sy, -float(G[1]) * sy, float(G[2]) * sy
+    aff[0, 2], aff[1, 2], aff[2, 2] = -float(N[0]) * sz, -float(N[1]) * sz, float(N[2]) * sz
+    aff[0, 3], aff[1, 3], aff[2, 3] = -ox, -oy, oz
+    return aff
+
+
+def read_nifti_arrays(path):
+    """Read a NIfTI file in canonical LPS as (arr, spacing, origin, F, G, N).
+
+    Pure SimpleITK + NumPy (zero VTK calls), matching read_dicom_arrays.
+    Repairs broken unit sform headers when qform/pixdim stores physical mm spacing.
     """
     import SimpleITK as sitk
 
-    img = sitk.DICOMOrient(sitk.ReadImage(str(path)), "LPS")
-    return _sitk_to_vtk_image(img), *_sitk_lps_fgn(img)
+    sitk_img = sitk.ReadImage(str(path))
+    repaired_affine, was_repaired = repair_nifti_unit_sform_if_needed(str(path))
+    if was_repaired:
+        spacing, origin, F, G, N = nifti_ras_affine_to_lps_geometry(repaired_affine)
+        sitk_img.SetSpacing(spacing)
+        sitk_img.SetOrigin(origin)
+        sitk_img.SetDirection((
+            float(F[0]), float(G[0]), float(N[0]),
+            float(F[1]), float(G[1]), float(N[1]),
+            float(F[2]), float(G[2]), float(N[2]),
+        ))
+    return _sitk_arrays(sitk.DICOMOrient(sitk_img, "LPS"))
+
+
+def read_dicom_to_vtk(path):
+    """Read a DICOM series in canonical LPS as (vtkImageData, F, G, N)."""
+    arr, spacing, origin, F, G, N = read_dicom_arrays(path)
+    return arrays_to_vtk_image(arr, spacing, origin), F, G, N
+
+
+def read_nifti_to_vtk(path):
+    """Read a NIfTI file in canonical LPS as (vtkImageData, F, G, N)."""
+    arr, spacing, origin, F, G, N = read_nifti_arrays(path)
+    return arrays_to_vtk_image(arr, spacing, origin), F, G, N
 
 
 # ---------------------------------------------------------------------------
@@ -215,7 +320,7 @@ def edge_labels(dc_tuple, F, G, N):
 
     dc_tuple:  reslice direction cosines in image space
                (right_x,y,z, up_x,y,z, normal_x,y,z)
-    Image axes map to patient LPS via: image-X→F, image-Y→G, image-Z→N.
+    Image axes map to patient LPS via: image-X to F, image-Y to G, image-Z to N.
     Returns dict {'L', 'R', 'T', 'B'} — left/right/top/bottom of the display.
     """
     r_img = dc_tuple[0:3]
@@ -303,40 +408,48 @@ def get_mpr_params(view_name, F, G, N, image):
         "n_img": n_img.tolist(),
     }
 
+_RULER_STEPS = (0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0)
+
+
+def _axis_ticks(lo, hi):
+    span = max(float(hi - lo), 1e-6)
+    half = span / 2.0
+
+    def _score(s):
+        q = span / s
+        band_dist = 0.0 if 4.0 <= q <= 8.0 else min(abs(q - 4.0), abs(q - 8.0))
+        return (band_dist, abs(q - 6.0))
+
+    step = min(_RULER_STEPS, key=_score)
+    first = math.ceil(-half / step) * step
+    last = math.floor(half / step) * step
+    if last <= first:
+        first, last, n_labels = -half, half, 2
+    else:
+        n_labels = max(2, int(round((last - first) / step)) + 1)
+    return (lo + hi) / 2.0, first, last, n_labels, step
+
+
 def update_rulers(bottom_axis, left_axis, bounds):
-    xMin, xMax, yMin, yMax, zMin, zMax = bounds
+    xMin, xMax, yMin, yMax, zMin, _zMax = bounds
     offset = max(xMax - xMin, yMax - yMin) * 0.05
 
-    # Bottom axis (X-axis)
-    half_w = (xMax - xMin) / 2.0
-    cx = (xMin + xMax) / 2.0
-    first_val_x = math.ceil(-half_w / 10.0) * 10
-    last_val_x = math.floor(half_w / 10.0) * 10
-    num_labels_x = int(round((last_val_x - first_val_x) / 10.0)) + 1
-    if num_labels_x < 2:
-        num_labels_x = 2
+    cx, first_x, last_x, n_x, step_x = _axis_ticks(xMin, xMax)
+    bottom_axis.GetPoint1Coordinate().SetValue(float(cx + first_x), float(yMin - offset), float(zMin))
+    bottom_axis.GetPoint2Coordinate().SetValue(float(cx + last_x), float(yMin - offset), float(zMin))
+    bottom_axis.SetRange(float(first_x), float(last_x))
+    bottom_axis.SetNumberOfLabels(int(n_x))
+    bottom_axis.SetLabelFormat("%.1f" if step_x < 1.0 else "%.0f")
 
-    bottom_axis.GetPoint1Coordinate().SetValue(cx + first_val_x, yMin - offset, zMin)
-    bottom_axis.GetPoint2Coordinate().SetValue(cx + last_val_x, yMin - offset, zMin)
-    bottom_axis.SetRange(first_val_x, last_val_x)
-    bottom_axis.SetNumberOfLabels(num_labels_x)
-
-    # Left axis (Y-axis)
-    half_h = (yMax - yMin) / 2.0
-    cy = (yMin + yMax) / 2.0
-    first_val_y = math.ceil(-half_h / 10.0) * 10
-    last_val_y = math.floor(half_h / 10.0) * 10
-    num_labels_y = int(round((last_val_y - first_val_y) / 10.0)) + 1
-    if num_labels_y < 2:
-        num_labels_y = 2
-
-    left_axis.GetPoint1Coordinate().SetValue(xMin - offset, cy + last_val_y, zMin)
-    left_axis.GetPoint2Coordinate().SetValue(xMin - offset, cy + first_val_y, zMin)
-    left_axis.SetRange(last_val_y, first_val_y)
-    left_axis.SetNumberOfLabels(num_labels_y)
+    cy, first_y, last_y, n_y, step_y = _axis_ticks(yMin, yMax)
+    left_axis.GetPoint1Coordinate().SetValue(float(xMin - offset), float(cy + last_y), float(zMin))
+    left_axis.GetPoint2Coordinate().SetValue(float(xMin - offset), float(cy + first_y), float(zMin))
+    left_axis.SetRange(float(last_y), float(first_y))
+    left_axis.SetNumberOfLabels(int(n_y))
+    left_axis.SetLabelFormat("%.1f" if step_y < 1.0 else "%.0f")
 
 def _vtk_to_sitk(image, F, G, N):
-    """vtkImageData → SimpleITK image (LPS-internal) with given direction cosines."""
+    """vtkImageData to SimpleITK image (LPS-internal) with given direction cosines."""
     import SimpleITK as sitk
 
     dims = image.GetDimensions()
@@ -360,7 +473,7 @@ def _vtk_to_sitk(image, F, G, N):
 def save_nifti(image, F, G, N, output_path):
     """Save vtkImageData as NIfTI in canonical LPS orientation.
 
-    SimpleITK is LPS-internal and handles the LPS→RAS sform conversion
+    SimpleITK is LPS-internal and handles the LPS to RAS sform conversion
     automatically. We canonicalize to "LPS" (right-handed, +determinant)
     before writing so any reader — VTK, nibabel, ITK-SNAP, Slicer — reads
     back the same sform without qfac ambiguity.
@@ -369,7 +482,7 @@ def save_nifti(image, F, G, N, output_path):
 
     img = sitk.DICOMOrient(_vtk_to_sitk(image, F, G, N), "LPS")
     sitk.WriteImage(img, output_path)
-    print(f"Saved NIfTI → {output_path}")
+    print(f"Saved NIfTI to {output_path}")
 
 
 def save_dicom(image, F, G, N, output_dir, source_reader=None, dicom_series_path=None):
@@ -384,7 +497,7 @@ def save_dicom(image, F, G, N, output_dir, source_reader=None, dicom_series_path
         _save_dicom_with_metadata(image, F, G, N, dicom_series_path, output_dir)
     else:
         _save_dicom_from_vtk(image, F, G, N, output_dir)
-    print(f"Saved DICOM series → {output_dir}/")
+    print(f"Saved DICOM series to {output_dir}/")
 
 
 def _save_dicom_with_metadata(image, F, G, N, src_dir, output_dir):
@@ -592,15 +705,15 @@ def resample_mask_to_dose(mask_vtk, dose_origin, dose_spacing, dose_dims):
     """
     from vtk.util import numpy_support
 
+    nx, ny, nz = int(dose_dims[0]), int(dose_dims[1]), int(dose_dims[2])
     reslicer = vtk.vtkImageReslice()
     reslicer.SetInputData(mask_vtk)
-    reslicer.SetOutputOrigin(*dose_origin)
-    reslicer.SetOutputSpacing(*dose_spacing)
-    reslicer.SetOutputExtent(
-        0, dose_dims[0] - 1, 0, dose_dims[1] - 1, 0, dose_dims[2] - 1)
+    reslicer.SetOutputOrigin(float(dose_origin[0]), float(dose_origin[1]), float(dose_origin[2]))
+    reslicer.SetOutputSpacing(float(dose_spacing[0]), float(dose_spacing[1]), float(dose_spacing[2]))
+    reslicer.SetOutputExtent(0, nx - 1, 0, ny - 1, 0, nz - 1)
     reslicer.SetInterpolationModeToNearestNeighbor()
     reslicer.Update()
     arr = numpy_support.vtk_to_numpy(
         reslicer.GetOutput().GetPointData().GetScalars()
-    ).reshape(dose_dims[2], dose_dims[1], dose_dims[0]) > 0
+    ).reshape(nz, ny, nx) > 0
     return arr, dose_grid_coverage(mask_vtk, dose_origin, dose_spacing, dose_dims)

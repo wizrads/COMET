@@ -1,57 +1,55 @@
 """Geometry helpers for the CT viewer's interactive contouring section.
 
-Pure numpy — no Qt, no VTK — so the rasterisation and slice-interpolation
-maths can be exercised standalone (see the doctest-style checks in
-``tests/test_contouring.py``).
+Pure numpy (no Qt, no VTK) so rasterisation and slice-interpolation math
+can be exercised standalone.
 
 Conventions
 -----------
-Mask volumes are ``uint8`` arrays shaped ``(nz, ny, nx)``, matching what
-:meth:`CTViewerPanel._build_mask_vtk_image` expects.
+Mask volumes are ``uint8`` arrays shaped ``(nz, ny, nx)``, matching
+``CTViewerPanel._build_mask_vtk_image``.
 
-A *slice axis* is given in **voxel-axis** terms — ``0 = x`` (sagittal),
-``1 = y`` (coronal), ``2 = z`` (axial) — which is the same numbering the
-MPR views store in ``views[name]["axis"]``. Numpy's axis for the same plane
-is ``2 - axis``.
+A slice axis is given in voxel-axis terms: ``0 = x`` (sagittal),
+``1 = y`` (coronal), ``2 = z`` (axial), matching ``views[name]["axis"]``.
+Numpy's axis for the same plane is ``2 - axis``.
 
-Within a slice the two remaining voxel axes are ordered ascending: the
-*lower* one is the column, the *higher* one is the row. So an axial slice
-(axis 2) is ``(row=y, col=x)``, coronal (axis 1) is ``(row=z, col=x)``, and
-sagittal (axis 0) is ``(row=z, col=y)``. Polygons are passed as ``(col, row)``
-pairs in continuous voxel coordinates.
+Within a slice the two remaining voxel axes are ordered ascending: the lower
+one is the column, the higher one is the row. Polygons are passed as
+``(col, row)`` pairs in continuous voxel coordinates.
 """
 
 import numpy as np
 
-# slice axis (voxel terms) → (column voxel axis, row voxel axis)
+# slice axis (voxel terms) -> (column voxel axis, row voxel axis)
 PLANE_AXES = {0: (1, 2), 1: (0, 2), 2: (0, 1)}
 
 AXIS_NAMES = {0: "Sagittal", 1: "Coronal", 2: "Axial"}
 
 
 def numpy_axis(axis):
-    """Voxel axis (x=0, y=1, z=2) → numpy axis of a (nz, ny, nx) volume."""
-    return 2 - axis
+    """Voxel axis (x=0, y=1, z=2) -> numpy axis of a (nz, ny, nx) volume."""
+    return 2 - int(axis)
 
 
 def slice_selector(axis, index):
     """Index tuple selecting one slice of a (nz, ny, nx) volume (writable)."""
-    if axis == 2:                     # constant z → axial
-        return (int(index),)
-    if axis == 1:                     # constant y → coronal
-        return (slice(None), int(index))
-    return (slice(None), slice(None), int(index))   # constant x → sagittal
+    axis = int(axis)
+    idx = int(index)
+    if axis == 2:
+        return (idx,)
+    if axis == 1:
+        return (slice(None), idx)
+    return (slice(None), slice(None), idx)
 
 
 def slice_shape(vol_shape, axis):
     """(rows, cols) of a slice taken along ``axis`` from a (nz, ny, nx) volume."""
     nz, ny, nx = vol_shape
-    return {0: (nz, ny), 1: (nz, nx), 2: (ny, nx)}[axis]
+    return {0: (nz, ny), 1: (nz, nx), 2: (ny, nx)}[int(axis)]
 
 
 def n_slices(vol_shape, axis):
     nz, ny, nx = vol_shape
-    return {0: nx, 1: ny, 2: nz}[axis]
+    return {0: nx, 1: ny, 2: nz}[int(axis)]
 
 
 # ---------------------------------------------------------------------------
@@ -62,8 +60,8 @@ def _line_pixels(p0, p1):
     """Integer pixels along a segment (simple DDA), as (cols, rows)."""
     (c0, r0), (c1, r1) = p0, p1
     n = int(max(abs(c1 - c0), abs(r1 - r0))) + 1
-    cols = np.round(np.linspace(c0, c1, n)).astype(int)
-    rows = np.round(np.linspace(r0, r1, n)).astype(int)
+    cols = np.rint(np.linspace(c0, c1, n)).astype(np.intp)
+    rows = np.rint(np.linspace(r0, r1, n)).astype(np.intp)
     return cols, rows
 
 
@@ -71,16 +69,15 @@ def rasterize_polygon(shape, poly, closed=True):
     """Fill a polygon into a boolean array of ``shape`` = (rows, cols).
 
     ``poly`` is a sequence of ``(col, row)`` points in continuous voxel
-    coordinates. The polygon interior *and* its outline are set, so even a
-    stroke too thin to contain any pixel centre still marks something.
+    coordinates. Both the interior and outline are marked so thin strokes
+    still register.
     """
-    rows, cols = shape
+    rows, cols = int(shape[0]), int(shape[1])
     out = np.zeros((rows, cols), dtype=bool)
     pts = np.asarray(poly, dtype=float).reshape(-1, 2)
-    if len(pts) == 0:
+    if len(pts) == 0 or rows <= 0 or cols <= 0:
         return out
 
-    # --- interior via matplotlib's point-in-polygon test, bbox-limited ---
     if len(pts) >= 3:
         c_lo = max(int(np.floor(pts[:, 0].min())), 0)
         c_hi = min(int(np.ceil(pts[:, 0].max())) + 1, cols)
@@ -96,7 +93,6 @@ def rasterize_polygon(shape, poly, closed=True):
             inside = Path(pts).contains_points(probe).reshape(cc.shape)
             out[r_lo:r_hi, c_lo:c_hi] |= inside
 
-    # --- outline, so thin/degenerate strokes are never lost ---
     segs = list(zip(pts, pts[1:]))
     if closed and len(pts) > 2:
         segs.append((pts[-1], pts[0]))
@@ -105,7 +101,7 @@ def rasterize_polygon(shape, poly, closed=True):
         keep = (cs >= 0) & (cs < cols) & (rs >= 0) & (rs < rows)
         out[rs[keep], cs[keep]] = True
     if len(pts) == 1:
-        c, r = int(round(pts[0][0])), int(round(pts[0][1]))
+        c, r = int(round(pts[0, 0])), int(round(pts[0, 1]))
         if 0 <= c < cols and 0 <= r < rows:
             out[r, c] = True
     return out
@@ -113,19 +109,35 @@ def rasterize_polygon(shape, poly, closed=True):
 
 def paint_polygon(vol, axis, index, poly, erase=False, closed=True):
     """Burn a polygon into one slice of ``vol`` in place. Returns voxels changed."""
+    axis = int(axis)
     index = int(index)
     if not (0 <= index < n_slices(vol.shape, axis)):
         return 0
-    stamp = rasterize_polygon(slice_shape(vol.shape, axis), poly, closed=closed)
+    pts = np.asarray(poly, dtype=float).reshape(-1, 2)
+    if len(pts) == 0:
+        return 0
+
+    rows, cols = slice_shape(vol.shape, axis)
+    c0 = max(int(np.floor(pts[:, 0].min())) - 1, 0)
+    c1 = min(int(np.ceil(pts[:, 0].max())) + 2, cols)
+    r0 = max(int(np.floor(pts[:, 1].min())) - 1, 0)
+    r1 = min(int(np.ceil(pts[:, 1].max())) + 2, rows)
+    if c1 <= c0 or r1 <= r0:
+        return 0
+
+    shifted = pts - np.array([c0, r0], dtype=float)
+    stamp = rasterize_polygon((r1 - r0, c1 - c0), shifted, closed=closed)
     if not stamp.any():
         return 0
-    sel = slice_selector(axis, index)
-    before = vol[sel].copy()
+
+    sub = vol[slice_selector(axis, index)][r0:r1, c0:c1]
     if erase:
-        vol[sel] = np.where(stamp, 0, vol[sel])
+        changed = int(np.count_nonzero(sub[stamp]))
+        sub[stamp] = 0
     else:
-        vol[sel] = np.where(stamp, 1, vol[sel])
-    return int((vol[sel] != before).sum())
+        changed = int(np.count_nonzero(sub[stamp] != 1))
+        sub[stamp] = 1
+    return changed
 
 
 # ---------------------------------------------------------------------------
@@ -180,7 +192,7 @@ def _edt_sq_numpy(binary):
     """Exact squared EDT without scipy (distance to the nearest False pixel)."""
     big = 1e12
     f = np.where(binary, big, 0.0)
-    for _ in range(2):                       # rows, then columns
+    for _ in range(2):
         f = np.apply_along_axis(_dt_1d, 1, f)
         f = f.T
     return f
@@ -193,15 +205,15 @@ def edt_sq(binary):
         return np.zeros(binary.shape, dtype=float)
     try:
         return _edt_sq_scipy(binary)
-    except Exception:                        # scipy is an optional dependency
+    except Exception:
         return _edt_sq_numpy(binary)
 
 
 def signed_distance(mask):
     """Signed distance field: negative inside the mask, positive outside."""
     mask = np.asarray(mask, dtype=bool)
-    inside = np.sqrt(edt_sq(mask))           # distance from inside to boundary
-    outside = np.sqrt(edt_sq(~mask))         # distance from outside to boundary
+    inside = np.sqrt(edt_sq(mask))
+    outside = np.sqrt(edt_sq(~mask))
     return outside - inside
 
 
@@ -218,12 +230,7 @@ def _bbox_union(a, b, pad=2):
 
 
 def _blend_prepare(mask_a, mask_b):
-    """Pre-compute the two cropped signed-distance fields for a gap.
-
-    Returns ``(box, sdf_a, sdf_b)`` or ``None``. Hoisting this out of the
-    per-slice loop matters: the distance transform is by far the expensive
-    part, and it only depends on the two *key* slices.
-    """
+    """Pre-compute the two cropped signed-distance fields for a gap."""
     mask_a = np.asarray(mask_a, dtype=bool)
     mask_b = np.asarray(mask_b, dtype=bool)
     box = _bbox_union(mask_a, mask_b)
@@ -246,27 +253,20 @@ def _blend_at(shape, prepared, t):
 
 
 def interpolate_between(mask_a, mask_b, t):
-    """Shape-based blend of two binary slices at fraction ``t`` ∈ (0, 1).
-
-    Interpolating the signed distance fields (rather than the pixels) keeps a
-    single connected, smoothly-moving contour even when the two slices differ
-    a lot in size or position — this is the standard "morphological /
-    shape-based" interpolation used by treatment-planning systems.
-    """
+    """Shape-based blend of two binary slices at fraction ``t`` in (0, 1)."""
     mask_a = np.asarray(mask_a, dtype=bool)
     prepared = _blend_prepare(mask_a, mask_b)
     if prepared is None:
         return np.zeros(mask_a.shape, dtype=bool)
-    return _blend_at(mask_a.shape, prepared, t)
+    return _blend_at(mask_a.shape, prepared, float(t))
 
 
 def interpolate_missing(vol, axis, max_gap=None):
     """Fill un-contoured slices between contoured ones, in place.
 
-    Returns ``(n_slices_filled, gaps_skipped)``. Gaps wider than ``max_gap``
-    (when given) are left alone, which keeps an accidental stray contour at
-    the far end of the volume from generating a huge bogus structure.
+    Returns ``(n_slices_filled, gaps_skipped)``.
     """
+    axis = int(axis)
     keys = contoured_slices(vol, axis)
     if len(keys) < 2:
         return 0, 0
@@ -276,20 +276,20 @@ def interpolate_missing(vol, axis, max_gap=None):
         gap = k2 - k1
         if gap < 2:
             continue
-        if max_gap is not None and gap - 1 > max_gap:
+        if max_gap is not None and gap - 1 > int(max_gap):
             skipped += 1
             continue
-        m1 = vol[slice_selector(axis, k1)].astype(bool)
-        m2 = vol[slice_selector(axis, k2)].astype(bool)
-        prepared = _blend_prepare(m1, m2)      # distance transforms: once per gap
+        m1 = vol[slice_selector(axis, k1)] > 0
+        m2 = vol[slice_selector(axis, k2)] > 0
+        prepared = _blend_prepare(m1, m2)
         if prepared is None:
             continue
+        (r0, r1, c0, c1), sdf_a, sdf_b = prepared
         for k in range(k1 + 1, k2):
             t = (k - k1) / float(gap)
-            blend = _blend_at(m1.shape, prepared, t)
-            if not blend.any():
+            crop = ((1.0 - t) * sdf_a + t * sdf_b) <= 0.0
+            if not crop.any():
                 continue
-            sel = slice_selector(axis, k)
-            vol[sel] = np.where(blend, 1, vol[sel])
+            vol[slice_selector(axis, k)][r0:r1, c0:c1][crop] = 1
             filled += 1
     return filled, skipped
