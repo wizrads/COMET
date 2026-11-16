@@ -11,9 +11,11 @@ hygiene, and ``AutoSegmentationPanel`` -> ``CT`` / ``DVH`` / ``session`` flows.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sys
 import threading
+import time
 import warnings
 
 import numpy as np
@@ -460,5 +462,242 @@ def test_gui_panel_import_to_ct_dvh_export_session_and_zero_orphan_vtk_actors(tm
         if w2 is not None:
             w2.ct_panel.cleanup()
             w2.close()
+        w.ct_panel.cleanup()
+        w.close()
+
+
+def test_cpu_thread_cap_four_across_panel_and_postprocess(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor as RealPool
+    from panels import contour_postprocess as cpp
+
+    cfg_def = cpp.ContourPostprocessConfig()
+    assert cfg_def.max_workers == 4
+    assert cpp.ContourPostprocessConfig(max_workers=16).max_workers == 4
+    assert cpp.ContourPostprocessConfig(max_workers=0).max_workers == 1
+
+    observed_workers: list[int] = []
+
+    class _RecordingPool(RealPool):
+        def __init__(self, max_workers=None, *args, **kwargs):
+            observed_workers.append(int(max_workers or 0))
+            super().__init__(max_workers=max_workers, *args, **kwargs)
+
+    monkeypatch.setattr(cpp, "ThreadPoolExecutor", _RecordingPool)
+
+    vol = np.zeros((32, 160, 160), dtype=np.uint8)
+    vol[4:28, 30:130, 30:130] = 13
+    vol[8:20, 45:75, 45:75] = 2
+    vol[10:22, 85:115, 85:115] = 4
+    out, _ = cpp.postprocess_label_volume(
+        vol,
+        (0.2, 0.2, 0.2),
+        config=cpp.ContourPostprocessConfig(mode="calibrated", sigma_mm=0.25, max_workers=12),
+    )
+    cpp.sync_postprocessed_case_files(
+        np.where(out <= 12, out, 0).astype(np.uint8),
+        (out > 0).astype(np.uint8),
+        (0.2, 0.2, 0.2),
+        seg_nifti_path=tmp_path / "seg.nii.gz",
+        per_structure_dir=tmp_path / "rois",
+        max_workers=12,
+    )
+    assert observed_workers and max(observed_workers) <= 4
+
+    app = _app()
+    w = MainWindow()
+    try:
+        seg_panel = w.extension_panels["seg"]
+        assert seg_panel.threads_spin.value() == min(4, os.cpu_count() or 4)
+        assert seg_panel._build_postprocess_config().max_workers == min(4, os.cpu_count() or 4)
+    finally:
+        w.ct_panel.cleanup()
+        w.close()
+
+
+def test_zero_lag_activation_persistent_preview_and_vectorized_overlay_compositor(monkeypatch):
+    import vtk
+    from vtkmodules.util.numpy_support import numpy_to_vtk
+    from extensions.auto_segmentation import _LabelVolumeMaskMap, _compute_all_structure_stats
+
+    app = _app()
+    w = MainWindow()
+    w.resize(1380, 880)
+    w.show()
+    _settle(app, 3)
+
+    try:
+        seg = w.extension_panels["seg"]
+        # Shape (Z=344, Y=24, X=856) produces real 344 x 856 Coronal slices while keeping test fast
+        shape = (344, 24, 856)
+        hu = np.full(shape, -1000.0, dtype=np.float32)
+        hu[40:300, 4:20, 100:750] = 45.0
+
+        vimg = vtk.vtkImageData()
+        vimg.SetDimensions(shape[2], shape[1], shape[0])
+        vimg.SetSpacing(0.08, 0.08, 0.08)
+        vimg.SetOrigin(0.0, 0.0, 0.0)
+        vimg.GetPointData().SetScalars(numpy_to_vtk(hu.ravel(), deep=False, array_type=vtk.VTK_FLOAT))
+
+        w.ct_panel.image = vimg
+        w.ct_panel.F = (1.0, 0.0, 0.0)
+        w.ct_panel.G = (0.0, 1.0, 0.0)
+        w.ct_panel.N = (0.0, 0.0, 1.0)
+
+        w.navigate_to("seg")
+        _settle(app, 2)
+
+        ct_calls = 0
+        orig_ct_vol = seg.workspace.ct_volume
+
+        def _counting_ct_vol():
+            nonlocal ct_calls
+            ct_calls += 1
+            return orig_ct_vol()
+
+        monkeypatch.setattr(seg.workspace, "ct_volume", _counting_ct_vol)
+        seg.slice_slider.setValue(7)
+        t0 = time.perf_counter()
+        seg.on_activated()
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        assert ct_calls == 0
+        assert dt_ms < 2.0
+        assert seg.slice_slider.value() == 7
+
+        # Invalidate via Modified() and F flip
+        vimg.Modified()
+        seg.on_activated()
+        assert ct_calls == 1
+        w.ct_panel.F = (-1.0, 0.0, 0.0)
+        seg.on_activated()
+        assert ct_calls == 2
+
+        # Populate 13-structure compact label volume with touching organs for edge/fill check
+        lbl = np.zeros(shape, dtype=np.uint8)
+        lbl[40:300, 4:20, 100:750] = 13
+        lbl[120:180, 6:18, 250:350] = 4
+        lbl[120:180, 6:18, 350:450] = 5  # directly abuts organ 4 at x=350
+        for k in (1, 2, 3, 6, 7, 8, 9, 10, 11, 12):
+            z0 = 50 + k * 14
+            lbl[z0 : z0 + 12, 8:16, 480 + k * 15 : 492 + k * 15] = k
+        entries = {
+            k: {"name": f"organ_{k}", "color": (0.2, 0.7, 0.9), "import": True, "largest_cc": False}
+            for k in range(1, 13)
+        }
+        entries[13] = {"name": "body", "color": (0.8, 0.8, 0.8), "import": True, "largest_cc": True}
+
+        seg._raw_masks = _LabelVolumeMaskMap(lbl, list(range(1, 14)), body_lid=13)
+        seg._post_masks = _LabelVolumeMaskMap(lbl.copy(), list(range(1, 14)), body_lid=13)
+        seg._entries = entries
+        seg._structure_stats, seg._best_slice_cache = _compute_all_structure_stats(
+            seg._post_masks, hu, seg._ct_spacing, sorted(entries)
+        )
+        seg._display_label_dirty = True
+        seg._preview_legend_key = None
+        seg.orient_combo.setCurrentText("Coronal")
+        seg._redraw_preview(immediate=True)
+        _settle(app, 2)
+
+        ct_im_id = id(seg._ct_im)
+        ovl_im_id = id(seg._ovl_im)
+        seed_id = id(seg._seed_marker)
+
+        scrub_times_ms: list[float] = []
+        for s_idx in range(2, 22):
+            seg.slice_slider.setValue(s_idx % shape[1])
+            ts = time.perf_counter()
+            seg._redraw_preview(immediate=True)
+            scrub_times_ms.append((time.perf_counter() - ts) * 1000.0)
+        assert sum(scrub_times_ms) / len(scrub_times_ms) < 10.0
+        assert id(seg._ct_im) == ct_im_id
+        assert id(seg._ovl_im) == ovl_im_id
+        assert id(seg._seed_marker) == seed_id
+
+        # Windowing changes reuse persistent artists without recreating axes
+        seg.win_combo.setCurrentText("Lung")
+        assert id(seg._ct_im) == ct_im_id
+
+        # Vectorized RGBA compositor: interior fill vs higher-alpha exterior & inter-organ outlines
+        rgba, present = seg._compose_overlay_rgba(1, 12, 0.45)
+        assert rgba is not None and 4 in present and 5 in present and 13 in present
+        fill_a = float(rgba[150, 300, 3])
+        inter_edge_left = float(rgba[150, 349, 3])
+        inter_edge_right = float(rgba[150, 350, 3])
+        ext_edge = float(rgba[40, 200, 3])
+        assert fill_a == pytest.approx(0.45 * 0.45, abs=1e-4)
+        assert inter_edge_left > fill_a and inter_edge_right > fill_a and ext_edge > fill_a
+        assert float(rgba[10, 10, 3]) == 0.0
+
+        # Coalescing timer during active slider drag + flush_preview()
+        monkeypatch.setattr(seg.slice_slider, "isSliderDown", lambda: True)
+        seg._redraw_preview()
+        assert seg._preview_timer.isActive()
+        assert seg._preview_pending is True
+        seg.flush_preview()
+        assert not seg._preview_timer.isActive()
+        assert seg._preview_pending is False
+    finally:
+        w.ct_panel.cleanup()
+        w.close()
+
+
+def test_compact_label_map_bincount_stats_and_async_smoothing_worker():
+    from extensions.auto_segmentation import _LabelVolumeMaskMap, _compute_all_structure_stats
+
+    app = _app()
+    w = MainWindow()
+    w.resize(1380, 880)
+    w.show()
+    _settle(app, 2)
+    try:
+        seg = w.extension_panels["seg"]
+        hu, spacing, origin = _synthetic_mouse_ct((20, 32, 32))
+
+        # Populate CT via ct_panel using NIfTI-free vtkImageData or Built-in run
+        import vtk
+        from vtkmodules.util.numpy_support import numpy_to_vtk
+
+        vimg = vtk.vtkImageData()
+        vimg.SetDimensions(hu.shape[2], hu.shape[1], hu.shape[0])
+        vimg.SetSpacing(*spacing)
+        vimg.SetOrigin(*origin)
+        vimg.GetPointData().SetScalars(numpy_to_vtk(hu.ravel(), deep=False, array_type=vtk.VTK_FLOAT))
+        w.ct_panel.image = vimg
+        w.navigate_to("seg")
+        _settle(app, 2)
+
+        seg.backend_combo.setCurrentText("Built-in: Mouse Body, Lungs & Bone")
+        seg.run_segmentation_sync()
+        assert isinstance(seg._raw_masks, _LabelVolumeMaskMap)
+        assert isinstance(seg._post_masks, _LabelVolumeMaskMap)
+        assert 1 in seg._post_masks and 2 in seg._post_masks and 3 in seg._post_masks
+        assert len(list(seg._post_masks.values())) == 3
+        assert len(list(seg._post_masks.items())) == 3
+
+        stats, _ = _compute_all_structure_stats(seg._post_masks, hu, spacing, [1, 2, 3])
+        for lid in (1, 2, 3):
+            m = seg._post_masks[lid] > 0
+            assert stats[lid]["voxels"] == int(np.count_nonzero(m))
+            assert stats[lid]["mean_hu"] == pytest.approx(float(np.mean(hu[m])), rel=1e-4)
+
+        # Async Apply Smoothing button runs QThread worker without blocking Qt event loop
+        seg.postprocess_mode_combo.blockSignals(True)
+        seg.postprocess_mode_combo.setCurrentText("Gaussian SDF")
+        seg.postprocess_mode_combo.blockSignals(False)
+        seg.btn_apply_smoothing.click()
+        deadline = time.monotonic() + 10.0
+        while seg._smoothing_worker is not None and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        _settle(app, 2)
+        assert seg._postprocess_report is not None
+        assert seg._postprocess_report["mode"] == "gaussian"
+
+        # Synchronous helper works identically
+        seg.postprocess_mode_combo.blockSignals(True)
+        seg.postprocess_mode_combo.setCurrentText("Calibrated Smooth")
+        seg.postprocess_mode_combo.blockSignals(False)
+        seg.apply_smoothing_sync(sync_case=False)
+        assert seg._postprocess_report["mode"] == "calibrated"
+    finally:
         w.ct_panel.cleanup()
         w.close()

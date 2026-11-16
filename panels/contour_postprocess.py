@@ -86,6 +86,7 @@ class ContourPostprocessConfig:
     fill_holes: bool = True
     min_island_mm3: float = 0.5
     conflict_policy: str = "protect_internal_oars"
+    max_workers: int = 4
 
     def __post_init__(self) -> None:
         self.mode = str(self.mode or "calibrated").strip().lower()
@@ -100,6 +101,7 @@ class ContourPostprocessConfig:
             raise ValueError(
                 f"Unsupported conflict_policy '{self.conflict_policy}'. Expected one of {CONFLICT_POLICIES}."
             )
+        self.max_workers = min(4, max(1, int(self.max_workers)))
 
 
 @dataclass(frozen=True)
@@ -186,13 +188,16 @@ def _compute_signed_distance_mm(
     eff_sigma_mm: float,
     *,
     allow_parallel_chunks: bool = True,
+    max_workers: int = 4,
 ) -> np.ndarray:
     """Compute physical-space signed distance field phi > 0 inside, phi < 0 outside (mm)."""
     nz, ny, nx = mask_sub.shape
     n_vox = nz * ny * nx
-    if allow_parallel_chunks and n_vox >= 500_000 and nz >= 24:
+    worker_cap = min(4, max(1, int(max_workers)))
+    if allow_parallel_chunks and worker_cap >= 2 and n_vox >= 500_000 and nz >= 24:
         pad_z = max(4, int(math.ceil(4.5 * max(eff_sigma_mm, 0.25) / spacing_zyx[0])) + 2)
-        n_chunks = min(6, max(2, nz // 16), os.cpu_count() or 4)
+        n_chunks = min(worker_cap, max(2, nz // 16), os.cpu_count() or 4)
+        n_chunks = min(4, max(1, int(n_chunks)))
         if n_chunks >= 2 and 2 * pad_z < nz:
             edges = np.linspace(0, nz, n_chunks + 1, dtype=int)
             out_phi = np.empty(mask_sub.shape, dtype=np.float32)
@@ -213,7 +218,7 @@ def _compute_signed_distance_mm(
                 )
                 return z0, z1, phi_chunk[(z0 - pz0) : (z1 - pz0)].astype(np.float32, copy=False)
 
-            with ThreadPoolExecutor(max_workers=n_chunks) as pool:
+            with ThreadPoolExecutor(max_workers=min(4, max(1, int(n_chunks)))) as pool:
                 for z0, z1, slab in pool.map(_run_slab, range(n_chunks)):
                     out_phi[z0:z1] = slab
             return out_phi
@@ -352,6 +357,7 @@ def _smooth_cropped_binary(
     min_island_mm3: float,
     raw_voxels: int,
     allow_parallel_chunks: bool = True,
+    max_workers: int = 4,
 ) -> tuple[np.ndarray, np.ndarray | None, dict[str, Any]]:
     """Run island cleanup, hole filling, and SDF smoothing on a tight padded crop."""
     vox_vol_mm3 = float(spacing_zyx[0] * spacing_zyx[1] * spacing_zyx[2])
@@ -403,6 +409,7 @@ def _smooth_cropped_binary(
             sp_ds,
             eff_sigma_mm,
             allow_parallel_chunks=allow_parallel_chunks,
+            max_workers=max_workers,
         )
         phi_smooth_ds = gaussian_filter(phi_ds, sigma=sigma_vox, mode="nearest")
         phi_smooth = _upsample_strided_linear(phi_smooth_ds, mask_sub.shape, strides)
@@ -456,6 +463,7 @@ def _smooth_cropped_binary(
             spacing_zyx,
             eff_sigma_mm,
             allow_parallel_chunks=allow_parallel_chunks,
+            max_workers=max_workers,
         )
         phi_smooth = gaussian_filter(phi, sigma=sigma_vox, mode="nearest")
         work_voxels = int(np.count_nonzero(work))
@@ -515,6 +523,7 @@ def smooth_binary_mask_calibrated(
     min_island_mm3: float = 0.5,
     mode: str = "calibrated",
     max_hole_fill_mm3: float | None = None,
+    max_workers: int = 4,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Smooth a 3D binary mask in physical mm space while preserving organ volume.
 
@@ -577,6 +586,7 @@ def smooth_binary_mask_calibrated(
         max_hole_fill_mm3=max_hole_fill_mm3,
         min_island_mm3=min_isl,
         raw_voxels=raw_vox,
+        max_workers=max_workers,
     )
     out = np.zeros_like(mask_b, dtype=bool)
     out[pad_sl] = out_sub
@@ -785,6 +795,7 @@ def postprocess_label_volume(
             min_island_mm3=min_isl_for_smooth,
             raw_voxels=raw_vox,
             allow_parallel_chunks=allow_parallel_chunks,
+            max_workers=cfg.max_workers,
         )
         if islands_extra > 0:
             info["islands_removed"] = int(info["islands_removed"]) + islands_extra
@@ -800,12 +811,14 @@ def postprocess_label_volume(
     large_cids = [cid for cid in non_body_cids if _bbox_vox(cid) > 4_000_000]
 
     processed: list[tuple[int, str, tuple[slice, slice, slice], np.ndarray, np.ndarray | None, dict[str, Any]]] = []
-    if len(small_cids) > 1:
-        max_w = min(len(small_cids), max(2, os.cpu_count() or 4), 8)
+    worker_cap = min(4, max(1, int(cfg.max_workers)))
+    if len(small_cids) > 1 and worker_cap >= 2:
+        max_w = min(4, max(1, min(len(small_cids), worker_cap, os.cpu_count() or 4)))
         with ThreadPoolExecutor(max_workers=max_w) as pool:
             processed.extend(pool.map(lambda c: _process_non_body(c, allow_parallel_chunks=False), small_cids))
-    elif small_cids:
-        processed.append(_process_non_body(small_cids[0], allow_parallel_chunks=False))
+    else:
+        for cid in small_cids:
+            processed.append(_process_non_body(cid, allow_parallel_chunks=False))
 
     for cid in large_cids:
         processed.append(_process_non_body(cid, allow_parallel_chunks=True))
@@ -877,6 +890,7 @@ def postprocess_label_volume(
             min_island_mm3=b_prof.min_island_mm3,
             raw_voxels=body_raw_vox,
             allow_parallel_chunks=True,
+            max_workers=cfg.max_workers,
         )
         # Guarantee 100% OAR + GTV inclusion inside body
         fg_sub = out_vol[b_pad_sl] > 0
@@ -1022,6 +1036,7 @@ def sync_postprocessed_case_files(
     ct_nifti_path: str | Path | None = None,
     postprocess_report: dict[str, Any] | None = None,
     labels: Mapping[int, Mapping[str, Any]] | None = None,
+    max_workers: int = 4,
 ) -> dict[str, Any] | None:
     """Synchronize MouseSeg NIfTI outputs and kV dose-prep files with post-processed masks."""
     if postprocess_report is not None and str(postprocess_report.get("mode", "")).strip().lower() == "off":
@@ -1121,8 +1136,8 @@ def sync_postprocessed_case_files(
     }
 
     dose_prep_summary: dict[str, Any] | None = None
-    max_workers = min(8, os.cpu_count() or 4)
-    with ThreadPoolExecutor(max_workers=max_workers) as save_pool:
+    pool_workers = min(4, max(1, int(max_workers)))
+    with ThreadPoolExecutor(max_workers=pool_workers) as save_pool:
         save_futures: list[Any] = []
 
         def _enqueue_save(img_obj: Any, target_path: Path) -> None:

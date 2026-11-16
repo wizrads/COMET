@@ -9,6 +9,7 @@ the ``CT`` and ``DVH`` tabs via ``self.workspace.import_structures()``.
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Mapping, MutableMapping, Sequence
 import dataclasses
 import json
 import os
@@ -23,7 +24,7 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolb
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
 import numpy as np
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame,
@@ -103,6 +104,335 @@ class _WorkerSignals(QObject):
     failed = Signal(str)
 
 
+class _SmoothingWorker(QThread):
+    """Background worker for off-UI-thread SDF smoothing, case sync, and HU stats."""
+
+    progress = Signal(int, int)
+    finished_ok = Signal(object, object, object, object, object, float)
+    cancelled = Signal()
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        *,
+        raw_masks: _LabelVolumeMaskMap,
+        entries: dict[int, dict[str, Any]],
+        spacing_xyz: tuple[float, float, float],
+        hu_zyx: np.ndarray | None,
+        pp_cfg: cpp.ContourPostprocessConfig,
+        body_mask_zyx: np.ndarray | None,
+        body_lid: int | None,
+        mouseseg_output: seg_engine.MouseSegRunOutput | None,
+        ct_nifti_unmodified: bool,
+        ct_nifti_path: str,
+        nifti_qfac: float,
+        cancel_event: threading.Event,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._raw_masks = raw_masks
+        self._entries = entries
+        self._spacing_xyz = spacing_xyz
+        self._hu_zyx = hu_zyx
+        self._pp_cfg = pp_cfg
+        self._body_mask_zyx = body_mask_zyx
+        self._body_lid = body_lid
+        self._mouseseg_output = mouseseg_output
+        self._ct_nifti_unmodified = ct_nifti_unmodified
+        self._ct_nifti_path = ct_nifti_path
+        self._nifti_qfac = nifti_qfac
+        self._cancel_event = cancel_event
+
+    def run(self) -> None:
+        t0 = time.monotonic()
+        try:
+            self.progress.emit(0, 3)
+            if self._cancel_event.is_set():
+                self.cancelled.emit()
+                return
+
+            post_masks, pp_report, upd_body_zyx = _apply_contour_postprocess(
+                self._raw_masks,
+                self._entries,
+                self._spacing_xyz,
+                self._pp_cfg,
+                body_mask_zyx=self._body_mask_zyx,
+                body_lid=self._body_lid,
+            )
+            if self._cancel_event.is_set():
+                self.cancelled.emit()
+                return
+            self.progress.emit(1, 3)
+
+            sync_res: dict[str, Any] | None = None
+            if self._mouseseg_output is not None:
+                sync_res = AutoSegmentationPanel._sync_case_files_for_bundle(
+                    self._mouseseg_output,
+                    self._ct_nifti_unmodified,
+                    post_masks,
+                    upd_body_zyx,
+                    self._spacing_xyz,
+                    pp_report,
+                    ct_nifti_path=self._ct_nifti_path,
+                    nifti_qfac=self._nifti_qfac,
+                    max_workers=self._pp_cfg.max_workers,
+                )
+            if self._cancel_event.is_set():
+                self.cancelled.emit()
+                return
+            self.progress.emit(2, 3)
+
+            stats, best_slices = _compute_all_structure_stats(
+                post_masks,
+                self._hu_zyx,
+                self._spacing_xyz,
+                sorted(self._entries),
+            )
+            if self._cancel_event.is_set():
+                self.cancelled.emit()
+                return
+            self.progress.emit(3, 3)
+            self.finished_ok.emit(
+                post_masks,
+                pp_report,
+                sync_res,
+                stats,
+                best_slices,
+                time.monotonic() - t0,
+            )
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class _LabelVolumeMaskMap(MutableMapping[int, np.ndarray]):
+    """Memory-compact mapping over a single uint8 3D label volume.
+
+    Exposes per-structure binary ``uint8`` masks on demand via ``vol == lid``
+    (and ``vol > 0`` for an enclosing body label) so 13 structures occupy one
+    compact 3D array (~107 MB on 0.08 mm micro-CT) instead of 13 separate arrays.
+    """
+
+    def __init__(
+        self,
+        label_vol: np.ndarray | None = None,
+        present_ids: Sequence[int] = (),
+        *,
+        body_lid: int | None = None,
+        extra: dict[int, np.ndarray] | None = None,
+    ) -> None:
+        self.label_vol: np.ndarray | None = label_vol
+        self.body_lid: int | None = int(body_lid) if body_lid is not None else None
+        self._extra: dict[int, np.ndarray] = dict(extra) if extra else {}
+        ids_set = {int(k) for k in present_ids} | {int(k) for k in self._extra}
+        self._present_ids: list[int] = sorted(ids_set)
+        self._present_set: set[int] = ids_set
+
+    def _sync_ids(self, new_id: int | None = None) -> None:
+        if new_id is not None:
+            self._present_set.add(int(new_id))
+        self._present_ids = sorted(self._present_set)
+
+    def __len__(self) -> int:
+        return len(self._present_ids)
+
+    def __iter__(self) -> Iterator[int]:
+        return iter(self._present_ids)
+
+    def __contains__(self, lid: object) -> bool:
+        try:
+            return int(lid) in self._present_set
+        except (TypeError, ValueError):
+            return False
+
+    def __getitem__(self, lid: int) -> np.ndarray:
+        key = int(lid)
+        if key in self._extra:
+            return self._extra[key]
+        if key not in self._present_set or self.label_vol is None:
+            raise KeyError(lid)
+        if self.body_lid is not None and key == self.body_lid:
+            return (self.label_vol > 0).astype(np.uint8)
+        return (self.label_vol == key).astype(np.uint8)
+
+    def __setitem__(self, lid: int, arr: np.ndarray) -> None:
+        key = int(lid)
+        u8 = np.asarray(arr, dtype=np.uint8)
+        if self.label_vol is None and 1 <= key <= 255 and key != self.body_lid:
+            self.label_vol = np.where(u8 > 0, np.uint8(key), np.uint8(0))
+        elif (
+            self.label_vol is not None
+            and self.label_vol.shape == u8.shape
+            and 1 <= key <= 255
+            and key != self.body_lid
+            and self._extra.get(key) is None
+            and not np.any((self.label_vol > 0) & (u8 > 0))
+        ):
+            self.label_vol[u8 > 0] = np.uint8(key)
+        else:
+            self._extra[key] = u8
+        self._sync_ids(key)
+
+    def __delitem__(self, lid: int) -> None:
+        key = int(lid)
+        if key not in self._present_set:
+            raise KeyError(lid)
+        self._extra.pop(key, None)
+        if self.label_vol is not None and key != self.body_lid:
+            self.label_vol[self.label_vol == key] = 0
+        self._present_set.discard(key)
+        self._sync_ids()
+
+    def clear(self) -> None:
+        self.label_vol = None
+        self.body_lid = None
+        self._extra.clear()
+        self._present_ids.clear()
+        self._present_set.clear()
+
+    def clone(self) -> "_LabelVolumeMaskMap":
+        return _LabelVolumeMaskMap(
+            self.label_vol.copy() if self.label_vol is not None else None,
+            list(self._present_ids),
+            body_lid=self.body_lid,
+            extra={k: v.copy() for k, v in self._extra.items()},
+        )
+
+
+def _pack_masks_to_vol_map(
+    masks: dict[int, np.ndarray] | _LabelVolumeMaskMap,
+    *,
+    body_lid: int | None = None,
+    drop_source: bool = False,
+) -> _LabelVolumeMaskMap:
+    """Pack per-structure masks into a single compact uint8 label volume map."""
+    if isinstance(masks, _LabelVolumeMaskMap):
+        return masks
+    if not masks:
+        return _LabelVolumeMaskMap()
+
+    lids = sorted(int(k) for k in masks)
+    sample = next((masks[k] for k in lids if masks[k] is not None), None)
+    if sample is None:
+        return _LabelVolumeMaskMap()
+
+    shape_zyx = sample.shape
+    max_id = max(lids)
+    dtype = np.uint8 if max_id <= 255 else np.uint16
+    label_vol = np.zeros(shape_zyx, dtype=dtype)
+    extra: dict[int, np.ndarray] = {}
+    present_ids: list[int] = []
+
+    for lid in lids:
+        if body_lid is not None and lid == body_lid:
+            continue
+        arr = masks.pop(lid) if drop_source else masks.get(lid)
+        if arr is None:
+            continue
+        present_ids.append(lid)
+        m = np.asarray(arr) > 0
+        if not np.any(m):
+            continue
+        if np.any(label_vol[m] > 0):
+            extra[lid] = np.asarray(arr, dtype=np.uint8)
+        else:
+            label_vol[m] = lid
+
+    eff_body_lid: int | None = None
+    if body_lid is not None and body_lid in masks:
+        b_arr = masks.pop(body_lid) if drop_source else masks.get(body_lid)
+        present_ids.append(int(body_lid))
+        if b_arr is not None:
+            b_m = np.asarray(b_arr) > 0
+            if np.any((label_vol > 0) & (~b_m)):
+                extra[int(body_lid)] = np.asarray(b_arr, dtype=np.uint8)
+                label_vol[b_m & (label_vol == 0)] = int(body_lid)
+            else:
+                label_vol[b_m & (label_vol == 0)] = int(body_lid)
+                eff_body_lid = int(body_lid)
+
+    return _LabelVolumeMaskMap(label_vol, present_ids, body_lid=eff_body_lid, extra=extra)
+
+
+def _compute_all_structure_stats(
+    masks_map: Mapping[int, np.ndarray],
+    hu_zyx: np.ndarray | None,
+    spacing_xyz: tuple[float, float, float],
+    lids: Sequence[int],
+) -> tuple[dict[int, dict[str, float | int]], dict[int, int]]:
+    """Compute per-structure voxels, volumes, mean HU, and best slices in one vectorized pass."""
+    vox_vol_mm3 = abs(float(spacing_xyz[0] * spacing_xyz[1] * spacing_xyz[2]))
+    stats: dict[int, dict[str, float | int]] = {}
+    best_slices: dict[int, int] = {}
+    if not lids:
+        return stats, best_slices
+
+    if isinstance(masks_map, _LabelVolumeMaskMap) and masks_map.label_vol is not None:
+        lbl = masks_map.label_vol
+        body_lid = masks_map.body_lid
+        extra = masks_map._extra
+        max_id = max([int(k) for k in lids] + [int(body_lid) if body_lid is not None else 0])
+
+        z_any = np.any(lbl, axis=(1, 2)) if lbl.size else np.zeros(0, dtype=bool)
+        if np.any(z_any):
+            z_idx = np.flatnonzero(z_any)
+            z0, z1 = int(z_idx[0]), int(z_idx[-1]) + 1
+            sub_lbl = lbl[z0:z1]
+            sub_hu = hu_zyx[z0:z1] if (hu_zyx is not None and hu_zyx.shape == lbl.shape) else None
+            max_id = max(max_id, int(sub_lbl.max()))
+            flat_lbl = sub_lbl.ravel()
+            counts = np.bincount(flat_lbl, minlength=max_id + 1)
+            hu_sums = (
+                np.bincount(flat_lbl, weights=sub_hu.ravel(), minlength=max_id + 1)
+                if sub_hu is not None
+                else None
+            )
+
+            non_body = (sub_lbl > 0) & (sub_lbl != body_lid) if body_lid is not None else (sub_lbl > 0)
+            if not np.any(non_body):
+                non_body = sub_lbl > 0
+            if np.any(non_body):
+                best_slices[0] = z0 + int(np.argmax(np.count_nonzero(non_body, axis=(1, 2))))
+                best_slices[1] = int(np.argmax(np.count_nonzero(non_body, axis=(0, 2))))
+                best_slices[2] = int(np.argmax(np.count_nonzero(non_body, axis=(0, 1))))
+        else:
+            counts = np.zeros(max_id + 1, dtype=np.int64)
+            hu_sums = None
+
+        for lid in lids:
+            if lid in extra:
+                m = extra[lid] > 0
+                vox = int(np.count_nonzero(m))
+                mean_hu = float(np.mean(hu_zyx[m])) if (vox > 0 and hu_zyx is not None and hu_zyx.shape == m.shape) else 0.0
+            elif body_lid is not None and lid == body_lid:
+                vox = int(np.sum(counts[1:]))
+                mean_hu = float(np.sum(hu_sums[1:]) / vox) if (vox > 0 and hu_sums is not None) else 0.0
+            else:
+                vox = int(counts[lid]) if lid < counts.size else 0
+                mean_hu = float(hu_sums[lid] / vox) if (vox > 0 and hu_sums is not None and lid < hu_sums.size) else 0.0
+            vol_mm3 = float(vox * vox_vol_mm3)
+            stats[int(lid)] = {
+                "voxels": vox,
+                "volume_mm3": vol_mm3,
+                "volume_cc": vol_mm3 / 1000.0,
+                "mean_hu": mean_hu,
+            }
+        return stats, best_slices
+
+    for lid in lids:
+        m = masks_map.get(lid)
+        if m is not None and hu_zyx is not None:
+            met = seg_engine.compute_structure_metrics(hu_zyx, m, spacing_xyz)
+            stats[int(lid)] = {
+                "voxels": int(np.count_nonzero(m)),
+                "volume_mm3": float(met["volume_mm3"]),
+                "volume_cc": float(met["volume_cc"]),
+                "mean_hu": float(met["mean_hu"]),
+            }
+        else:
+            stats[int(lid)] = {"voxels": 0, "volume_mm3": 0.0, "volume_cc": 0.0, "mean_hu": 0.0}
+    return stats, best_slices
+
+
 def _swatch_icon(rgb: tuple[float, float, float]) -> QIcon:
     pix = QPixmap(12, 12)
     r, g, b = (max(0, min(255, int(round(float(c) * 255.0)))) for c in rgb[:3])
@@ -141,28 +471,50 @@ def _format_qc_warning(text: str) -> str:
 
 
 def _apply_contour_postprocess(
-    raw_masks: dict[int, np.ndarray],
+    raw_masks: dict[int, np.ndarray] | _LabelVolumeMaskMap,
     entries: dict[int, dict[str, Any]],
     spacing_xyz: tuple[float, float, float],
     pp_cfg: cpp.ContourPostprocessConfig,
     *,
     body_mask_zyx: np.ndarray | None = None,
     body_lid: int | None = None,
-) -> tuple[dict[int, np.ndarray], dict[str, Any], np.ndarray | None]:
+) -> tuple[_LabelVolumeMaskMap, dict[str, Any], np.ndarray | None]:
     """Run SDF contour post-processing on cached raw masks without re-running inference."""
     if not raw_masks:
-        return {}, {"mode": pp_cfg.mode, "sigma_mm": pp_cfg.sigma_mm, "max_abs_volume_drift_pct": 0.0, "per_structure": {}}, body_mask_zyx
+        return _LabelVolumeMaskMap(), {"mode": pp_cfg.mode, "sigma_mm": pp_cfg.sigma_mm, "max_abs_volume_drift_pct": 0.0, "per_structure": {}}, body_mask_zyx
+
+    raw_map = (
+        raw_masks
+        if isinstance(raw_masks, _LabelVolumeMaskMap)
+        else _pack_masks_to_vol_map(raw_masks, body_lid=body_lid)
+    )
+    present_lids = sorted(int(k) for k in raw_map)
 
     if pp_cfg.mode == "off":
-        post_masks: dict[int, np.ndarray] = {}
-        for lid, raw in raw_masks.items():
+        post_map = raw_map.clone()
+        for lid in present_lids:
             ent = entries.get(lid) or {}
             if ent.get("largest_cc", False):
-                post_masks[lid] = seg_engine.postprocess_mask(
-                    raw, spacing_xyz, keep_largest_cc=True, min_island_mm3=0.0, fill_holes_3d=False
-                )
-            else:
-                post_masks[lid] = np.asarray(raw, dtype=np.uint8).copy()
+                if lid in post_map._extra:
+                    post_map._extra[lid] = seg_engine.postprocess_mask(
+                        post_map._extra[lid], spacing_xyz, keep_largest_cc=True, min_island_mm3=0.0, fill_holes_3d=False
+                    )
+                elif post_map.label_vol is not None and lid != post_map.body_lid:
+                    m_cur = post_map.label_vol == lid
+                    if np.any(m_cur):
+                        m_lcc = seg_engine.postprocess_mask(
+                            m_cur, spacing_xyz, keep_largest_cc=True, min_island_mm3=0.0, fill_holes_3d=False
+                        )
+                        dropped = m_cur & (m_lcc == 0)
+                        if np.any(dropped):
+                            post_map.label_vol[dropped] = np.uint8(
+                                post_map.body_lid if post_map.body_lid is not None else 0
+                            )
+                elif post_map.label_vol is not None and lid == post_map.body_lid:
+                    b_lcc = seg_engine.postprocess_mask(
+                        post_map.label_vol > 0, spacing_xyz, keep_largest_cc=True, min_island_mm3=0.0, fill_holes_3d=False
+                    )
+                    post_map.label_vol[b_lcc == 0] = 0
         report: dict[str, Any] = {
             "mode": "off",
             "sigma_mm": float(pp_cfg.sigma_mm),
@@ -172,31 +524,45 @@ def _apply_contour_postprocess(
             "max_abs_volume_drift_pct": 0.0,
             "per_structure": {},
         }
-        return post_masks, report, body_mask_zyx
+        return post_map, report, body_mask_zyx
 
-    sample_arr = next(iter(raw_masks.values()))
-    shape_zyx = sample_arr.shape
-    max_id = max([int(k) for k in raw_masks] + ([int(body_lid)] if body_lid is not None else [0]))
-    dtype = np.uint8 if max_id <= 255 else np.uint16
-    label_vol_zyx = np.zeros(shape_zyx, dtype=dtype)
-    pp_labels: dict[int, dict[str, Any]] = {}
-
-    if body_lid is not None:
-        b_arr = raw_masks.get(body_lid)
-        if b_arr is None:
-            b_arr = body_mask_zyx
-        if b_arr is not None and np.any(b_arr):
-            label_vol_zyx[np.asarray(b_arr) > 0] = body_lid
-            b_name = (entries.get(body_lid) or {}).get("name") or "body"
-            pp_labels[int(body_lid)] = {"name": str(b_name)}
-
-    for lid in sorted(raw_masks):
-        if body_lid is not None and lid == body_lid:
-            continue
-        arr = raw_masks[lid]
-        if arr is not None and np.any(arr):
-            label_vol_zyx[np.asarray(arr) > 0] = lid
+    if raw_map.label_vol is not None and not raw_map._extra:
+        label_vol_zyx = raw_map.label_vol.copy()
+        pp_labels: dict[int, dict[str, Any]] = {}
+        if body_lid is not None:
+            if body_mask_zyx is not None and np.any(body_mask_zyx):
+                label_vol_zyx[(np.asarray(body_mask_zyx) > 0) & (label_vol_zyx == 0)] = body_lid
+            if np.any(label_vol_zyx == body_lid):
+                b_name = (entries.get(body_lid) or {}).get("name") or "body"
+                pp_labels[int(body_lid)] = {"name": str(b_name)}
+        for lid in present_lids:
+            if body_lid is not None and lid == body_lid:
+                continue
             pp_labels[int(lid)] = {"name": str((entries.get(lid) or {}).get("name") or f"Organ_{lid}")}
+    else:
+        sample_arr = next(iter(raw_map.values()))
+        shape_zyx = sample_arr.shape
+        max_id = max(present_lids + ([int(body_lid)] if body_lid is not None else [0]))
+        dtype = np.uint8 if max_id <= 255 else np.uint16
+        label_vol_zyx = np.zeros(shape_zyx, dtype=dtype)
+        pp_labels = {}
+
+        if body_lid is not None:
+            b_arr = raw_map.get(body_lid)
+            if b_arr is None:
+                b_arr = body_mask_zyx
+            if b_arr is not None and np.any(b_arr):
+                label_vol_zyx[np.asarray(b_arr) > 0] = body_lid
+                b_name = (entries.get(body_lid) or {}).get("name") or "body"
+                pp_labels[int(body_lid)] = {"name": str(b_name)}
+
+        for lid in present_lids:
+            if body_lid is not None and lid == body_lid:
+                continue
+            arr = raw_map[lid]
+            if arr is not None and np.any(arr):
+                label_vol_zyx[np.asarray(arr) > 0] = lid
+                pp_labels[int(lid)] = {"name": str((entries.get(lid) or {}).get("name") or f"Organ_{lid}")}
 
     spacing_zyx = (float(spacing_xyz[2]), float(spacing_xyz[1]), float(spacing_xyz[0]))
     eff_body_lid = body_lid if (body_lid is not None and np.any(label_vol_zyx == body_lid)) else None
@@ -208,20 +574,26 @@ def _apply_contour_postprocess(
         body_label_id=eff_body_lid,
     )
 
-    post_masks = {}
-    for lid in sorted(raw_masks):
+    for lid in present_lids:
         if eff_body_lid is not None and lid == eff_body_lid:
-            m = (pp_vol_zyx > 0).astype(np.uint8)
-        else:
-            m = (pp_vol_zyx == lid).astype(np.uint8)
-            if (entries.get(lid) or {}).get("largest_cc", False) and np.any(m):
-                m = seg_engine.postprocess_mask(
-                    m, spacing_xyz, keep_largest_cc=True, min_island_mm3=0.0, fill_holes_3d=False
+            continue
+        if (entries.get(lid) or {}).get("largest_cc", False):
+            m_cur = pp_vol_zyx == lid
+            if np.any(m_cur):
+                m_lcc = seg_engine.postprocess_mask(
+                    m_cur, spacing_xyz, keep_largest_cc=True, min_island_mm3=0.0, fill_holes_3d=False
                 )
-        post_masks[lid] = m
+                dropped = m_cur & (m_lcc == 0)
+                if np.any(dropped):
+                    pp_vol_zyx[dropped] = np.uint8(eff_body_lid if eff_body_lid is not None else 0)
 
+    post_map = _LabelVolumeMaskMap(
+        pp_vol_zyx,
+        present_lids,
+        body_lid=eff_body_lid if (eff_body_lid is not None and eff_body_lid in present_lids) else None,
+    )
     updated_body = (pp_vol_zyx > 0).astype(np.uint8) if eff_body_lid is not None else body_mask_zyx
-    return post_masks, report, updated_body
+    return post_map, report, updated_body
 
 
 class AutoSegmentationPanel(BasePanel):
@@ -237,13 +609,17 @@ class AutoSegmentationPanel(BasePanel):
         self._ct_spacing: tuple[float, float, float] = (1.0, 1.0, 1.0)
         self._ct_origin: tuple[float, float, float] = (0.0, 0.0, 0.0)
         self._ct_image_id: int | None = None
+        self._cached_ct_signature: tuple[Any, ...] | None = None
         self._loaded_labels: dict[int, dict[str, Any]] = {}
-        self._raw_masks: dict[int, np.ndarray] = {}
-        self._post_masks: dict[int, np.ndarray] = {}
+        self._raw_masks: _LabelVolumeMaskMap = _LabelVolumeMaskMap()
+        self._post_masks: _LabelVolumeMaskMap = _LabelVolumeMaskMap()
         self._entries: dict[int, dict[str, Any]] = {}
+        self._structure_stats: dict[int, dict[str, float | int]] = {}
+        self._best_slice_cache: dict[int, int] = {}
         self._model_path: str = ""
         self._cancel_event: threading.Event | None = None
         self._worker_thread: threading.Thread | None = None
+        self._smoothing_worker: _SmoothingWorker | None = None
         self._run_t0: float = 0.0
         self._last_prog_ui: float = 0.0
         self._updating_table: bool = False
@@ -263,6 +639,29 @@ class AutoSegmentationPanel(BasePanel):
         self._suppress_post_signals: bool = False
         self._suppress_preset_signals: bool = False
         self._tumor_seed_zyx: tuple[int, int, int] | None = None
+
+        self._preview_ax = None
+        self._ct_im = None
+        self._ovl_im = None
+        self._seed_marker = None
+        self._seed_marker_bg = None
+        self._preview_title = None
+        self._preview_legend = None
+        self._preview_layout_key: tuple[Any, ...] | None = None
+        self._preview_legend_key: tuple[Any, ...] | None = None
+        self._display_label_zyx: np.ndarray | None = None
+        self._display_label_dirty: bool = True
+        self._display_lut_dirty: bool = True
+        self._display_rgb_lut: np.ndarray | None = None
+        self._display_fill_lut: np.ndarray | None = None
+        self._display_remap: np.ndarray | None = None
+        self._display_names: dict[int, str] = {}
+        self._display_colors: dict[int, tuple[float, float, float]] = {}
+        self._preview_pending: bool = False
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(12)
+        self._preview_timer.timeout.connect(self.flush_preview)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -284,6 +683,7 @@ class AutoSegmentationPanel(BasePanel):
         self.slice_slider = QSlider(Qt.Horizontal)
         self.slice_slider.setRange(0, 0)
         self.slice_slider.valueChanged.connect(self._on_slice_changed)
+        self.slice_slider.sliderReleased.connect(self.flush_preview)
         self.slice_lbl = QLabel("0 / 0")
         self.slice_lbl.setMinimumWidth(58)
         self.win_combo = QComboBox()
@@ -294,6 +694,7 @@ class AutoSegmentationPanel(BasePanel):
         self.opacity_slider.setValue(45)
         self.opacity_slider.setMaximumWidth(96)
         self.opacity_slider.valueChanged.connect(self._on_opacity_changed)
+        self.opacity_slider.sliderReleased.connect(self.flush_preview)
         self.opacity_lbl = QLabel("45%")
         self.opacity_lbl.setMinimumWidth(34)
 
@@ -642,7 +1043,7 @@ class AutoSegmentationPanel(BasePanel):
         self.threads_spin = NoScrollSpinBox()
         max_cpus = max(1, os.cpu_count() or 4)
         self.threads_spin.setRange(1, max_cpus)
-        self.threads_spin.setValue(max(1, max_cpus // 2))
+        self.threads_spin.setValue(min(4, max_cpus))
         self.patch_mode_combo = QComboBox()
         self.patch_mode_combo.addItems(["Sliding Window 3D", "Full Volume"])
         self.patch_mode_combo.currentIndexChanged.connect(self._on_patch_mode_changed)
@@ -707,7 +1108,7 @@ class AutoSegmentationPanel(BasePanel):
         sec_post.addWidget(self.postprocess_lbl)
         self.btn_apply_smoothing = QPushButton("Apply Smoothing")
         self.btn_apply_smoothing.setToolTip("Re-apply contour smoothing and cleanup without re-running model inference.")
-        self.btn_apply_smoothing.clicked.connect(self.reapply_postprocessing)
+        self.btn_apply_smoothing.clicked.connect(self._on_apply_smoothing_clicked)
         self.btn_reapply_post = self.btn_apply_smoothing
         sec_post.addWidget(self.btn_apply_smoothing)
 
@@ -904,6 +1305,7 @@ class AutoSegmentationPanel(BasePanel):
             fill_holes=bool(self.fill_holes_cb.isChecked()),
             min_island_mm3=float(self.min_island_spin.value()),
             conflict_policy=pp_pol,
+            max_workers=int(self.threads_spin.value()),
         )
 
     def _on_backend_changed(self) -> None:
@@ -1043,6 +1445,8 @@ class AutoSegmentationPanel(BasePanel):
                 if lid in self._loaded_labels:
                     ent["name"] = self._loaded_labels[lid]["name"]
                     ent["color"] = self._loaded_labels[lid]["color"]
+            self._display_lut_dirty = True
+            self._preview_legend_key = None
             self._populate_table()
             self._redraw_preview()
 
@@ -1160,7 +1564,7 @@ class AutoSegmentationPanel(BasePanel):
         *,
         progress_cb=None,
         cancel_event: threading.Event | None = None,
-    ) -> tuple[dict[int, np.ndarray], dict[int, dict[str, Any]], dict[str, Any]]:
+    ) -> tuple[_LabelVolumeMaskMap, dict[int, dict[str, Any]], dict[str, Any]]:
         """Run inference once (without postprocess) and compute initial contour post-processing."""
         t_wall0 = time.monotonic()
         skip_dup_rois = cfg.backend == "mouseseg" and cfg.postprocess_mode != "off" and cfg.mouseseg_write_rois
@@ -1169,7 +1573,7 @@ class AutoSegmentationPanel(BasePanel):
             if skip_dup_rois
             else dataclasses.replace(cfg, postprocess_mode="off")
         )
-        raw_masks, labels = seg_engine.run_auto_segmentation(
+        raw_dict, labels = seg_engine.run_auto_segmentation(
             hu_zyx,
             spacing_xyz,
             origin_mm,
@@ -1177,7 +1581,6 @@ class AutoSegmentationPanel(BasePanel):
             progress_cb=progress_cb,
             cancel_event=cancel_event,
         )
-        raw_masks = {int(k): np.asarray(v, dtype=np.uint8) for k, v in raw_masks.items()}
         ms_out = run_cfg.last_mouseseg_output if cfg.backend == "mouseseg" else None
         if ms_out is not None and skip_dup_rois:
             ms_out.per_structure_dir = Path(ms_out.case_dir) / "rois"
@@ -1186,7 +1589,11 @@ class AutoSegmentationPanel(BasePanel):
             if (ms_out is not None and ms_out.body_mask_zyx is not None)
             else None
         )
-        entries = self._build_default_entries(raw_masks, labels, cfg.backend)
+        entries = self._build_default_entries(raw_dict, labels, cfg.backend)
+        body_lid = self._infer_body_lid(entries, raw_dict, raw_body_zyx)
+        raw_masks = _pack_masks_to_vol_map(raw_dict, body_lid=body_lid, drop_source=True)
+        raw_dict.clear()
+
         pp_cfg = cpp.ContourPostprocessConfig(
             mode=cfg.postprocess_mode,
             sigma_mm=float(cfg.smooth_sigma_mm),
@@ -1194,8 +1601,8 @@ class AutoSegmentationPanel(BasePanel):
             fill_holes=bool(cfg.fill_holes),
             min_island_mm3=float(cfg.min_island_mm3),
             conflict_policy=("protect_internal_oars" if cfg.mouseseg_conflict_policy == "protect_internal_oars" else "sdf_margin"),
+            max_workers=int(cfg.cpu_threads),
         )
-        body_lid = self._infer_body_lid(entries, raw_masks, raw_body_zyx)
         post_masks, pp_report, upd_body_zyx = _apply_contour_postprocess(
             raw_masks,
             entries,
@@ -1213,6 +1620,7 @@ class AutoSegmentationPanel(BasePanel):
                     upd_body_zyx,
                     spacing_xyz,
                     pp_report,
+                    max_workers=int(cfg.cpu_threads),
                 )
                 if isinstance(sync_res, dict) and "body_contour" in sync_res:
                     ms_out.dose_prep_summary = sync_res
@@ -1226,6 +1634,12 @@ class AutoSegmentationPanel(BasePanel):
                         except OSError:
                             pass
             ms_out.total_latency_s = float(time.monotonic() - t_wall0)
+        structure_stats, best_slices = _compute_all_structure_stats(
+            post_masks,
+            hu_zyx,
+            spacing_xyz,
+            sorted(entries),
+        )
         meta = {
             "backend": cfg.backend,
             "mouseseg_output": ms_out,
@@ -1233,6 +1647,8 @@ class AutoSegmentationPanel(BasePanel):
             "entries": entries,
             "post_masks": post_masks,
             "postprocess_report": pp_report,
+            "structure_stats": structure_stats,
+            "best_slices": best_slices,
             "ct_nifti_path": cfg.source_nifti_path,
             "ct_nifti_unmodified": bool(cfg.ct_nifti_unmodified),
             "nifti_qfac": float(cfg.nifti_qfac),
@@ -1243,33 +1659,40 @@ class AutoSegmentationPanel(BasePanel):
     def _sync_case_files_for_bundle(
         ms_out: seg_engine.MouseSegRunOutput,
         cfg_or_nifti_unmod: Any,
-        post_masks: dict[int, np.ndarray],
+        post_masks: dict[int, np.ndarray] | _LabelVolumeMaskMap,
         body_mask_zyx: np.ndarray | None,
         spacing_xyz: tuple[float, float, float],
         pp_report: dict[str, Any] | None,
         *,
         ct_nifti_path: str = "",
         nifti_qfac: float = 1.0,
+        max_workers: int = 4,
     ) -> dict[str, Any] | None:
         if not post_masks and body_mask_zyx is None:
             return None
-        sample = next(iter(post_masks.values())) if post_masks else body_mask_zyx
-        assert sample is not None
-        seg_zyx = np.zeros(sample.shape, dtype=np.uint8)
-        for lid in sorted(post_masks):
-            if 1 <= int(lid) <= 12:
-                m = post_masks[lid]
-                if m is not None:
-                    seg_zyx[np.asarray(m) > 0] = int(lid)
+        if isinstance(post_masks, _LabelVolumeMaskMap) and post_masks.label_vol is not None and not post_masks._extra:
+            lv = post_masks.label_vol
+            seg_zyx = np.where((lv >= 1) & (lv <= 12), lv, np.uint8(0)).astype(np.uint8, copy=False)
+        else:
+            sample = next(iter(post_masks.values())) if post_masks else body_mask_zyx
+            assert sample is not None
+            seg_zyx = np.zeros(sample.shape, dtype=np.uint8)
+            for lid in sorted(post_masks):
+                if 1 <= int(lid) <= 12:
+                    m = post_masks[lid]
+                    if m is not None:
+                        seg_zyx[np.asarray(m) > 0] = int(lid)
 
         if isinstance(cfg_or_nifti_unmod, seg_engine.SegmentationConfig):
             unmod = bool(cfg_or_nifti_unmod.ct_nifti_unmodified)
             src_nii = str(cfg_or_nifti_unmod.source_nifti_path or "")
             qfac = float(cfg_or_nifti_unmod.nifti_qfac)
+            eff_workers = int(cfg_or_nifti_unmod.cpu_threads)
         else:
             unmod = bool(cfg_or_nifti_unmod)
             src_nii = str(ct_nifti_path or "")
             qfac = float(nifti_qfac)
+            eff_workers = int(max_workers)
 
         use_native = bool(unmod and src_nii and Path(src_nii).is_file())
         flip_z = bool(use_native and qfac < 0.0)
@@ -1313,6 +1736,7 @@ class AutoSegmentationPanel(BasePanel):
             ct_nifti_path=ct_nii_p,
             postprocess_report=pp_report,
             labels=dyn_labels,
+            max_workers=eff_workers,
         )
 
     def run_segmentation_sync(self) -> dict[str, np.ndarray]:
@@ -1330,8 +1754,13 @@ class AutoSegmentationPanel(BasePanel):
         self._apply_raw_results(raw_masks, labels, time.monotonic() - t0, meta)
         return dict(self.selected_masks())
 
+    def _is_worker_running(self) -> bool:
+        seg_busy = self._worker_thread is not None and self._worker_thread.is_alive()
+        sm_busy = self._smoothing_worker is not None and self._smoothing_worker.isRunning()
+        return seg_busy or sm_busy
+
     def _on_run_clicked(self) -> None:
-        if self._worker_thread is not None and self._worker_thread.is_alive():
+        if self._is_worker_running():
             return
         self._sync_ct_volume()
         cfg = self.build_config()
@@ -1351,6 +1780,7 @@ class AutoSegmentationPanel(BasePanel):
         self.progress_bar.setValue(0)
         self.status_lbl.setText("Starting segmentation on CPU…")
         self.btn_run.setEnabled(False)
+        self.btn_apply_smoothing.setEnabled(False)
         self.btn_stop.setEnabled(True)
 
         sigs = _WorkerSignals(self)
@@ -1383,7 +1813,7 @@ class AutoSegmentationPanel(BasePanel):
     def _on_stop_clicked(self) -> None:
         if self._cancel_event is not None:
             self._cancel_event.set()
-            self.status_lbl.setText("Cancelling segmentation…")
+            self.status_lbl.setText("Cancelling operation…")
 
     def _on_worker_progress(self, done: int, total: int) -> None:
         now = time.monotonic()
@@ -1404,6 +1834,7 @@ class AutoSegmentationPanel(BasePanel):
 
     def _finish_ui_run_state(self) -> None:
         self.btn_run.setEnabled(True)
+        self.btn_apply_smoothing.setEnabled(True)
         self.btn_stop.setEnabled(False)
         self._cancel_event = None
 
@@ -1498,12 +1929,11 @@ class AutoSegmentationPanel(BasePanel):
 
     def _apply_raw_results(
         self,
-        raw_masks: dict[int, np.ndarray],
+        raw_masks: dict[int, np.ndarray] | _LabelVolumeMaskMap,
         labels: dict[int, dict[str, Any]],
         elapsed_s: float,
         meta: dict[str, Any] | None = None,
     ) -> None:
-        self._raw_masks = {int(k): np.asarray(v, dtype=np.uint8) for k, v in raw_masks.items()}
         meta_d = meta if isinstance(meta, dict) else {}
         ms_out = meta_d.get("mouseseg_output")
         self._mouseseg_output = ms_out if isinstance(ms_out, seg_engine.MouseSegRunOutput) else None
@@ -1527,15 +1957,33 @@ class AutoSegmentationPanel(BasePanel):
             self._orientation_qc = None
             self._dose_prep_summary = None
 
-        if isinstance(meta_d.get("entries"), dict) and isinstance(meta_d.get("post_masks"), dict):
+        if isinstance(meta_d.get("entries"), dict) and isinstance(meta_d.get("post_masks"), Mapping):
             self._entries = meta_d["entries"]
-            self._post_masks = meta_d["post_masks"]
+            body_lid = self._infer_body_lid(self._entries, raw_masks, self._raw_body_mask_zyx)
+            self._raw_masks = _pack_masks_to_vol_map(raw_masks, body_lid=body_lid)
+            raw_post = meta_d["post_masks"]
+            self._post_masks = (
+                raw_post
+                if isinstance(raw_post, _LabelVolumeMaskMap)
+                else _pack_masks_to_vol_map(raw_post, body_lid=body_lid)
+            )
             self._postprocess_report = meta_d.get("postprocess_report")
+            if isinstance(meta_d.get("structure_stats"), dict):
+                self._structure_stats = dict(meta_d["structure_stats"])
+            else:
+                self._structure_stats, _ = _compute_all_structure_stats(
+                    self._post_masks, self._ct_hu, self._ct_spacing, sorted(self._entries)
+                )
+            self._best_slice_cache = dict(meta_d.get("best_slices") or {})
+            self._display_label_dirty = True
+            self._preview_legend_key = None
             self._populate_table()
-            self._redraw_preview()
+            self._redraw_preview(immediate=True)
         else:
-            self._entries = self._build_default_entries(self._raw_masks, labels, self._backend_key())
-            self.reapply_postprocessing(sync_case=False)
+            self._entries = self._build_default_entries(raw_masks, labels, self._backend_key())
+            body_lid = self._infer_body_lid(self._entries, raw_masks, self._raw_body_mask_zyx)
+            self._raw_masks = _pack_masks_to_vol_map(raw_masks, body_lid=body_lid)
+            self.apply_smoothing_sync(sync_case=False)
 
         self._update_qc_and_postprocess_labels()
         self._update_kv_action_buttons()
@@ -1550,40 +1998,22 @@ class AutoSegmentationPanel(BasePanel):
         if self.app is not None and hasattr(self.app, "update_workflow_status"):
             self.app.update_workflow_status()
 
-    def reapply_postprocessing(self, *, sync_case: bool = True) -> None:
-        """Re-apply contour smoothing, island cleanup, largest-CC, and 3D holes on cached raw masks."""
-        if not self._raw_masks or self._ct_hu is None:
-            self._post_masks.clear()
-            self._postprocess_report = None
-            self._update_qc_and_postprocess_labels()
-            self._populate_table()
-            self._redraw_preview()
-            return
-
-        pp_cfg = self._build_postprocess_config()
-        body_lid = self._infer_body_lid(self._entries, self._raw_masks, self._raw_body_mask_zyx)
-        post_masks, pp_report, upd_body_zyx = _apply_contour_postprocess(
-            self._raw_masks,
-            self._entries,
-            self._ct_spacing,
-            pp_cfg,
-            body_mask_zyx=self._raw_body_mask_zyx,
-            body_lid=body_lid,
-        )
+    def _apply_smoothing_result(
+        self,
+        post_masks: _LabelVolumeMaskMap,
+        pp_report: dict[str, Any] | None,
+        sync_res: dict[str, Any] | None,
+        structure_stats: dict[int, dict[str, float | int]],
+        best_slices: dict[int, int],
+    ) -> None:
         self._post_masks = post_masks
         self._postprocess_report = pp_report
+        self._structure_stats = dict(structure_stats)
+        self._best_slice_cache = dict(best_slices)
+        self._display_label_dirty = True
+        self._preview_legend_key = None
 
-        if sync_case and self._mouseseg_output is not None:
-            sync_res = self._sync_case_files_for_bundle(
-                self._mouseseg_output,
-                self._last_ct_nifti_unmodified,
-                post_masks,
-                upd_body_zyx,
-                self._ct_spacing,
-                pp_report,
-                ct_nifti_path=self._last_ct_nifti_path,
-                nifti_qfac=self._last_nifti_qfac,
-            )
+        if self._mouseseg_output is not None:
             self._mouseseg_output.postprocess_report = pp_report
             if isinstance(sync_res, dict) and "body_contour" in sync_res:
                 self._dose_prep_summary = sync_res
@@ -1598,20 +2028,155 @@ class AutoSegmentationPanel(BasePanel):
 
         self._update_qc_and_postprocess_labels()
         self._populate_table()
-        self._redraw_preview()
+        self._redraw_preview(immediate=True)
+
+    def _on_apply_smoothing_clicked(self) -> None:
+        """Run contour smoothing, case sync, and stats off the Qt UI thread."""
+        if self._is_worker_running():
+            return
+        if not self._raw_masks or self._ct_hu is None:
+            self.apply_smoothing_sync(sync_case=False)
+            return
+
+        pp_cfg = self._build_postprocess_config()
+        entries_snap = {int(k): dict(v) for k, v in self._entries.items()}
+        body_lid = self._infer_body_lid(entries_snap, self._raw_masks, self._raw_body_mask_zyx)
+        cancel_ev = threading.Event()
+        self._cancel_event = cancel_ev
+        self.btn_run.setEnabled(False)
+        self.btn_apply_smoothing.setEnabled(False)
+        self.btn_stop.setEnabled(True)
+        self.progress_bar.setRange(0, 3)
+        self.progress_bar.setValue(0)
+        self.status_lbl.setText("Applying contour smoothing on CPU…")
+
+        worker = _SmoothingWorker(
+            raw_masks=self._raw_masks,
+            entries=entries_snap,
+            spacing_xyz=self._ct_spacing,
+            hu_zyx=self._ct_hu,
+            pp_cfg=pp_cfg,
+            body_mask_zyx=self._raw_body_mask_zyx,
+            body_lid=body_lid,
+            mouseseg_output=self._mouseseg_output,
+            ct_nifti_unmodified=self._last_ct_nifti_unmodified,
+            ct_nifti_path=self._last_ct_nifti_path,
+            nifti_qfac=self._last_nifti_qfac,
+            cancel_event=cancel_ev,
+            parent=self,
+        )
+        self._smoothing_worker = worker
+        worker.progress.connect(self._on_smoothing_progress)
+        worker.finished_ok.connect(self._on_smoothing_finished)
+        worker.cancelled.connect(self._on_smoothing_cancelled)
+        worker.failed.connect(self._on_smoothing_failed)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _on_smoothing_progress(self, done: int, total: int) -> None:
+        tot = max(1, int(total))
+        self.progress_bar.setRange(0, tot)
+        self.progress_bar.setValue(min(tot, max(0, int(done))))
+
+    def _on_smoothing_finished(
+        self,
+        post_masks: _LabelVolumeMaskMap,
+        pp_report: dict[str, Any] | None,
+        sync_res: dict[str, Any] | None,
+        structure_stats: dict[int, dict[str, float | int]],
+        best_slices: dict[int, int],
+        elapsed_s: float,
+    ) -> None:
+        self._smoothing_worker = None
+        self._finish_ui_run_state()
+        self._apply_smoothing_result(post_masks, pp_report, sync_res, structure_stats, best_slices)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(100)
+        self.status_lbl.setText(f"Smoothed {len(self._post_masks)} structures in {elapsed_s:.2f} s")
+
+    def _on_smoothing_cancelled(self) -> None:
+        self._smoothing_worker = None
+        self._finish_ui_run_state()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.status_lbl.setText("Contour smoothing cancelled.")
+
+    def _on_smoothing_failed(self, msg: str) -> None:
+        self._smoothing_worker = None
+        self._finish_ui_run_state()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.status_lbl.setText(f"Contour smoothing failed: {msg}")
+        QMessageBox.warning(self, "Smoothing Error", msg)
+
+    def apply_smoothing_sync(self, *, sync_case: bool = True) -> None:
+        """Synchronously re-apply contour post-processing on cached raw masks."""
+        if not self._raw_masks or self._ct_hu is None:
+            self._post_masks.clear()
+            self._structure_stats.clear()
+            self._best_slice_cache.clear()
+            self._postprocess_report = None
+            self._display_label_dirty = True
+            self._preview_legend_key = None
+            self._update_qc_and_postprocess_labels()
+            self._populate_table()
+            self._redraw_preview(immediate=True)
+            return
+
+        pp_cfg = self._build_postprocess_config()
+        body_lid = self._infer_body_lid(self._entries, self._raw_masks, self._raw_body_mask_zyx)
+        post_masks, pp_report, upd_body_zyx = _apply_contour_postprocess(
+            self._raw_masks,
+            self._entries,
+            self._ct_spacing,
+            pp_cfg,
+            body_mask_zyx=self._raw_body_mask_zyx,
+            body_lid=body_lid,
+        )
+        sync_res: dict[str, Any] | None = None
+        if sync_case and self._mouseseg_output is not None:
+            sync_res = self._sync_case_files_for_bundle(
+                self._mouseseg_output,
+                self._last_ct_nifti_unmodified,
+                post_masks,
+                upd_body_zyx,
+                self._ct_spacing,
+                pp_report,
+                ct_nifti_path=self._last_ct_nifti_path,
+                nifti_qfac=self._last_nifti_qfac,
+                max_workers=pp_cfg.max_workers,
+            )
+        stats, best_slices = _compute_all_structure_stats(
+            post_masks,
+            self._ct_hu,
+            self._ct_spacing,
+            sorted(self._entries),
+        )
+        self._apply_smoothing_result(post_masks, pp_report, sync_res, stats, best_slices)
+
+    def reapply_postprocessing(self, *, sync_case: bool = True) -> None:
+        """Re-apply contour smoothing, island cleanup, largest-CC, and 3D holes on cached raw masks."""
+        self.apply_smoothing_sync(sync_case=sync_case)
 
     def _populate_table(self) -> None:
         self._updating_table = True
         lids = sorted(self._entries)
         self.table.setRowCount(len(lids))
+        missing_lids = [lid for lid in lids if lid not in self._structure_stats]
+        if missing_lids and self._post_masks and self._ct_hu is not None:
+            computed, _ = _compute_all_structure_stats(
+                self._post_masks, self._ct_hu, self._ct_spacing, missing_lids
+            )
+            self._structure_stats.update(computed)
+
         for row, lid in enumerate(lids):
             ent = self._entries[lid]
-            mask = self._post_masks.get(lid)
-            stats = (
-                seg_engine.compute_structure_metrics(self._ct_hu, mask, self._ct_spacing)
-                if (mask is not None and self._ct_hu is not None)
-                else {"volume_mm3": 0.0, "volume_cc": 0.0, "mean_hu": 0.0}
-            )
+            stats = self._structure_stats.get(lid) or {
+                "voxels": 0,
+                "volume_mm3": 0.0,
+                "volume_cc": 0.0,
+                "mean_hu": 0.0,
+            }
             chk = QTableWidgetItem()
             chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             chk.setCheckState(Qt.Checked if ent["import"] else Qt.Unchecked)
@@ -1649,13 +2214,16 @@ class AutoSegmentationPanel(BasePanel):
     def _refresh_set_ptv_combo(self) -> None:
         prev = self.set_ptv_combo.currentText()
         names = [self._entries[lid]["name"] for lid in sorted(self._entries) if self._entries[lid]["import"]]
-        non_empty_names = [
-            self._entries[lid]["name"]
-            for lid in sorted(self._entries)
-            if self._entries[lid]["import"]
-            and self._post_masks.get(lid) is not None
-            and np.any(self._post_masks[lid])
-        ]
+        non_empty_names: list[str] = []
+        for lid in sorted(self._entries):
+            if not self._entries[lid]["import"]:
+                continue
+            st = self._structure_stats.get(lid)
+            if st is not None:
+                if int(st.get("voxels", 0)) > 0:
+                    non_empty_names.append(self._entries[lid]["name"])
+            elif lid in self._post_masks and np.any(self._post_masks[lid]):
+                non_empty_names.append(self._entries[lid]["name"])
         self.set_ptv_combo.blockSignals(True)
         self.set_ptv_combo.clear()
         self.set_ptv_combo.addItem("(Keep current)")
@@ -1687,11 +2255,15 @@ class AutoSegmentationPanel(BasePanel):
             return
         if col == 0:
             ent["import"] = item.checkState() == Qt.Checked
+            self._display_label_dirty = True
+            self._preview_legend_key = None
             self._refresh_set_ptv_combo()
             self._redraw_preview()
         elif col == 2:
             cleaned = item.text().strip() or f"Organ_{lid}"
             ent["name"] = cleaned
+            self._display_lut_dirty = True
+            self._preview_legend_key = None
             self._refresh_set_ptv_combo()
             self._redraw_preview()
         elif col == 3:
@@ -1703,12 +2275,28 @@ class AutoSegmentationPanel(BasePanel):
         lid_item = self.table.item(row, 0)
         if lid_item is None:
             return
-        mask = self._post_masks.get(int(lid_item.data(Qt.UserRole)))
-        if mask is None or not np.any(mask):
+        lid = int(lid_item.data(Qt.UserRole))
+        st = self._structure_stats.get(lid)
+        if st is not None and int(st.get("voxels", 0)) <= 0:
             return
         axis = self.orient_combo.currentIndex()
         proj_axes = tuple(i for i in range(3) if i != axis)
-        counts = np.count_nonzero(mask, axis=proj_axes)
+        if (
+            isinstance(self._post_masks, _LabelVolumeMaskMap)
+            and self._post_masks.label_vol is not None
+            and lid not in self._post_masks._extra
+        ):
+            lv = self._post_masks.label_vol
+            counts = (
+                np.count_nonzero(lv > 0, axis=proj_axes)
+                if (self._post_masks.body_lid is not None and lid == self._post_masks.body_lid)
+                else np.count_nonzero(lv == lid, axis=proj_axes)
+            )
+        else:
+            mask = self._post_masks.get(lid)
+            if mask is None or not np.any(mask):
+                return
+            counts = np.count_nonzero(mask, axis=proj_axes)
         if counts.max() > 0:
             self.slice_slider.setValue(int(np.argmax(counts)))
 
@@ -1717,8 +2305,13 @@ class AutoSegmentationPanel(BasePanel):
         out: dict[str, np.ndarray] = {}
         for lid in sorted(self._entries):
             ent = self._entries[lid]
+            if not ent["import"] or lid not in self._post_masks:
+                continue
+            st = self._structure_stats.get(lid)
+            if st is not None and int(st.get("voxels", 0)) <= 0:
+                continue
             mask = self._post_masks.get(lid)
-            if ent["import"] and mask is not None and np.any(mask):
+            if mask is not None and (st is not None or np.any(mask)):
                 out[ent["name"]] = mask
         return out
 
@@ -1816,6 +2409,15 @@ class AutoSegmentationPanel(BasePanel):
         self._raw_masks.clear()
         self._post_masks.clear()
         self._entries.clear()
+        self._structure_stats.clear()
+        self._best_slice_cache.clear()
+        self._display_label_zyx = None
+        self._display_label_dirty = True
+        self._display_lut_dirty = True
+        self._display_rgb_lut = None
+        self._display_fill_lut = None
+        self._display_remap = None
+        self._preview_legend_key = None
         self._mouseseg_output = None
         self._raw_body_mask_zyx = None
         self._last_case_dir = ""
@@ -1832,6 +2434,22 @@ class AutoSegmentationPanel(BasePanel):
         self._update_qc_and_postprocess_labels()
         self._update_kv_action_buttons()
 
+    def _current_ct_signature(self) -> tuple[Any, ...] | None:
+        ct = getattr(self.app, "ct_panel", None) if self.app is not None else None
+        img = getattr(ct, "image", None) if ct is not None else None
+        if img is None:
+            return None
+        mtime = int(img.GetMTime()) if hasattr(img, "GetMTime") else 0
+        if hasattr(ct, "F") and hasattr(ct, "G") and hasattr(ct, "N"):
+            fgn = (
+                tuple(float(v) for v in ct.F),
+                tuple(float(v) for v in ct.G),
+                tuple(float(v) for v in ct.N),
+            )
+        else:
+            fgn = self.workspace.ct_source_info().get("fgn")
+        return (id(img), mtime, fgn)
+
     def _sync_ct_volume(self) -> None:
         ct = getattr(self.app, "ct_panel", None) if self.app is not None else None
         img = getattr(ct, "image", None) if ct is not None else None
@@ -1839,24 +2457,34 @@ class AutoSegmentationPanel(BasePanel):
         if img is None:
             self._ct_hu = None
             self._ct_image_id = None
+            self._cached_ct_signature = None
             self._clear_segmentation_outputs()
             self.slice_slider.setRange(0, 0)
             self.slice_lbl.setText("0 / 0")
             self.status_lbl.setText("Load a CT volume to run preclinical segmentation.")
             self._populate_table()
+            self._dirty = True
             return
-        if img_id == self._ct_image_id and self._ct_hu is not None:
+        sig = self._current_ct_signature()
+        if sig is not None and sig == self._cached_ct_signature and self._ct_hu is not None:
             return
         vol_info = self.workspace.ct_volume()
         if vol_info is None:
             return
         hu, sp, orig = vol_info
-        if self._ct_image_id is not None and img_id != self._ct_image_id:
+        prev_shape = self._ct_hu.shape if self._ct_hu is not None else None
+        new_ct = self._ct_image_id is not None and img_id != self._ct_image_id
+        if new_ct:
             self._clear_segmentation_outputs()
             self._populate_table()
         self._ct_hu, self._ct_spacing, self._ct_origin = hu, sp, orig
         self._ct_image_id = img_id
-        self._reset_slice_slider(center=True)
+        self._cached_ct_signature = sig
+        self._dirty = True
+        if prev_shape != hu.shape or new_ct or self._ct_image_id is None:
+            self._reset_slice_slider(center=True)
+        elif self.slice_slider.maximum() != max(0, self._axis_dim() - 1):
+            self._reset_slice_slider(center=True)
         z, y, x = hu.shape
         if not self._post_masks:
             self.status_lbl.setText(f"Ready · CT {x}×{y}×{z} ({sp[0]:.3g}×{sp[1]:.3g}×{sp[2]:.3g} mm)")
@@ -1884,14 +2512,33 @@ class AutoSegmentationPanel(BasePanel):
         if not self._post_masks or self._ct_hu is None:
             return
         axis = self.orient_combo.currentIndex()
+        cached_idx = self._best_slice_cache.get(axis)
+        if cached_idx is not None:
+            n = self._axis_dim()
+            if n > 0:
+                self.slice_slider.setValue(max(0, min(n - 1, int(cached_idx))))
+            return
         proj_axes = tuple(i for i in range(3) if i != axis)
-        non_body = [m for lid, m in self._post_masks.items() if "body" not in self._entries[lid]["name"].lower() and np.any(m)]
-        target_list = non_body or [m for m in self._post_masks.values() if np.any(m)]
+        if isinstance(self._post_masks, _LabelVolumeMaskMap) and self._post_masks.label_vol is not None and not self._post_masks._extra:
+            lv = self._post_masks.label_vol
+            body_lid = self._post_masks.body_lid
+            non_body = (lv > 0) & (lv != body_lid) if body_lid is not None else (lv > 0)
+            target = non_body if np.any(non_body) else (lv > 0)
+            score = np.count_nonzero(target, axis=proj_axes)
+            if int(np.max(score)) > 0:
+                best = int(np.argmax(score))
+                self._best_slice_cache[axis] = best
+                self.slice_slider.setValue(best)
+            return
+        non_body_l = [m for lid, m in self._post_masks.items() if "body" not in self._entries[lid]["name"].lower() and np.any(m)]
+        target_list = non_body_l or [m for m in self._post_masks.values() if np.any(m)]
         if not target_list:
             return
         score = sum(np.count_nonzero(m, axis=proj_axes) for m in target_list)
         if int(np.max(score)) > 0:
-            self.slice_slider.setValue(int(np.argmax(score)))
+            best = int(np.argmax(score))
+            self._best_slice_cache[axis] = best
+            self.slice_slider.setValue(best)
 
     def _on_orientation_changed(self) -> None:
         self._reset_slice_slider(center=True)
@@ -1915,23 +2562,167 @@ class AutoSegmentationPanel(BasePanel):
             return vol[:, idx, :]
         return vol[:, :, idx]
 
-    def _redraw_preview(self) -> None:
-        if not self.isVisible():
-            self._dirty = True
-            return
-        self._dirty = False
-        self.figure.clear()
-        ax = self.figure.add_subplot(111)
-        c = apply_mpl_theme(self.figure, ax)
-        ax.grid(False)
+    def _ensure_display_caches(self) -> None:
+        if self._display_label_dirty:
+            checked_lids = [
+                lid for lid in sorted(self._entries)
+                if self._entries[lid]["import"] and lid in self._post_masks
+            ]
+            self._display_names = {}
+            self._display_colors = {}
+            if not checked_lids:
+                self._display_label_zyx = None
+                self._display_remap = None
+            elif (
+                isinstance(self._post_masks, _LabelVolumeMaskMap)
+                and self._post_masks.label_vol is not None
+                and not self._post_masks._extra
+                and all(lid <= 255 for lid in checked_lids)
+            ):
+                self._display_label_zyx = self._post_masks.label_vol
+                body_lid = self._post_masks.body_lid
+                all_checked = all(
+                    (lid in self._entries and self._entries[lid]["import"])
+                    for lid in self._post_masks
+                )
+                if all_checked:
+                    self._display_remap = None
+                else:
+                    body_checked = bool(
+                        body_lid is not None
+                        and body_lid <= 255
+                        and body_lid in self._entries
+                        and self._entries[body_lid]["import"]
+                    )
+                    remap = np.zeros(256, dtype=np.uint8)
+                    for lid in self._post_masks:
+                        if lid <= 255:
+                            if lid in self._entries and self._entries[lid]["import"]:
+                                remap[lid] = np.uint8(lid)
+                            elif body_checked and body_lid is not None:
+                                remap[lid] = np.uint8(body_lid)
+                    self._display_remap = remap
+                for lid in checked_lids:
+                    self._display_names[lid] = self._entries[lid]["name"]
+                    self._display_colors[lid] = legible_color(self._entries[lid]["color"])
+            else:
+                sample = next(iter(self._post_masks.values()))
+                disp = np.zeros(sample.shape, dtype=np.uint8)
+                ordered = sorted(
+                    checked_lids,
+                    key=lambda k: int((self._structure_stats.get(k) or {}).get("voxels", 0)),
+                    reverse=True,
+                )
+                for idx_disp, lid in enumerate(ordered, start=1):
+                    disp_id = lid if (1 <= lid <= 255 and len(ordered) <= 255 and max(ordered) <= 255) else min(255, idx_disp)
+                    m = self._post_masks[lid]
+                    disp[np.asarray(m) > 0] = np.uint8(disp_id)
+                    self._display_names[disp_id] = self._entries[lid]["name"]
+                    self._display_colors[disp_id] = legible_color(self._entries[lid]["color"])
+                self._display_label_zyx = disp
+                self._display_remap = None
+            self._display_label_dirty = False
+            self._display_lut_dirty = True
 
+        if self._display_lut_dirty:
+            if not self._display_names and self._display_label_zyx is not None:
+                for lid in sorted(self._entries):
+                    if self._entries[lid]["import"] and lid in self._post_masks and lid <= 255:
+                        self._display_names[lid] = self._entries[lid]["name"]
+                        self._display_colors[lid] = legible_color(self._entries[lid]["color"])
+            max_disp = max(self._display_names.keys(), default=0)
+            rgb_lut = np.zeros((max_disp + 1, 3), dtype=np.float32)
+            fill_lut = np.zeros(max_disp + 1, dtype=np.float32)
+            for disp_id, name in self._display_names.items():
+                col = legible_color(
+                    self._entries[disp_id]["color"] if disp_id in self._entries else self._display_colors[disp_id]
+                )
+                self._display_colors[disp_id] = col
+                if disp_id in self._entries:
+                    self._display_names[disp_id] = self._entries[disp_id]["name"]
+                rgb_lut[disp_id, 0] = float(col[0])
+                rgb_lut[disp_id, 1] = float(col[1])
+                rgb_lut[disp_id, 2] = float(col[2])
+                fill_lut[disp_id] = 0.28 if "body" in self._display_names[disp_id].lower() else 0.45
+            self._display_rgb_lut = rgb_lut
+            self._display_fill_lut = fill_lut
+            self._display_lut_dirty = False
+
+    def _compose_overlay_rgba(
+        self,
+        axis: int,
+        idx: int,
+        alpha: float,
+    ) -> tuple[np.ndarray | None, tuple[int, ...]]:
+        if alpha <= 0.0:
+            return None, ()
+        self._ensure_display_caches()
+        if self._display_label_zyx is None or self._display_rgb_lut is None or self._display_fill_lut is None:
+            return None, ()
+
+        lbl_slice = self._extract_2d(self._display_label_zyx, axis, idx)
+        if self._display_remap is not None:
+            lbl_2d = self._display_remap[lbl_slice]
+        else:
+            lbl_2d = np.ascontiguousarray(lbl_slice)
+
+        if not np.any(lbl_2d):
+            return None, ()
+
+        n_lut = self._display_rgb_lut.shape[0]
+        lut_rgba = np.empty((n_lut, 4), dtype=np.float32)
+        lut_rgba[:, :3] = self._display_rgb_lut
+        lut_rgba[:, 3] = self._display_fill_lut * np.float32(alpha)
+        lut_rgba[0, :] = 0.0
+
+        rgba = lut_rgba[lbl_2d]
+        h, w = lbl_2d.shape
+        edge = np.zeros((h, w), dtype=bool)
+        if h > 1:
+            dy = lbl_2d[1:, :] != lbl_2d[:-1, :]
+            edge[1:, :] |= dy
+            edge[:-1, :] |= dy
+        if w > 1:
+            dx = lbl_2d[:, 1:] != lbl_2d[:, :-1]
+            edge[:, 1:] |= dx
+            edge[:, :-1] |= dx
+        edge &= lbl_2d > 0
+        if np.any(edge):
+            rgba[edge, 3] = np.float32(min(1.0, float(alpha) * 1.6 + 0.35))
+
+        counts = np.bincount(lbl_2d.ravel(), minlength=n_lut)
+        present_ids = tuple(int(i) for i in (np.flatnonzero(counts[1:]) + 1) if int(i) in self._display_names)
+        return rgba, present_ids
+
+    def _render_preview_now(self) -> None:
+        self._dirty = False
         if self._ct_hu is None:
-            ax.set_xticks([])
-            ax.set_yticks([])
-            ax.text(0.5, 0.5, "Load a CT volume to preview slices and segmented contours",
-                    ha="center", va="center", transform=ax.transAxes, color=c["muted"])
-            safe_tight_layout(self.figure, self.canvas)
-            self.canvas.draw_idle()
+            if self._preview_layout_key != ("empty",) or self._preview_ax is None:
+                self.figure.clear()
+                ax = self.figure.add_subplot(111)
+                c = apply_mpl_theme(self.figure, ax)
+                ax.grid(False)
+                ax.set_xticks([])
+                ax.set_yticks([])
+                ax.text(
+                    0.5,
+                    0.5,
+                    "Load a CT volume to preview slices and segmented contours",
+                    ha="center",
+                    va="center",
+                    transform=ax.transAxes,
+                    color=c["muted"],
+                )
+                self._preview_ax = ax
+                self._ct_im = None
+                self._ovl_im = None
+                self._seed_marker = None
+                self._seed_marker_bg = None
+                self._preview_title = None
+                self._preview_legend = None
+                self._preview_legend_key = None
+                self._preview_layout_key = ("empty",)
+                safe_tight_layout(self.figure, self.canvas)
             return
 
         axis = self.orient_combo.currentIndex()
@@ -1949,36 +2740,101 @@ class AutoSegmentationPanel(BasePanel):
         preset = _WINDOW_PRESETS.get(self.win_combo.currentText())
         if preset is None:
             fg = sl_hu[sl_hu > -950.0]
-            vmin, vmax = (np.percentile(fg, [1.0, 99.5]) if fg.size >= 16 else (float(sl_hu.min()), float(sl_hu.max()) + 1.0))
+            vmin, vmax = (
+                np.percentile(fg, [1.0, 99.5])
+                if fg.size >= 16
+                else (float(sl_hu.min()), float(sl_hu.max()) + 1.0)
+            )
         else:
             vmin, vmax = preset
 
-        ax.imshow(sl_hu, cmap="gray", vmin=float(vmin), vmax=float(vmax), origin=origin, extent=extent, aspect="equal", interpolation="bilinear")
+        layout_key = (axis, self._ct_hu.shape, self._ct_spacing, theme.current_colors().get("bg"))
+        if (
+            self._preview_ax is None
+            or self._ct_im is None
+            or self._ovl_im is None
+            or self._seed_marker is None
+            or self._preview_layout_key != layout_key
+        ):
+            self.figure.clear()
+            ax = self.figure.add_subplot(111)
+            c = apply_mpl_theme(self.figure, ax)
+            ax.grid(False)
+            self._ct_im = ax.imshow(
+                sl_hu,
+                cmap="gray",
+                vmin=float(vmin),
+                vmax=float(vmax),
+                origin=origin,
+                extent=extent,
+                aspect="equal",
+                interpolation="bilinear",
+            )
+            empty_rgba = np.zeros((*sl_hu.shape, 4), dtype=np.float32)
+            self._ovl_im = ax.imshow(
+                empty_rgba,
+                origin=origin,
+                extent=extent,
+                aspect="equal",
+                interpolation="nearest",
+            )
+            self._ovl_im.set_visible(False)
+            (self._seed_marker_bg,) = ax.plot(
+                [], [], marker="+", color="#fbbf24", markersize=13, markeredgewidth=2.8, zorder=10, linestyle="None"
+            )
+            (self._seed_marker,) = ax.plot(
+                [], [], marker="+", color="#22d3ee", markersize=11, markeredgewidth=1.6, zorder=11, linestyle="None"
+            )
+            self._seed_marker_bg.set_visible(False)
+            self._seed_marker.set_visible(False)
+            ax.set_xlabel(xlab)
+            ax.set_ylabel(ylab)
+            self._preview_title = ax.set_title(
+                f"{self.orient_combo.currentText()} Slice {idx + 1} / {self._axis_dim()}", pad=6
+            )
+            self._preview_ax = ax
+            self._preview_legend = None
+            self._preview_legend_key = None
+            self._preview_layout_key = layout_key
+            safe_tight_layout(self.figure, self.canvas)
+        else:
+            c = theme.current_colors()
+            self._ct_im.set_data(sl_hu)
+            self._ct_im.set_clim(float(vmin), float(vmax))
+            if self._preview_title is not None:
+                self._preview_title.set_text(
+                    f"{self.orient_combo.currentText()} Slice {idx + 1} / {self._axis_dim()}"
+                )
 
         alpha = float(self.opacity_slider.value()) / 100.0
-        checked_lids = [lid for lid in sorted(self._entries) if self._entries[lid]["import"] and lid in self._post_masks]
-        # Paint larger structures (e.g. Mouse_Body) first so internal organs remain clearly visible on top
-        ordered_lids = sorted(checked_lids, key=lambda k: int(np.count_nonzero(self._post_masks[k])), reverse=True)
+        rgba, present_ids = self._compose_overlay_rgba(axis, idx, alpha)
+        if rgba is not None:
+            self._ovl_im.set_data(rgba)
+            self._ovl_im.set_visible(True)
+        else:
+            self._ovl_im.set_visible(False)
 
-        if ordered_lids and alpha > 0.0:
-            rgba = np.zeros((*sl_hu.shape, 4), dtype=np.float32)
-            handles: list[Line2D] = []
-            xs = np.linspace(extent[0], extent[1], sl_hu.shape[1])
-            ys = np.linspace(extent[3], extent[2], sl_hu.shape[0]) if origin == "upper" else np.linspace(extent[2], extent[3], sl_hu.shape[0])
-            for lid in ordered_lids:
-                m2d = self._extract_2d(self._post_masks[lid], axis, idx) > 0
-                if not np.any(m2d):
-                    continue
-                col = legible_color(self._entries[lid]["color"])
-                fill_a = alpha * (0.28 if "body" in self._entries[lid]["name"].lower() else 0.52)
-                rgba[m2d, 0], rgba[m2d, 1], rgba[m2d, 2], rgba[m2d, 3] = col[0], col[1], col[2], fill_a
-                if not np.all(m2d):
-                    ax.contour(xs, ys, m2d.astype(np.float32), levels=[0.5], colors=[col], linewidths=1.35)
-                handles.append(Line2D([0], [0], color=col, lw=2.2, label=self._entries[lid]["name"]))
-            ax.imshow(rgba, origin=origin, extent=extent, aspect="equal", interpolation="nearest")
-            if handles:
-                ax.legend(handles=handles, loc="upper right", frameon=True, facecolor=c["card"], edgecolor=c["border"], labelcolor=c["text"])
+        if present_ids != self._preview_legend_key:
+            self._preview_legend_key = present_ids
+            if present_ids:
+                handles = [
+                    Line2D([0], [0], color=self._display_colors[lid], lw=2.2, label=self._display_names[lid])
+                    for lid in present_ids
+                ]
+                self._preview_legend = self._preview_ax.legend(
+                    handles=handles,
+                    loc="upper right",
+                    frameon=True,
+                    facecolor=c["card"],
+                    edgecolor=c["border"],
+                    labelcolor=c["text"],
+                )
+            else:
+                if self._preview_legend is not None:
+                    self._preview_legend.remove()
+                    self._preview_legend = None
 
+        show_seed = False
         if self._tumor_seed_zyx is not None:
             sz_i, sy_i, sx_i = self._tumor_seed_zyx
             if abs(int(self._tumor_seed_zyx[axis]) - idx) <= 1:
@@ -1988,24 +2844,61 @@ class AutoSegmentationPanel(BasePanel):
                     mx, my = (sx_i + 0.5) * sx, (sz_i + 0.5) * sz
                 else:
                     mx, my = (sy_i + 0.5) * sy, (sz_i + 0.5) * sz
-                ax.plot([mx], [my], marker="+", color="#fbbf24", markersize=13, markeredgewidth=2.8, zorder=10)
-                ax.plot([mx], [my], marker="+", color="#22d3ee", markersize=11, markeredgewidth=1.6, zorder=11)
+                self._seed_marker_bg.set_data([mx], [my])
+                self._seed_marker.set_data([mx], [my])
+                show_seed = True
+        self._seed_marker_bg.set_visible(show_seed)
+        self._seed_marker.set_visible(show_seed)
 
-        ax.set_xlabel(xlab)
-        ax.set_ylabel(ylab)
-        ax.set_title(f"{self.orient_combo.currentText()} Slice {idx + 1} / {self._axis_dim()}", pad=6)
-        safe_tight_layout(self.figure, self.canvas)
+    def flush_preview(self, *, sync_draw: bool = False) -> None:
+        """Render any pending coalesced preview update immediately."""
+        self._preview_timer.stop()
+        self._preview_pending = False
+        if not self.isVisible():
+            self._dirty = True
+            return
+        self._render_preview_now()
+        if sync_draw:
+            self.canvas.draw()
+        else:
+            self.canvas.draw_idle()
+
+    def _redraw_preview(self, *_args: Any, immediate: bool | None = None) -> None:
+        if not self.isVisible():
+            self._dirty = True
+            return
+        if immediate is None:
+            immediate = not (self.slice_slider.isSliderDown() or self.opacity_slider.isSliderDown())
+        if not immediate:
+            self._preview_pending = True
+            self._preview_timer.start()
+            return
+        self._preview_timer.stop()
+        self._preview_pending = False
+        self._render_preview_now()
         self.canvas.draw_idle()
+
+    def on_activated(self) -> None:
+        """Activate tab using cached CT signature to avoid redundant 3D copies."""
+        sig = self._current_ct_signature()
+        if sig is not None and sig == self._cached_ct_signature and self._ct_hu is not None:
+            if self._dirty:
+                self._redraw_preview(immediate=True)
+            return
+        self._sync_ct_volume()
+        if self._dirty or self._ct_hu is not None:
+            self._redraw_preview(immediate=True)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        self._sync_ct_volume()
-        if self._dirty or self._ct_hu is not None:
-            self._redraw_preview()
+        self.on_activated()
 
     def closeEvent(self, event) -> None:
+        self._preview_timer.stop()
         if self._cancel_event is not None:
             self._cancel_event.set()
+        if self._smoothing_worker is not None and self._smoothing_worker.isRunning():
+            self._smoothing_worker.wait(1500)
         super().closeEvent(event)
 
     def is_ready(self) -> tuple[bool, str]:
@@ -2022,12 +2915,13 @@ class AutoSegmentationPanel(BasePanel):
             if img is None:
                 self._ct_hu = None
                 self._ct_image_id = None
+                self._cached_ct_signature = None
                 self.status_lbl.setText("Load a CT volume to run preclinical segmentation.")
         if not self.isVisible():
             self._dirty = True
             return
         self._sync_ct_volume()
-        self._redraw_preview()
+        self._redraw_preview(immediate=True)
 
     def save_state(
         self,
@@ -2199,6 +3093,7 @@ class AutoSegmentationPanel(BasePanel):
             self._postprocess_report = dict(state["postprocess_report"])
 
         self._ct_image_id = None
+        self._cached_ct_signature = None
         saved_case_dir = self._last_case_dir
         saved_dose_dir = self._last_dose_ready_dir
         saved_oqc = self._orientation_qc
@@ -2223,13 +3118,14 @@ class AutoSegmentationPanel(BasePanel):
             if npz_path.is_file():
                 try:
                     saved_entries = state.get("entries") or {}
+                    loaded_dict: dict[int, np.ndarray] = {}
                     with np.load(npz_path) as bundle:
                         for k in bundle.files:
                             lid = int(k)
                             arr = np.asarray(bundle[k], dtype=np.uint8)
                             if arr.shape != self._ct_hu.shape:
                                 continue
-                            self._raw_masks[lid] = arr
+                            loaded_dict[lid] = arr
                             meta = saved_entries.get(str(lid)) or {}
                             name = str(meta.get("name") or f"Organ_{lid}")
                             raw_col = meta.get("color") or seg_engine.default_label_color(lid)
@@ -2241,10 +3137,12 @@ class AutoSegmentationPanel(BasePanel):
                                 "import": bool(meta.get("import", True)),
                                 "largest_cc": bool(meta.get("largest_cc", default_lcc)),
                             }
-                    if self._raw_masks:
+                    if loaded_dict:
+                        body_lid = self._infer_body_lid(self._entries, loaded_dict, None)
+                        self._raw_masks = _pack_masks_to_vol_map(loaded_dict, body_lid=body_lid)
                         if seg_engine.MOUSESEG_BODY_LABEL_ID in self._raw_masks:
                             self._raw_body_mask_zyx = self._raw_masks[seg_engine.MOUSESEG_BODY_LABEL_ID]
-                        self.reapply_postprocessing(sync_case=False)
+                        self.apply_smoothing_sync(sync_case=False)
                         self.progress_bar.setRange(0, 100)
                         self.progress_bar.setValue(100)
                         self.status_lbl.setText(f"Segmented {len(self._post_masks)} structures (restored)")
@@ -2259,6 +3157,6 @@ class AutoSegmentationPanel(BasePanel):
             self.workspace.set_kv_dose_prep(self._last_dose_ready_dir, summary=self._dose_prep_summary)
 
         if self.isVisible():
-            self._redraw_preview()
+            self._redraw_preview(immediate=True)
         else:
             self._dirty = True

@@ -59,6 +59,11 @@ _PALETTE: tuple[tuple[float, float, float], ...] = (
 )
 
 
+def default_cpu_threads() -> int:
+    """Return the default 4-core CPU budget capped by available logical cores."""
+    return min(4, max(1, os.cpu_count() or 4))
+
+
 @dataclass
 class SegmentationConfig:
     """Plain configuration bundle for a 3D segmentation run."""
@@ -74,7 +79,7 @@ class SegmentationConfig:
     hu_max: float = 1000.0
     remove_bed: bool = True
     device: str = "cpu"
-    cpu_threads: int = 2
+    cpu_threads: int = field(default_factory=default_cpu_threads)
     full_volume: bool = False
     patch_xyz: tuple[int, int, int] = (96, 96, 96)
     overlap: float = 0.25
@@ -574,7 +579,7 @@ def _build_monai_from_state_dict(
 
 
 def build_pytorch_predictor(
-    model_path: str | Path, *, device: str = "cpu", cpu_threads: int = 2, arch_hint: str = "Auto / TorchScript", fallback_out_channels: int = 2
+    model_path: str | Path, *, device: str = "cpu", cpu_threads: int = 4, arch_hint: str = "Auto / TorchScript", fallback_out_channels: int = 2
 ) -> Callable[[np.ndarray], np.ndarray]:
     """Load a TorchScript, pickled ``nn.Module``, or MONAI ``state_dict`` checkpoint."""
     import torch
@@ -616,7 +621,7 @@ def build_pytorch_predictor(
     return _predict
 
 
-def build_onnx_predictor(model_path: str | Path, *, cpu_threads: int = 2) -> tuple[Callable[[np.ndarray], np.ndarray], int]:
+def build_onnx_predictor(model_path: str | Path, *, cpu_threads: int = 4) -> tuple[Callable[[np.ndarray], np.ndarray], int]:
     """Create a CPU ``onnxruntime.InferenceSession`` predictor and spatial divisor."""
     import onnxruntime as ort
 
@@ -637,7 +642,7 @@ def run_cli_segmentation(
     *,
     model_path: str = "",
     cli_command: str = "",
-    cpu_threads: int = 2,
+    cpu_threads: int = 4,
     progress_cb: Callable[[int, int], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> np.ndarray:
@@ -1061,6 +1066,7 @@ class MouseSegRunOutput:
     report: dict[str, Any] = field(default_factory=dict)
     postprocess_report: dict[str, Any] | None = None
     gtv_filter_qc: dict[str, Any] | None = None
+    visceral_gtv_filter_qc: dict[str, Any] | None = None
 
 
 def _current_mouseseg_root() -> Path:
@@ -1138,7 +1144,7 @@ def get_last_mouseseg_output() -> MouseSegRunOutput | None:
 
 def get_mouseseg_engine(
     onnx_path: str | Path | None = None,
-    intra_op_threads: int = 8,
+    intra_op_threads: int = 4,
     inter_op_threads: int = 1,
     graph_opt_level: str = "all",
     batch_size: int = 16,
@@ -1379,6 +1385,329 @@ def _filter_gtv_components(
     }
 
 
+def _load_hu_native_for_seg(
+    ct_path: str | Path | None,
+    expected_shape: tuple[int, int, int],
+) -> np.ndarray | None:
+    """Load native CT HU volume matching ``expected_shape`` if available."""
+    if not ct_path:
+        return None
+    p = Path(ct_path)
+    if not p.is_file():
+        return None
+    import nibabel as nib
+
+    img = nib.load(str(p))
+    arr = np.asanyarray(img.dataobj)
+    if arr.ndim > 3:
+        arr = arr.reshape(arr.shape[:3])
+    if tuple(arr.shape) != tuple(expected_shape):
+        return None
+    return np.asarray(arr, dtype=np.float32)
+
+
+def _find_label_id_by_name(
+    labels: Mapping[int, Mapping[str, Any]] | None,
+    target_names: set[str],
+    default_id: int | None = None,
+) -> int | None:
+    if labels:
+        for cid, meta in labels.items():
+            nm = str((meta or {}).get("name") or "").strip().lower().replace(" ", "_")
+            if nm in target_names:
+                return int(cid)
+    return default_id
+
+
+def _suppress_visceral_false_positive_gtv(
+    seg_native: np.ndarray,
+    *,
+    hu_native: np.ndarray | None = None,
+    body_mask_native: np.ndarray | None = None,
+    spacing_xyz: tuple[float, float, float] = (0.2, 0.2, 0.2),
+    labels: Mapping[int, Mapping[str, Any]] | None = None,
+    tumor_id: int = 12,
+    seed_ijk: tuple[int, int, int] | None = None,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Reassign contrast-filled bladder GTV false positives to ``bladder`` and drop deep visceral false positives.
+
+    Always honors an explicit user ``seed_ijk`` if it points inside (or within 1 voxel of)
+    a tumor component.
+    """
+    seg_arr = np.asarray(seg_native, dtype=np.uint8)
+    was_4d = seg_arr.ndim > 3
+    orig_shape = seg_arr.shape
+    seg3 = seg_arr.reshape(orig_shape[:3]) if was_4d else seg_arr
+
+    tum_mask = seg3 == int(tumor_id)
+    if not np.any(tum_mask):
+        return seg_arr, {
+            "applied": False,
+            "reassigned_to_bladder_voxels": 0,
+            "rejected_visceral_voxels": 0,
+            "components": [],
+        }
+
+    lbl_map = labels if labels else MOUSESEG_12CLASS_LABELS
+    bladder_id = _find_label_id_by_name(lbl_map, {"bladder"}, default_id=1)
+    trachea_id = _find_label_id_by_name(lbl_map, {"trachea", "airway"}, default_id=9)
+    bone_id = _find_label_id_by_name(lbl_map, {"bone", "skeleton", "spine"}, default_id=10)
+    visc_names = {"bladder", "lung", "lungs", "heart", "liver", "intestine", "bowel", "kidney", "kidneys", "spleen", "stomach"}
+    deep_visc_ids = [
+        int(cid)
+        for cid, meta in lbl_map.items()
+        if str((meta or {}).get("name") or "").strip().lower().replace(" ", "_") in visc_names
+    ]
+    if not deep_visc_ids:
+        deep_visc_ids = [1, 2, 3, 4, 5, 6, 7, 8]
+    cran_ids = [
+        int(cid)
+        for cid, meta in lbl_map.items()
+        if str((meta or {}).get("name") or "").strip().lower().replace(" ", "_") in {"lung", "lungs", "heart"}
+    ] or [2, 3]
+    caud_ids = [
+        int(cid)
+        for cid, meta in lbl_map.items()
+        if str((meta or {}).get("name") or "").strip().lower().replace(" ", "_") in {"intestine", "bowel", "kidney", "kidneys"}
+    ] or [5, 6]
+    trunk_visc_ids = [
+        int(cid)
+        for cid, meta in lbl_map.items()
+        if str((meta or {}).get("name") or "").strip().lower().replace(" ", "_") in {"heart", "liver", "intestine", "bowel"}
+    ] or [3, 4, 5]
+
+    struct26 = ndi.generate_binary_structure(3, 3)
+    lbl_t, n_comp = ndi.label(tum_mask, structure=struct26)
+
+    # Honor explicit user seed_ijk: protect whichever component it points into
+    protected_cid: int | None = None
+    if seed_ijk is not None:
+        nx, ny, nz = seg3.shape
+        sx_i = max(0, min(nx - 1, int(round(float(seed_ijk[0])))))
+        sy_i = max(0, min(ny - 1, int(round(float(seed_ijk[1])))))
+        sz_i = max(0, min(nz - 1, int(round(float(seed_ijk[2])))))
+        direct = int(lbl_t[sx_i, sy_i, sz_i])
+        if direct > 0:
+            protected_cid = direct
+        else:
+            patch = lbl_t[max(0, sx_i - 1) : min(nx, sx_i + 2), max(0, sy_i - 1) : min(ny, sy_i + 2), max(0, sz_i - 1) : min(nz, sz_i + 2)]
+            nz_p = patch[patch > 0]
+            if nz_p.size > 0:
+                protected_cid = int(nz_p[0])
+
+    # Build ~0.24-0.32 mm strided physical-mm grid for fast EDT and OAR topology
+    sp = (max(float(spacing_xyz[0]), 1e-4), max(float(spacing_xyz[1]), 1e-4), max(float(spacing_xyz[2]), 1e-4))
+    strides = tuple(
+        max(1, min(dim // 16 if dim >= 32 else 1, int(round(0.28 / sp_ax))))
+        for dim, sp_ax in zip(seg3.shape, sp)
+    )
+    sx, sy, sz = strides
+    sp_c = (sp[0] * sx, sp[1] * sy, sp[2] * sz)
+
+    seg_c = seg3[::sx, ::sy, ::sz]
+    lbl_c = lbl_t[::sx, ::sy, ::sz]
+    hu_c = hu_native[::sx, ::sy, ::sz] if hu_native is not None else None
+
+    if body_mask_native is not None:
+        bm3 = np.asarray(body_mask_native)
+        if bm3.ndim > 3:
+            bm3 = bm3.reshape(bm3.shape[:3])
+        body_c = (bm3[::sx, ::sy, ::sz] > 0) | (seg_c > 0)
+    elif hu_c is not None:
+        fg_c = (hu_c > -450.0) | (seg_c > 0)
+        cc_fg, n_fg = ndi.label(fg_c, structure=ndi.generate_binary_structure(3, 2))
+        if n_fg > 1:
+            anat_ids = np.unique(cc_fg[seg_c > 0])
+            anat_ids = anat_ids[anat_ids > 0]
+            if anat_ids.size > 0:
+                fg_c = np.isin(cc_fg, anat_ids)
+        body_c = fg_c
+    else:
+        body_c = seg_c > 0
+
+    body_c = ndi.binary_fill_holes(body_c)
+    if not np.any(body_c):
+        return seg_arr, {
+            "applied": False,
+            "reassigned_to_bladder_voxels": 0,
+            "rejected_visceral_voxels": 0,
+            "components": [],
+        }
+
+    d_skin_mm = ndi.distance_transform_edt(body_c, sampling=sp_c)
+    coords_b = np.where(body_c)
+    spans_mm = [(int(coords_b[ax].max() - coords_b[ax].min()) + 1) * sp_c[ax] for ax in range(3)]
+    long_ax = int(np.argmax(spans_mm))
+    t_axes = [ax for ax in range(3) if ax != long_ax]
+    ax_u, ax_v = t_axes[0], t_axes[1]
+
+    b_lo = int(coords_b[long_ax].min())
+    b_hi = int(coords_b[long_ax].max())
+    b_span = max(1.0, float(b_hi - b_lo))
+
+    # Cranial-caudal polarity along long_ax
+    cran_m = np.isin(seg_c, cran_ids)
+    caud_m = (seg_c == bladder_id) if (bladder_id is not None and np.any(seg_c == bladder_id)) else np.isin(seg_c, caud_ids)
+    cc_dir: int | None = None
+    if np.any(cran_m) and np.any(caud_m):
+        c_cran = float(np.mean(np.where(cran_m)[long_ax]))
+        c_caud = float(np.mean(np.where(caud_m)[long_ax]))
+        if abs(c_caud - c_cran) > 1.0:
+            cc_dir = 1 if c_caud > c_cran else -1
+
+    # Anatomical Left-Right midline vector perpendicular to Spine -> Viscera (D-V)
+    trunk_sl: list[slice] = [slice(None), slice(None), slice(None)]
+    trunk_sl[long_ax] = slice(b_lo + int(0.25 * b_span), b_lo + max(1, int(0.75 * b_span)))
+    trunk_sl_t = tuple(trunk_sl)
+    spine_m = np.zeros_like(body_c)
+    if bone_id is not None:
+        spine_m[trunk_sl_t] = seg_c[trunk_sl_t] == bone_id
+    visc_m = np.zeros_like(body_c)
+    visc_m[trunk_sl_t] = np.isin(seg_c[trunk_sl_t], trunk_visc_ids)
+    if np.any(spine_m) and np.any(visc_m):
+        su = float(np.mean(np.where(spine_m)[ax_u])) * sp_c[ax_u]
+        sv = float(np.mean(np.where(spine_m)[ax_v])) * sp_c[ax_v]
+        vu = float(np.mean(np.where(visc_m)[ax_u])) * sp_c[ax_u]
+        vv = float(np.mean(np.where(visc_m)[ax_v])) * sp_c[ax_v]
+        dv = np.array([vu - su, vv - sv], dtype=np.float64)
+        nrm = float(np.linalg.norm(dv))
+        dv = (dv / nrm) if nrm > 1e-3 else np.array([0.0, 1.0], dtype=np.float64)
+        lr_vec = np.array([-dv[1], dv[0]], dtype=np.float64)
+        mid_uv = np.array([0.5 * (su + vu), 0.5 * (sv + vv)], dtype=np.float64)
+    else:
+        lr_vec = np.array([1.0, 0.0], dtype=np.float64)
+        mid_uv = np.array(
+            [float(np.mean(coords_b[ax_u])) * sp_c[ax_u], float(np.mean(coords_b[ax_v])) * sp_c[ax_v]],
+            dtype=np.float64,
+        )
+
+    body_lr_proj = (coords_b[ax_u] * sp_c[ax_u] - mid_uv[0]) * lr_vec[0] + (
+        coords_b[ax_v] * sp_c[ax_v] - mid_uv[1]
+    ) * lr_vec[1]
+    lr_half = max(2.0, 0.5 * float(np.percentile(body_lr_proj, 99.0) - np.percentile(body_lr_proj, 1.0)))
+
+    blad_c = (seg_c == bladder_id) if bladder_id is not None else np.zeros_like(body_c)
+    has_bladder = bool(bladder_id is not None and np.any(blad_c))
+    d_blad_mm = ndi.distance_transform_edt(~blad_c, sampling=sp_c) if has_bladder else None
+    trach_c = (seg_c == trachea_id) if trachea_id is not None else np.zeros_like(body_c)
+    has_trachea = bool(trachea_id is not None and np.any(trach_c))
+    d_trach_mm = ndi.distance_transform_edt(~trach_c, sampling=sp_c) if has_trachea else None
+
+    struct6 = ndi.generate_binary_structure(3, 1)
+    deep_visc_arr = np.asarray(deep_visc_ids, dtype=np.uint8)
+
+    out3 = seg3.copy()
+    reassigned_vox = 0
+    rejected_vox = 0
+    comp_reports: list[dict[str, Any]] = []
+    full_counts = np.bincount(lbl_t.ravel(), minlength=n_comp + 1)
+
+    for cid in range(1, n_comp + 1):
+        n_full = int(full_counts[cid])
+        if protected_cid is not None and cid == protected_cid:
+            comp_reports.append({"cid": cid, "voxels": n_full, "action": "keep_seeded"})
+            continue
+
+        m_c = lbl_c == cid
+        if not np.any(m_c):
+            comp_reports.append({"cid": cid, "voxels": n_full, "action": "keep_substride"})
+            continue
+
+        c_coords = np.where(m_c)
+        c_means = [float(np.mean(c_coords[ax])) for ax in range(3)]
+        if cc_dir == 1:
+            caudal_frac = (c_means[long_ax] - b_lo) / b_span
+        elif cc_dir == -1:
+            caudal_frac = (b_hi - c_means[long_ax]) / b_span
+        else:
+            caudal_frac = 0.5
+
+        c_uv = np.array([c_means[ax_u] * sp_c[ax_u], c_means[ax_v] * sp_c[ax_v]], dtype=np.float64)
+        lat_off = abs(float(np.dot(c_uv - mid_uv, lr_vec))) / lr_half
+
+        ds_vals = d_skin_mm[m_c]
+        d_p05 = float(np.percentile(ds_vals, 5.0))
+        d_med = float(np.median(ds_vals))
+        mean_hu = float(np.mean(hu_c[m_c])) if hu_c is not None else None
+
+        dil = ndi.binary_dilation(m_c, structure=struct6, iterations=2) & (~m_c)
+        n_surf = max(1, int(np.count_nonzero(dil)))
+        blad_frac = float(np.count_nonzero(seg_c[dil] == bladder_id)) / n_surf if bladder_id is not None else 0.0
+        visc_frac = float(np.count_nonzero(np.isin(seg_c[dil], deep_visc_arr))) / n_surf
+
+        d_blad_min = float(np.min(d_blad_mm[m_c])) if d_blad_mm is not None else 999.0
+        d_trach_min = float(np.min(d_trach_mm[m_c])) if d_trach_mm is not None else 999.0
+
+        action = "keep"
+        target_lbl: int | None = None
+
+        # (a) Contrast-Bladder Completion & Exclusion
+        if has_bladder and bladder_id is not None and d_blad_min <= 0.85 and caudal_frac >= 0.40:
+            is_deep_pelvic = d_p05 > 1.2
+            is_medial_contrast_or_fused = d_med > 2.8 and (
+                lat_off < 0.35 or (mean_hu is not None and mean_hu >= 95.0) or blad_frac >= 0.05
+            )
+            is_bright_midline_urine = (mean_hu is not None and mean_hu >= 110.0) and lat_off < 0.35
+            if is_deep_pelvic or is_medial_contrast_or_fused or is_bright_midline_urine:
+                action = "reassign_bladder"
+                target_lbl = int(bladder_id)
+
+        # (b) Deep Visceral Cavity Guard (even if bladder has 0 predicted voxels)
+        if action == "keep":
+            if d_p05 > 2.2 and d_med > 4.0:
+                action = "reject_deep_viscera"
+                target_lbl = 0
+            elif (d_p05 > 1.5 or d_med > 2.6) and visc_frac >= 0.15:
+                action = "reject_visceral_enclosed"
+                target_lbl = 0
+            elif has_trachea and d_trach_min <= 0.85 and lat_off < 0.28 and caudal_frac < 0.30:
+                action = "reject_pharyngeal_trachea"
+                target_lbl = 0
+            elif (
+                bladder_id is not None
+                and caudal_frac >= 0.45
+                and lat_off < 0.30
+                and d_p05 > 0.8
+                and d_med > 2.5
+                and mean_hu is not None
+                and mean_hu >= 100.0
+            ):
+                action = "reassign_bladder"
+                target_lbl = int(bladder_id)
+
+        if target_lbl is not None:
+            comp_mask = lbl_t == cid
+            out3[comp_mask] = np.uint8(target_lbl)
+            if target_lbl == bladder_id and target_lbl != 0:
+                reassigned_vox += n_full
+            else:
+                rejected_vox += n_full
+
+        comp_reports.append(
+            {
+                "cid": cid,
+                "voxels": n_full,
+                "d_skin_p05_mm": round(d_p05, 3),
+                "d_skin_median_mm": round(d_med, 3),
+                "lat_offset_norm": round(lat_off, 3),
+                "caudal_frac": round(caudal_frac, 3),
+                "d_bladder_min_mm": round(d_blad_min, 3) if d_blad_mm is not None else None,
+                "visc_contact_frac": round(visc_frac, 3),
+                "mean_hu": round(mean_hu, 1) if mean_hu is not None else None,
+                "action": action,
+            }
+        )
+
+    out_arr = out3.reshape(orig_shape) if was_4d else out3
+    return out_arr, {
+        "applied": bool(reassigned_vox > 0 or rejected_vox > 0),
+        "reassigned_to_bladder_voxels": int(reassigned_vox),
+        "rejected_visceral_voxels": int(rejected_vox),
+        "protected_component_id": protected_cid,
+        "components": comp_reports,
+    }
+
+
 def _sync_filtered_gtv_files(
     seg_native: np.ndarray,
     *,
@@ -1390,6 +1719,8 @@ def _sync_filtered_gtv_files(
     dose_ready_dir: Path | None,
     report: dict[str, Any],
     gtv_qc: dict[str, Any],
+    extra_structures: Sequence[tuple[int, str]] = (),
+    visceral_qc: dict[str, Any] | None = None,
 ) -> None:
     import nibabel as nib
 
@@ -1405,20 +1736,27 @@ def _sync_filtered_gtv_files(
 
     _fast_save_nifti(nib.Nifti1Image(seg_out, orig_affine, orig_hdr), Path(seg_nifti_path))
 
+    sync_list: list[tuple[int, str]] = [(int(tumor_id), str(tumor_name))]
+    for eid, ename in extra_structures:
+        pair = (int(eid), str(ename))
+        if pair not in sync_list:
+            sync_list.append(pair)
+
     if per_structure_dir is not None:
         s_dir = Path(per_structure_dir)
         s_dir.mkdir(parents=True, exist_ok=True)
-        tum_bin = (seg_out == int(tumor_id)).astype(np.uint8)
-        _fast_save_nifti(
-            nib.Nifti1Image(tum_bin, orig_affine, orig_hdr),
-            s_dir / f"{int(tumor_id):02d}_{tumor_name}.nii.gz",
-        )
+        for sid, sname in sync_list:
+            s_bin = (seg_out == sid).astype(np.uint8)
+            _fast_save_nifti(
+                nib.Nifti1Image(s_bin, orig_affine, orig_hdr),
+                s_dir / f"{sid:02d}_{sname}.nii.gz",
+            )
 
     vox_vol_mm3 = float(np.prod(spacing_xyz[:3]))
-    tum_vol_mm3 = float(np.count_nonzero(np.asarray(seg_native) == int(tumor_id)) * vox_vol_mm3)
     vols = report.setdefault("structure_volumes_mm3", {})
     if isinstance(vols, dict):
-        vols[tumor_name] = tum_vol_mm3
+        for sid, sname in sync_list:
+            vols[sname] = float(np.count_nonzero(np.asarray(seg_native) == sid) * vox_vol_mm3)
 
     if dose_ready_dir is not None:
         ddir = Path(dose_ready_dir)
@@ -1431,6 +1769,8 @@ def _sync_filtered_gtv_files(
             if isinstance(vols, dict):
                 dp_sum["structure_volumes_mm3"] = dict(vols)
             dp_sum["gtv_filter_qc"] = dict(gtv_qc)
+            if visceral_qc is not None:
+                dp_sum["visceral_gtv_filter_qc"] = dict(visceral_qc)
             report["dose_prep_summary"] = dp_sum
             if ddir.is_dir():
                 summary_path.write_text(json.dumps(dp_sum, indent=2), encoding="utf-8")
@@ -1498,41 +1838,7 @@ def _assemble_mouseseg_output(
     dose_prep_summary = report.get("dose_prep_summary")
     postprocess_report: dict[str, Any] | None = None
     gtv_filter_qc: dict[str, Any] | None = None
-
-    pp_mode = str(postprocess_mode or "off").strip().lower()
-    if seed_zyx is not None or keep_single_gtv:
-        seed_ijk = (
-            _tps_seed_zyx_to_native_ijk(seed_zyx, seg_u8.shape, flip_z) if seed_zyx is not None else None
-        )
-        seg_u8, gtv_filter_qc = _filter_gtv_components(
-            seg_u8,
-            tumor_id=int(tumor_id),
-            seed_ijk=seed_ijk,
-            keep_single_gtv=bool(keep_single_gtv),
-        )
-        vox_vol_mm3 = float(np.prod(sp_xyz))
-        structure_volumes_mm3[tumor_name] = float(np.count_nonzero(seg_u8 == int(tumor_id)) * vox_vol_mm3)
-        if isinstance(report, dict):
-            report = dict(report)
-            report["gtv_filter_qc"] = gtv_filter_qc
-            rep_vols = dict(report.get("structure_volumes_mm3") or {})
-            rep_vols[tumor_name] = structure_volumes_mm3[tumor_name]
-            report["structure_volumes_mm3"] = rep_vols
-        if pp_mode == "off" and int(gtv_filter_qc.get("dropped_voxels", 0)) > 0:
-            _sync_filtered_gtv_files(
-                seg_u8,
-                tumor_id=int(tumor_id),
-                tumor_name=tumor_name,
-                spacing_xyz=sp_xyz,
-                seg_nifti_path=io_cfg["seg_nifti_path"],
-                per_structure_dir=io_cfg["per_structure_dir"],
-                dose_ready_dir=dose_ready_dir,
-                report=report,
-                gtv_qc=gtv_filter_qc,
-            )
-            dose_prep_summary = report.get("dose_prep_summary", dose_prep_summary)
-
-    seg_zyx = _native_xyz_to_tps_zyx(seg_u8, flip_z).astype(np.uint8)
+    visceral_gtv_filter_qc: dict[str, Any] | None = None
 
     bm_file = None
     if body_mask_path is not None and body_mask_path.is_file():
@@ -1540,11 +1846,80 @@ def _assemble_mouseseg_output(
     elif dose_ready_dir is not None and (dose_ready_dir / "body_mask.nii.gz").is_file():
         bm_file = dose_ready_dir / "body_mask.nii.gz"
 
+    bm_native: np.ndarray | None = None
     body_mask_zyx: np.ndarray | None = None
     if bm_file is not None:
         bm_img = nib.load(str(bm_file))
         bm_native = np.asanyarray(bm_img.dataobj) > 0
         body_mask_zyx = _native_xyz_to_tps_zyx(bm_native, flip_z).astype(np.uint8)
+
+    seed_ijk = _tps_seed_zyx_to_native_ijk(seed_zyx, seg_u8.shape, flip_z) if seed_zyx is not None else None
+    bladder_id = _find_label_id_by_name(base_labels, {"bladder"}, default_id=1)
+    bladder_name = str(base_labels.get(int(bladder_id), {}).get("name") or "bladder") if bladder_id is not None else "bladder"
+
+    hu_native = (
+        _load_hu_native_for_seg(io_cfg.get("input_nifti_path"), seg_u8.shape)
+        if np.any(seg_u8 == int(tumor_id))
+        else None
+    )
+    seg_u8, visceral_gtv_filter_qc = _suppress_visceral_false_positive_gtv(
+        seg_u8,
+        hu_native=hu_native,
+        body_mask_native=bm_native,
+        spacing_xyz=sp_xyz,
+        labels=base_labels,
+        tumor_id=int(tumor_id),
+        seed_ijk=seed_ijk,
+    )
+    visc_changed = bool(visceral_gtv_filter_qc.get("applied", False))
+
+    pp_mode = str(postprocess_mode or "off").strip().lower()
+    if seed_zyx is not None or keep_single_gtv:
+        seg_u8, gtv_filter_qc = _filter_gtv_components(
+            seg_u8,
+            tumor_id=int(tumor_id),
+            seed_ijk=seed_ijk,
+            keep_single_gtv=bool(keep_single_gtv),
+        )
+    gtv_dropped = int((gtv_filter_qc or {}).get("dropped_voxels", 0)) > 0
+
+    if visc_changed or seed_zyx is not None or keep_single_gtv:
+        vox_vol_mm3 = float(np.prod(sp_xyz))
+        structure_volumes_mm3[tumor_name] = float(np.count_nonzero(seg_u8 == int(tumor_id)) * vox_vol_mm3)
+        if bladder_id is not None and int(visceral_gtv_filter_qc.get("reassigned_to_bladder_voxels", 0)) > 0:
+            structure_volumes_mm3[bladder_name] = float(np.count_nonzero(seg_u8 == int(bladder_id)) * vox_vol_mm3)
+        if isinstance(report, dict):
+            report = dict(report)
+            if gtv_filter_qc is not None:
+                report["gtv_filter_qc"] = gtv_filter_qc
+            report["visceral_gtv_filter_qc"] = visceral_gtv_filter_qc
+            rep_vols = dict(report.get("structure_volumes_mm3") or {})
+            rep_vols[tumor_name] = structure_volumes_mm3[tumor_name]
+            if bladder_id is not None and bladder_name in structure_volumes_mm3:
+                rep_vols[bladder_name] = structure_volumes_mm3[bladder_name]
+            report["structure_volumes_mm3"] = rep_vols
+        if (pp_mode == "off" and (visc_changed or gtv_dropped)) or (
+            pp_mode != "off" and visc_changed
+        ):
+            extra_sync: list[tuple[int, str]] = []
+            if bladder_id is not None and int(visceral_gtv_filter_qc.get("reassigned_to_bladder_voxels", 0)) > 0:
+                extra_sync.append((int(bladder_id), bladder_name))
+            _sync_filtered_gtv_files(
+                seg_u8,
+                tumor_id=int(tumor_id),
+                tumor_name=tumor_name,
+                spacing_xyz=sp_xyz,
+                seg_nifti_path=io_cfg["seg_nifti_path"],
+                per_structure_dir=(io_cfg["per_structure_dir"] if pp_mode == "off" else None),
+                dose_ready_dir=(dose_ready_dir if pp_mode == "off" else None),
+                report=report,
+                gtv_qc=(gtv_filter_qc or {"applied": False}),
+                extra_structures=extra_sync,
+                visceral_qc=visceral_gtv_filter_qc,
+            )
+            dose_prep_summary = report.get("dose_prep_summary", dose_prep_summary)
+
+    seg_zyx = _native_xyz_to_tps_zyx(seg_u8, flip_z).astype(np.uint8)
 
     if pp_mode != "off":
         from panels.contour_postprocess import (
@@ -1653,6 +2028,7 @@ def _assemble_mouseseg_output(
         report=report,
         postprocess_report=postprocess_report,
         gtv_filter_qc=gtv_filter_qc,
+        visceral_gtv_filter_qc=visceral_gtv_filter_qc,
     )
     _LAST_MOUSESEG_OUTPUT = out
     return out
@@ -1669,7 +2045,7 @@ def run_tps_mouse_segmentation(
     dose_ready_dir: str | Path | None = None,
     *,
     model_variant_or_path: str | Path = "clean_int8",
-    intra_op_threads: int = 8,
+    intra_op_threads: int = 4,
     tumor_threshold: float | None = None,
     min_tumor_vol_mm3: float | None = None,
 ) -> dict[str, Any]:
@@ -1696,36 +2072,71 @@ def run_tps_mouse_segmentation(
     tumor_id = int(getattr(engine, "tumor_label_id", 12))
     engine_labels = get_mouseseg_labels_from_engine(engine, include_body=True)
     tumor_name = str(engine_labels.get(tumor_id, {}).get("name") or "subcutaneous_tumor")
+    bladder_id = _find_label_id_by_name(engine_labels, {"bladder"}, default_id=1)
+    bladder_name = str(engine_labels.get(int(bladder_id), {}).get("name") or "bladder") if bladder_id is not None else "bladder"
+
+    seg_u8 = np.asarray(res["segmentation"], dtype=np.uint8)
+    raw_sp = res.get("input_spacing_mm") or (1.0, 1.0, 1.0)
+    sp_xyz = (float(raw_sp[0]), float(raw_sp[1]), float(raw_sp[2]))
+
+    bm_native: np.ndarray | None = None
+    bm_cand = Path(body_mask_path) if body_mask_path else (Path(dose_ready_dir) / "body_mask.nii.gz" if dose_ready_dir else None)
+    if bm_cand is not None and bm_cand.is_file():
+        import nibabel as nib
+        bm_arr = np.asanyarray(nib.load(str(bm_cand)).dataobj)
+        if bm_arr.ndim > 3:
+            bm_arr = bm_arr.reshape(bm_arr.shape[:3])
+        if tuple(bm_arr.shape) == tuple(seg_u8.shape):
+            bm_native = bm_arr > 0
+
+    hu_native = _load_hu_native_for_seg(ct_nii_path, seg_u8.shape) if np.any(seg_u8 == tumor_id) else None
+    seg_u8, visc_qc = _suppress_visceral_false_positive_gtv(
+        seg_u8,
+        hu_native=hu_native,
+        body_mask_native=bm_native,
+        spacing_xyz=sp_xyz,
+        labels=engine_labels,
+        tumor_id=tumor_id,
+        seed_ijk=seed_ijk,
+    )
+    visc_changed = bool(visc_qc.get("applied", False))
+    res["segmentation"] = seg_u8
 
     gtv_qc: dict[str, Any] = {"applied": False}
     if seed_ijk is not None or keep_single_gtv:
-        filtered_seg, gtv_qc = _filter_gtv_components(
-            np.asarray(res["segmentation"], dtype=np.uint8),
+        seg_u8, gtv_qc = _filter_gtv_components(
+            seg_u8,
             tumor_id=tumor_id,
             seed_ijk=seed_ijk,
             keep_single_gtv=bool(keep_single_gtv),
         )
-        res["segmentation"] = filtered_seg
-        if int(gtv_qc.get("dropped_voxels", 0)) > 0:
-            raw_sp = res.get("input_spacing_mm") or (1.0, 1.0, 1.0)
-            sp_xyz = (float(raw_sp[0]), float(raw_sp[1]), float(raw_sp[2]))
-            _sync_filtered_gtv_files(
-                filtered_seg,
-                tumor_id=tumor_id,
-                tumor_name=tumor_name,
-                spacing_xyz=sp_xyz,
-                seg_nifti_path=Path(out_seg_path),
-                per_structure_dir=Path(per_structure_dir) if per_structure_dir else None,
-                dose_ready_dir=Path(dose_ready_dir) if dose_ready_dir else None,
-                report=res,
-                gtv_qc=gtv_qc,
-            )
+        res["segmentation"] = seg_u8
+
+    gtv_dropped = int(gtv_qc.get("dropped_voxels", 0)) > 0
+    if visc_changed or gtv_dropped:
+        extra_sync: list[tuple[int, str]] = []
+        if bladder_id is not None and int(visc_qc.get("reassigned_to_bladder_voxels", 0)) > 0:
+            extra_sync.append((int(bladder_id), bladder_name))
+        _sync_filtered_gtv_files(
+            seg_u8,
+            tumor_id=tumor_id,
+            tumor_name=tumor_name,
+            spacing_xyz=sp_xyz,
+            seg_nifti_path=Path(out_seg_path),
+            per_structure_dir=Path(per_structure_dir) if per_structure_dir else None,
+            dose_ready_dir=Path(dose_ready_dir) if dose_ready_dir else None,
+            report=res,
+            gtv_qc=gtv_qc,
+            extra_structures=extra_sync,
+            visceral_qc=visc_qc,
+        )
 
     res["labels"] = engine_labels
     res["preset"] = str(preset)
     res["tumor_threshold"] = eff_thresh
     res["min_tumor_vol_mm3"] = eff_min_vol
     res["gtv_filter_qc"] = gtv_qc
+    res["visceral_gtv_filter_qc"] = visc_qc
     return res
 
 
@@ -1740,7 +2151,7 @@ def run_mouseseg_segmentation(
     nifti_qfac: float = 1.0,
     case_dir: str | Path | None = None,
     model_variant_or_path: str | Path | None = None,
-    intra_op_threads: int = 8,
+    intra_op_threads: int = 4,
     inter_op_threads: int = 1,
     graph_opt_level: str = "all",
     batch_size: int = 16,
@@ -1853,7 +2264,7 @@ def run_mouseseg_cli(
     nifti_qfac: float = 1.0,
     case_dir: str | Path | None = None,
     model_variant_or_path: str | Path | None = None,
-    intra_op_threads: int = 8,
+    intra_op_threads: int = 4,
     inter_op_threads: int = 1,
     graph_opt_level: str = "all",
     batch_size: int = 16,

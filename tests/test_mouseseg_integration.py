@@ -49,6 +49,10 @@ ONEDRIVE_MOUSE_CT = Path(
     "/Users/joeys/Library/CloudStorage/OneDrive-UW-Madison/"
     "Research/MouseTumor/LRmaskAI/data/KPSarcoma_m4_T01_CT.crop.nii.gz"
 )
+ONEDRIVE_FLANK_TUMOR_CT = Path(
+    "/Users/joeys/Library/CloudStorage/OneDrive-UW-Madison/"
+    "Research/MouseTumor/LRmaskAI/data/KPSarcoma_m3_T04_CT.crop.nii.gz"
+)
 
 
 def _build_synthetic_mouse_ct_xyz(
@@ -889,7 +893,7 @@ def test_gui_tumor_presets_seed_picker_isocenter_and_state_persistence(tmp_path)
 
 @pytest.mark.skipif(not ONEDRIVE_MOUSE_CT.is_file(), reason="OneDrive real mouse scan not available")
 def test_onedrive_real_mouse_kpsarcoma_m4_t01(tmp_path):
-    """Verify MouseSeg GTV Sensitivity + single flank lesion isolation on real OneDrive KP-sarcoma micro-CT."""
+    """Verify contrast-filled bladder completion & visceral GTV suppression on real KPSarcoma_m4_T01."""
     out_seg = tmp_path / "kpsarcoma_seg.nii.gz"
     res = seg.run_tps_mouse_segmentation(
         ONEDRIVE_MOUSE_CT,
@@ -905,8 +909,147 @@ def test_onedrive_real_mouse_kpsarcoma_m4_t01(tmp_path):
     assert vols["lung"] > 200.0
     assert vols["liver"] > 800.0
     assert vols["bone"] > 500.0
-    assert 150.0 <= vols["subcutaneous_tumor"] <= 230.0
+    # Contrast-filled pelvic bladder is completed into class 1 (bladder), NEVER misclassified as tumor
+    assert vols["bladder"] >= 180.0
+    assert vols.get("subcutaneous_tumor", 0.0) == 0.0
+    assert res["visceral_gtv_filter_qc"]["applied"] is True
+    assert res["visceral_gtv_filter_qc"]["reassigned_to_bladder_voxels"] > 100_000
 
     seg_arr = np.asanyarray(nib.load(str(out_seg)).dataobj)
-    _, n_tum = cc_label(seg_arr == 12, structure=generate_binary_structure(3, 3))
-    assert n_tum == 1
+    assert int(np.count_nonzero(seg_arr == 12)) == 0
+    assert int(np.count_nonzero(seg_arr == 1)) > 350_000
+
+
+def test_contrast_bladder_and_deep_viscera_never_misclassified_as_gtv(tmp_path):
+    """Verify contrast-filled pelvic bladder and deep visceral false positives are suppressed/reassigned."""
+    from scipy.ndimage import distance_transform_edt
+
+    shape = (96, 96, 96)
+    sp = 0.20
+    nx, ny, nz = shape
+    x, y, z = np.meshgrid(
+        (np.arange(nx, dtype=np.float32) - nx * 0.5) * sp,
+        (np.arange(ny, dtype=np.float32) - ny * 0.5) * sp,
+        (np.arange(nz, dtype=np.float32) - nz * 0.5) * sp,
+        indexing="ij",
+    )
+    body = ((x / 6.0) ** 2 + (y / 5.0) ** 2 + (z / 8.0) ** 2) <= 1.0
+    hu = np.full(shape, -1000.0, dtype=np.float32)
+    hu[body] = 40.0
+
+    # Lungs (cranial +Z), spine (+Y), intestine, 40 HU bladder dome + adjacent 200 HU contrast bolus,
+    # deep visceral false positive inside intestine, and peripheral subcutaneous flank nodule (+X)
+    lungs = (((x - 2.0) / 1.6) ** 2 + ((y + 0.5) / 1.8) ** 2 + ((z - 3.2) / 2.0) ** 2) <= 1.0
+    lungs |= (((x + 2.0) / 1.6) ** 2 + ((y + 0.5) / 1.8) ** 2 + ((z - 3.2) / 2.0) ** 2) <= 1.0
+    spine = ((x / 0.9) ** 2 + ((y - 2.6) / 0.9) ** 2 + (z / 6.5) ** 2) <= 1.0
+    intestine = ((x / 3.2) ** 2 + ((y + 0.3) / 2.2) ** 2 + ((z + 0.8) / 2.0) ** 2) <= 1.0
+    blad_dome = ((x / 1.4) ** 2 + ((y + 0.8) / 1.0) ** 2 + ((z + 4.4) / 0.9) ** 2) <= 1.0
+    blad_contrast = ((x / 1.5) ** 2 + ((y + 0.8) / 1.4) ** 2 + ((z + 5.6) / 1.3) ** 2) <= 1.0
+    deep_visc = ((x / 1.0) ** 2 + ((y + 0.4) / 1.0) ** 2 + ((z + 0.8) / 1.0) ** 2) <= 1.0
+    flank_nodule = (((x - 6.0) / 1.8) ** 2 + (y / 1.8) ** 2 + ((z + 1.8) / 1.8) ** 2) <= 1.0
+
+    hu[lungs] = -700.0
+    hu[spine] = 900.0
+    hu[blad_dome] = 40.0
+    hu[blad_contrast] = 200.0
+    hu[flank_nodule] = 75.0
+
+    seg_in = np.zeros(shape, dtype=np.uint8)
+    seg_in[lungs] = 2
+    seg_in[spine] = 10
+    seg_in[intestine] = 5
+    seg_in[blad_dome] = 1
+    seg_in[blad_contrast] = 12  # contrast bladder mislabeled as tumor
+    seg_in[deep_visc] = 12      # deep visceral false positive inside intestine
+    seg_in[flank_nodule] = 12   # true peripheral flank tumor
+
+    # 1. Direct anatomical filter check: contrast bladder -> class 1, deep viscera -> 0, flank -> 12
+    filtered, visc_qc = seg._suppress_visceral_false_positive_gtv(
+        seg_in,
+        hu_native=hu,
+        body_mask_native=body | (seg_in > 0),
+        spacing_xyz=(sp, sp, sp),
+        labels=seg.MOUSESEG_12CLASS_LABELS,
+        tumor_id=12,
+    )
+    assert visc_qc["applied"] is True
+    assert visc_qc["reassigned_to_bladder_voxels"] > 0
+    assert visc_qc["rejected_visceral_voxels"] > 0
+    assert np.all(filtered[blad_contrast] == 1)
+    assert np.all(filtered[deep_visc] == 0)
+    assert np.array_equal(filtered == 12, flank_nodule)
+
+    # Explicit user seed inside a component is always honored
+    deep_ijk = tuple(int(round(float(np.mean(c)))) for c in np.where(deep_visc))
+    filtered_seeded, visc_seeded_qc = seg._suppress_visceral_false_positive_gtv(
+        seg_in,
+        hu_native=hu,
+        body_mask_native=body | (seg_in > 0),
+        spacing_xyz=(sp, sp, sp),
+        labels=seg.MOUSESEG_12CLASS_LABELS,
+        tumor_id=12,
+        seed_ijk=deep_ijk,
+    )
+    assert int(filtered_seeded[deep_ijk]) == 12
+    assert visc_seeded_qc["protected_component_id"] is not None
+
+    # 2. Full ONNX inference at p=0.01 on synthetic mouse with 200 HU contrast pelvic bladder + flank nodule
+    vol_xyz = _build_synthetic_mouse_ct_xyz(shape, sp)
+    syn_blad_contrast = ((x / 1.8) ** 2 + ((y + 0.5) / 1.8) ** 2 + ((z + 5.2) / 1.8) ** 2) <= 1.0
+    vol_xyz[syn_blad_contrast] = 200.0
+    syn_ct = _write_mouse_nifti(tmp_path / "contrast_bladder_mouse.nii.gz", vol_xyz, sp)
+    syn_seg = tmp_path / "contrast_bladder_seg.nii.gz"
+    syn_rois = tmp_path / "contrast_rois"
+    syn_dose = tmp_path / "contrast_dose"
+    res_syn = seg.run_tps_mouse_segmentation(
+        syn_ct,
+        syn_seg,
+        preset="gtv_sensitivity",
+        keep_single_gtv=True,
+        per_structure_dir=syn_rois,
+        dose_ready_dir=syn_dose,
+        intra_op_threads=2,
+    )
+    syn_arr = np.asanyarray(nib.load(str(syn_seg)).dataobj)
+    assert np.any(syn_arr == 12), "Peripheral flank nodule must remain class 12"
+    assert int(np.count_nonzero(syn_arr[syn_blad_contrast] == 12)) == 0
+    tum_xs = np.where(syn_arr == 12)[0]
+    assert float(np.mean(tum_xs)) > 48.0, f"Expected peripheral +X flank tumor, got mean x={np.mean(tum_xs)}"
+    d_skin_syn = distance_transform_edt((vol_xyz > -450.0) | (syn_arr > 0), sampling=(sp, sp, sp))
+    assert float(np.percentile(d_skin_syn[syn_arr == 12], 5.0)) <= 0.6
+    assert np.array_equal(np.asanyarray(nib.load(str(syn_rois / "01_bladder.nii.gz")).dataobj) > 0, syn_arr == 1)
+    assert np.array_equal(np.asanyarray(nib.load(str(syn_rois / "12_subcutaneous_tumor.nii.gz")).dataobj) > 0, syn_arr == 12)
+    dp_sum = json.loads((syn_dose / "dose_prep_summary.json").read_text(encoding="utf-8"))
+    assert dp_sum["structure_volumes_mm3"]["subcutaneous_tumor"] == pytest.approx(
+        res_syn["structure_volumes_mm3"]["subcutaneous_tumor"], rel=1e-4
+    )
+
+    # 3. Real OneDrive flank-tumor mouse (when available): peripheral GTV near skin, bladder separate
+    if ONEDRIVE_FLANK_TUMOR_CT.is_file():
+        real_seg = tmp_path / "real_flank_seg.nii.gz"
+        real_body = tmp_path / "real_flank_body.nii.gz"
+        res_real = seg.run_tps_mouse_segmentation(
+            ONEDRIVE_FLANK_TUMOR_CT,
+            real_seg,
+            preset="gtv_sensitivity",
+            keep_single_gtv=True,
+            body_mask_path=real_body,
+            intra_op_threads=4,
+        )
+        r_arr = np.asanyarray(nib.load(str(real_seg)).dataobj)
+        b_arr = np.asanyarray(nib.load(str(real_body)).dataobj) > 0
+        sp_r = tuple(float(v) for v in res_real["input_spacing_mm"])
+        assert np.any(r_arr == 1), "Expected bladder OAR contour"
+        assert np.any(r_arr == 12), "Expected real peripheral subcutaneous_tumor"
+        # Strided d_skin check on peripheral tumor vs midline bladder
+        st = 4
+        d_skin_r = distance_transform_edt(b_arr[::st, ::st, ::st], sampling=(sp_r[0] * st, sp_r[1] * st, sp_r[2] * st))
+        r_c = r_arr[::st, ::st, ::st]
+        assert float(np.percentile(d_skin_r[r_c == 12], 5.0)) <= 0.65
+        bx = np.where(r_c == 1)[0]
+        tx = np.where(r_c == 12)[0]
+        body_x = np.where(b_arr[::st, ::st, ::st])[0]
+        x_mid = 0.5 * (float(body_x.min()) + float(body_x.max()))
+        half_w = max(1.0, 0.5 * (float(body_x.max()) - float(body_x.min())))
+        assert abs(float(np.mean(tx)) - x_mid) / half_w >= 0.45
+        assert abs(float(np.mean(bx)) - float(np.mean(tx))) * (sp_r[0] * st) >= 4.0
