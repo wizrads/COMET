@@ -14,15 +14,15 @@ histogram (DRVH) evaluation. FLASH TPS is intended for research use only.
 <br clear="left" />
 
 <p align="center">
-  <img src="docs/screenshots/ct_mpr_isodose_film.png" alt="FLASH TPS 2x2 MPR and 3D CT workspace with normalized Monte Carlo isodose lines and registered Coronal film overlay" width="100%" />
+  <img src="docs/screenshots/home_workspace.png" alt="FLASH TPS Home workspace showing six step workflow status, loaded study summary, and quick actions" width="100%" />
 </p>
 
-*Synchronized Axial, Coronal, Sagittal, and 3D views of a subcutaneous sarcoma mouse plan showing normalized OpenTOPAS isodose contours, structure centroid normalization, and registered Coronal radiochromic film.*
+*Home workspace showing the six step treatment planning workflow, active study summary, recent datasets, and study actions.*
 
-| Home Workspace | UHDR Dose Rate Wash |
+| CT, Isodose, and Film | UHDR Dose Rate Wash |
 | :---: | :---: |
-| <img src="docs/screenshots/home_workspace.png" alt="Home tab workflow stepper and workspace status" width="100%" /> | <img src="docs/screenshots/ct_uhdr_dose_rate.png" alt="CT tab UHDR dose rate wash overlay" width="100%" /> |
-| Study status, workflow badges, and recent files in `Home`. | Pulsed UHDR dose rate (`Gy/s`) wash across MPR and 3D views. |
+| <img src="docs/screenshots/ct_mpr_isodose_film.png" alt="FLASH TPS 2x2 MPR and 3D CT workspace with normalized Monte Carlo isodose lines and registered Coronal film overlay" width="100%" /> | <img src="docs/screenshots/ct_uhdr_dose_rate.png" alt="CT tab UHDR dose rate wash overlay" width="100%" /> |
+| Synchronized MPR, 3D volume, `body` clipped isodoses, and Coronal film. | Pulsed UHDR dose rate (`Gy/s`) wash across MPR and 3D views. |
 
 ## Installation
 
