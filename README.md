@@ -48,14 +48,15 @@ tabs, or open the minimal pure VTK viewer from the command line:
 
 ```bash
 python main.py                            # Empty workspace on the Home tab
-python main.py data/MousePhantomCT        # Preload 222 slice micro CT mouse phantom
+python main.py /path/to/dicom_dir         # Preload a DICOM CT directory
 python main.py scan.nii.gz                # Preload a NIfTI CT scan
 python main.py --examples                 # Mount bundled example extension tabs
-python main.py data/MousePhantomCT --vtk  # Minimal pure VTK fallback viewer
+python main.py /path/to/dicom_dir --vtk   # Minimal pure VTK fallback viewer
 ```
 
-The bundled `data/MousePhantomCT` dataset contains 222 micro CT slices (`512 x 512` matrix,
-`0.129 x 0.129 x 0.600 mm` voxel spacing) for testing preclinical workflows.
+Local DICOM series, NIfTI volumes, RT Dose files, and saved study files can be opened
+from the `Home` tab (`Load CT`, `Load RT Dose`, `Load Structure Set`, `Open Study`) or
+placed in `data/` locally (ignored by git).
 `File > Save Study` (`Ctrl+Shift+W`) and `File > Open Study` (`Ctrl+Shift+O`) store and
 restore full planning sessions as `.yaml` study files with a `.npz` contour sidecar. Saved
 studies preserve file paths, slice positions, drawn contours, dose normalization,

@@ -829,7 +829,13 @@ def test_offer_dose_feedback_result_bar_and_auto_load_handoff(win, tmp_path, mon
     unc_dcm = tmp_path / f"dose_{ts}_Run_0000_Uncertainty.dcm"
     std_dcm = tmp_path / f"dose_{ts}_StdDev.dcm"
 
-    payload = DOSE_SAMPLE.read_bytes() if DOSE_SAMPLE.exists() else b"DICM"
+    if DOSE_SAMPLE.exists():
+        payload = DOSE_SAMPLE.read_bytes()
+    else:
+        synth_dose = tmp_path / "_synth_sample.dcm"
+        _write_synth_rtdose(synth_dose, np.ones((4, 4, 4), dtype=np.float32))
+        payload = synth_dose.read_bytes()
+        synth_dose.unlink()
     dose_dcm.write_bytes(payload)
     time.sleep(0.02)
     unc_dcm.write_bytes(payload)
@@ -1261,7 +1267,7 @@ def test_instant_tsbox_preview_composition_and_subsecond_topas_startup(
     assert hl_fallback == pytest.approx((3.3, 3.3, 6.66))
 
     # Empirical real OpenTOPAS batch execution of composed TsBox + TargetFrame preview (< 1.5 s!)
-    if REAL_TOPAS_BIN.is_file() and REAL_PHSP_100.is_file():
+    if REAL_TOPAS_BIN.is_file() and REAL_PHSP_100.is_file() and MOUSE_CT_DIR.is_dir():
         ct._load_path(str(MOUSE_CT_DIR))
         if MOUSE_SEG_PATH.is_file():
             ct._on_load_nifti_seg_path(str(MOUSE_SEG_PATH))

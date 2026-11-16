@@ -313,6 +313,10 @@ def test_sidebar_buttons_and_labels_fit_at_300px(main_win):
         set_sidebar_width(prev_width)
 
 
+@pytest.mark.skipif(
+    not (os.path.isdir(CT_PATH) and os.path.isfile(SEG_PATH) and os.path.isfile(DOSE_PATH)),
+    reason="Local MousePhantomCT/testContours/RTDOSE fixtures not present in data/",
+)
 def test_ruler_titles_disabled_and_isodose_label_tracks_normalization(main_win):
     w, app = main_win
     ct = w.ct_panel
@@ -358,8 +362,11 @@ def test_legacy_study_dose_aliases_restore_cleanly(main_win):
     w, _ = main_win
     ct = w.ct_panel
     if getattr(ct, "_rtdose_path", None) is None:
-        ct._load_path(CT_PATH)
-        ct._on_load_rtdose_path(DOSE_PATH)
+        if os.path.isdir(CT_PATH) and os.path.isfile(DOSE_PATH):
+            ct._load_path(CT_PATH)
+            ct._on_load_rtdose_path(DOSE_PATH)
+        else:
+            pytest.skip("Local MousePhantomCT/RTDOSE fixtures not present in data/")
 
     session._apply_dose_state(
         ct,

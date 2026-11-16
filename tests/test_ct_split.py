@@ -81,6 +81,14 @@ def normalization_numbers():
     return numbers
 
 
+@pytest.mark.skipif(
+    not (
+        os.path.isdir(os.path.join(DATA, "MousePhantomCT"))
+        and os.path.isfile(os.path.join(DATA, "testContours.nii.gz"))
+        and os.path.isfile(os.path.join(DATA, "dose_20260504_155516.dcm"))
+    ),
+    reason="Local MousePhantomCT baseline fixtures not present in data/",
+)
 def test_normalization_numbers_unchanged():
     got = normalization_numbers()
     for key, want in BASELINE.items():

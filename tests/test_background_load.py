@@ -84,6 +84,10 @@ def test_run_off_ui_pumps_timers_and_reraises():
         run_off_ui(boom)
 
 
+@pytest.mark.skipif(
+    not (os.path.isdir(CT_PATH) and os.path.isfile(SEG_PATH)),
+    reason="Local MousePhantomCT/testContours fixtures not present in data/",
+)
 def test_read_dicom_arrays_zero_vtk_and_matches_vtk_wrapper(monkeypatch):
     real_vtk = utils.vtk
     monkeypatch.setattr(utils, "vtk", None)
@@ -122,6 +126,10 @@ def test_read_dicom_arrays_zero_vtk_and_matches_vtk_wrapper(monkeypatch):
     assert 4 <= left.GetNumberOfLabels() <= 9
 
 
+@pytest.mark.skipif(
+    not (os.path.isdir(CT_PATH) and os.path.isfile(SEG_PATH) and os.path.isfile(DOSE_PATH)),
+    reason="Local MousePhantomCT/testContours/RTDOSE fixtures not present in data/",
+)
 def test_reentrant_load_refused_and_failed_read_preserves_scene(tmp_path, monkeypatch):
     app = _app()
     while QApplication.overrideCursor() is not None:
@@ -221,6 +229,10 @@ def test_reentrant_load_refused_and_failed_read_preserves_scene(tmp_path, monkey
     w.close()
 
 
+@pytest.mark.skipif(
+    not (os.path.isdir(CT_PATH) and os.path.isfile(SEG_PATH) and os.path.isfile(DOSE_PATH)),
+    reason="Local MousePhantomCT/testContours/RTDOSE fixtures not present in data/",
+)
 def test_session_save_and_restore_roundtrip(tmp_path, monkeypatch):
     app = _app()
     monkeypatch.setattr(session, "_CONFIG_FILE", tmp_path / "config.yaml")

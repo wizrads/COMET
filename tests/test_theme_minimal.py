@@ -6,8 +6,7 @@ from PySide6.QtWidgets import QLabel, QWidget
 from test_ui_smooth import _app, _settle  # sets QT_API / QVTKRWIBase
 
 import theme
-from main_window import CenteredTabs, MainWindow, _CornerBalanceWidget
-from panels.ai import AIPanel
+from main_window import MainWindow, CenteredTabs, _CornerBalanceWidget
 
 
 EXPECTED_KEYS = {
@@ -81,7 +80,7 @@ def test_dark_only_main_window_has_no_theme_toggle():
         w.close()
 
 
-def test_home_and_ai_use_qss_without_inline_stylesheets():
+def test_home_uses_qss_without_inline_stylesheets():
     app = _app()
     w = MainWindow()
     w.show()
@@ -101,10 +100,6 @@ def test_home_and_ai_use_qss_without_inline_stylesheets():
         assert hp._step_chips[0][2].objectName() == "stepDone"
         assert hp._step_chips[1][2].objectName() == "stepActive"
         assert hp._step_chips[2][2].objectName() == "stepPending"
-
-        ai = AIPanel(w)
-        for child in ai.findChildren(type(hp._ct_status)):
-            assert child.styleSheet() == ""
 
         assert w.ct_panel._sidebar_splitter.handleWidth() <= 5
     finally:
