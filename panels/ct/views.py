@@ -32,6 +32,8 @@ _EDGE_LABEL_COLOR = (0.66, 0.71, 0.78)
 _CROSSHAIR_Z = 0.02
 _DEFAULT_3D_VIEW_DIR = (-0.70, -0.30, 0.65)
 _DEFAULT_3D_VIEW_UP = (0.0, -1.0, 0.0)
+_PRONE_MOUSE_3D_VIEW_DIR = (-0.74, 0.36, 0.56)
+_PRONE_MOUSE_3D_VIEW_UP = (0.0, 1.0, 0.0)
 
 
 def _style_ruler_axis(axis):
@@ -457,9 +459,45 @@ class ViewsMixin:
 
         self._reset_3d_camera()
 
+    def _default_3d_camera_vectors(self):
+        """Choose default 3D camera direction and up vector for the loaded CT.
+
+        Preclinical small-animal scans are typically acquired prone (belly down
+        on -Y, dorsal spine on +Y in canonical LPS), so checking the Y offset
+        between high-HU bone (>300 HU) and soft tissue (-300..250 HU) puts the
+        dorsal spine on top with the right flank facing the camera. Tiny
+        synthetic volumes and clinical human-scale scans keep the standard
+        anterior-up oblique view.
+        """
+        img = getattr(self, "image", None)
+        if img is None:
+            return _DEFAULT_3D_VIEW_DIR, _DEFAULT_3D_VIEW_UP
+        dims = tuple(int(d) for d in img.GetDimensions())
+        sp = tuple(abs(float(s)) for s in img.GetSpacing())
+        span_x = max(dims[0] - 1, 0) * sp[0]
+        span_y = max(dims[1] - 1, 0) * sp[1]
+        span_z = max(dims[2] - 1, 0) * sp[2]
+        if min(dims) < 32 or span_z < 35.0 or max(span_x, span_y) > 160.0:
+            return _DEFAULT_3D_VIEW_DIR, _DEFAULT_3D_VIEW_UP
+
+        scalars = img.GetPointData().GetScalars() if img.GetPointData() else None
+        if scalars is None:
+            return _PRONE_MOUSE_3D_VIEW_DIR, _PRONE_MOUSE_3D_VIEW_UP
+
+        from vtkmodules.util.numpy_support import vtk_to_numpy
+
+        arr = vtk_to_numpy(scalars).reshape(dims[2], dims[1], dims[0])
+        step = max(1, int(max(dims) // 160))
+        sub = arr[::step, ::step, ::step]
+        soft_y = np.where((sub >= -300.0) & (sub <= 250.0))[1]
+        bone_y = np.where(sub > 300.0)[1]
+        if bone_y.size > 0 and soft_y.size > 0 and float(np.mean(bone_y)) < float(np.mean(soft_y)):
+            return (-0.74, -0.36, 0.56), (0.0, -1.0, 0.0)
+        return _PRONE_MOUSE_3D_VIEW_DIR, _PRONE_MOUSE_3D_VIEW_UP
+
     def _reset_3d_camera(self):
-        """Frame the 3D viewport from an anterior-right-superior oblique angle
-        with Anterior (-Y) up and the coronal plane roughly horizontal."""
+        """Frame the 3D viewport from an oblique right-side angle, dorsal-up
+        for preclinical prone scans and anterior-up for clinical/synthetic scans."""
         if not hasattr(self, "ren_3d") or self.ren_3d is None:
             return
         cam = self.ren_3d.GetActiveCamera()
@@ -469,7 +507,8 @@ class ViewsMixin:
             else cam.GetFocalPoint()
         )
         fx, fy, fz = (float(c) for c in focal)
-        vec = np.asarray(_DEFAULT_3D_VIEW_DIR, dtype=float)
+        view_dir, view_up = self._default_3d_camera_vectors()
+        vec = np.asarray(view_dir, dtype=float)
         vec /= max(float(np.linalg.norm(vec)), 1e-9)
         cam.SetFocalPoint(fx, fy, fz)
         cam.SetPosition(
@@ -477,7 +516,7 @@ class ViewsMixin:
             float(fy + vec[1] * 100.0),
             float(fz + vec[2] * 100.0),
         )
-        cam.SetViewUp(*(float(c) for c in _DEFAULT_3D_VIEW_UP))
+        cam.SetViewUp(*(float(c) for c in view_up))
         self.ren_3d.ResetCamera()
         cam.OrthogonalizeViewUp()
         self.ren_3d.ResetCameraClippingRange()

@@ -17,64 +17,11 @@ from panels.ct.normalization import defer_spinbox_typing
 from panels.ct.structures import _render_panel
 from panels.figures import format_dose_stat
 from panels.uncertainty import refresh_ct_uncertainty_ui
+import utils
 
-
-def _fmt_dose(val):
-    v = float(val)
-    if v == 0.0:
-        return "0"
-    av = abs(v)
-    if av >= 10.0:
-        return f"{v:.1f}"
-    if av >= 0.01:
-        return f"{v:.2f}"
-    return f"{v:.2e}"
-
-
-def _overlay_text(text, nx, ny, size=10, color=(0.88, 0.90, 0.94)):
-    actor = vtk.vtkTextActor()
-    actor.SetInput(str(text))
-    p = actor.GetTextProperty()
-    p.SetFontFamilyToArial()
-    p.SetFontSize(int(size))
-    p.SetColor(*(float(c) for c in color))
-    p.BoldOff()
-    p.ItalicOff()
-    p.ShadowOff()
-    p.SetJustificationToRight()
-    p.SetVerticalJustificationToTop()
-    actor.GetPositionCoordinate().SetCoordinateSystemToNormalizedViewport()
-    actor.SetPosition(float(nx), float(ny))
-    actor.PickableOff()
-    return actor
-
-
-def _style_scalar_bar(sb, lut, is_rate=False):
-    hi = float(lut.GetRange()[1])
-    sb.SetLookupTable(lut)
-    sb.SetTitle("Gy/s" if is_rate else "Gy")
-    sb.SetNumberOfLabels(5)
-    fmt = "%.2g" if hi >= 1e4 else ("%.1f" if hi >= 10.0 else ("%.2f" if hi >= 0.05 else "%.2g"))
-    sb.SetLabelFormat(fmt)
-    sb.UnconstrainedFontSizeOn()
-    sb.SetPosition(0.88, 0.58)
-    sb.SetWidth(0.09)
-    sb.SetHeight(0.35)
-    sb.SetMaximumWidthInPixels(54)
-    sb.SetBarRatio(0.26)
-    sb.SetVerticalTitleSeparation(6)
-    sb.SetTextPad(4)
-    sb.DrawBackgroundOff()
-    sb.DrawFrameOff()
-    sb.PickableOff()
-    for tp, sz in ((sb.GetTitleTextProperty(), 11), (sb.GetLabelTextProperty(), 10)):
-        tp.SetFontFamilyToArial()
-        tp.SetFontSize(sz)
-        tp.BoldOff()
-        tp.ItalicOff()
-        tp.ShadowOff()
-        tp.SetColor(0.88, 0.90, 0.94)
-    return sb
+_fmt_dose = utils.fmt_dose_legend
+_overlay_text = utils.make_overlay_text_actor
+_style_scalar_bar = utils.style_dose_scalar_bar
 
 
 class DoseMixin:
@@ -149,7 +96,7 @@ class DoseMixin:
         self.isodose_body_combo = QComboBox()
         self.isodose_body_combo.addItem("(None)")
         self.isodose_body_combo.setToolTip(
-            "Restrict isodose lines to the interior of the selected structure."
+            "Restrict 2D wash, isodose lines, and 3D dose volume to the selected structure."
         )
         self.isodose_body_combo.currentIndexChanged.connect(self._on_isodose_body_changed)
         dv.addWidget(self.isodose_body_combo)
@@ -268,7 +215,37 @@ class DoseMixin:
 
         self._applied_dose_raw_id = id(self._dose_raw)
         self._applied_dose_scale = scale
+        self._clipped_dose_key = None
         refresh_ct_uncertainty_ui(self)
+
+    def _active_clip_mask_vtk(self):
+        name = getattr(self, "_isodose_body_name", None)
+        return self.structures.get(name, {}).get("vtk_mask") if name else None
+
+    def _display_dose_vtk(self):
+        if self.dose_image is None:
+            return None
+        mask_vtk = self._active_clip_mask_vtk()
+        if mask_vtk is None:
+            return self.dose_image
+        key = (
+            id(self.dose_image),
+            getattr(self, "_applied_dose_raw_id", None),
+            getattr(self, "_applied_dose_scale", None),
+            id(mask_vtk),
+            int(mask_vtk.GetMTime()),
+        )
+        if getattr(self, "_clipped_dose_key", None) != key or getattr(self, "_clipped_dose_image", None) is None:
+            clipped, cache = utils.clip_vtk_image_to_mask(
+                self.dose_image,
+                mask_vtk,
+                getattr(self, "_clipped_dose_image", None),
+                getattr(self, "_clipped_dose_mask_cache", None),
+            )
+            self._clipped_dose_image = clipped
+            self._clipped_dose_mask_cache = cache
+            self._clipped_dose_key = key
+        return self._clipped_dose_image
 
     def _on_dose_scale_changed(self, _value):
         if getattr(self, "_dose_raw", None) is None:
@@ -395,6 +372,7 @@ class DoseMixin:
             self._dose_3d_color_tf = color
             self._dose_3d_last_ref_max = ref_max
 
+        display_dose = self._display_dose_vtk()
         if self.dose_volume_actor is None:
             prop = vtk.vtkVolumeProperty()
             prop.SetScalarOpacity(opacity)
@@ -403,7 +381,7 @@ class DoseMixin:
             prop.SetInterpolationTypeToLinear()
 
             mapper = vtk.vtkSmartVolumeMapper()
-            mapper.SetInputData(self.dose_image)
+            mapper.SetInputData(display_dose)
             mapper.SetBlendModeToComposite()
 
             self.dose_volume_actor = vtk.vtkVolume()
@@ -414,8 +392,8 @@ class DoseMixin:
             self.ren_3d.ResetCameraClippingRange()
         else:
             mapper = self.dose_volume_actor.GetMapper()
-            if mapper.GetInput() is not self.dose_image:
-                mapper.SetInputData(self.dose_image)
+            if mapper.GetInput() is not display_dose:
+                mapper.SetInputData(display_dose)
             self.dose_volume_actor.GetProperty().SetScalarOpacity(opacity)
             self.dose_volume_actor.GetProperty().SetColor(self._dose_3d_color_tf)
 
@@ -457,6 +435,25 @@ class DoseMixin:
     # 2D dose wash, scalar bar, and persistent isodose contour pipeline
     # ------------------------------------------------------------------
 
+    def _wire_wash_input(self, view_name):
+        cm = getattr(self, "_dose_color_maps", {}).get(view_name)
+        reslice = self.dose_reslices.get(view_name)
+        if cm is None or reslice is None:
+            return
+        body_reslice = self._isodose_body_reslices.get(view_name)
+        stencils = getattr(self, "_dose_wash_stencils", None)
+        if stencils is None:
+            stencils = {}
+            self._dose_wash_stencils = stencils
+        if body_reslice is not None:
+            self._sync_body_reslice_to_dose(self.views[view_name]["reslice"], reslice, body_reslice)
+            stencil_src, stencil = utils.make_2d_body_stencil(reslice.GetOutputPort(), body_reslice)
+            stencils[view_name] = (stencil_src, stencil)
+            cm.SetInputConnection(stencil.GetOutputPort())
+        else:
+            stencils.pop(view_name, None)
+            cm.SetInputConnection(reslice.GetOutputPort())
+
     def _setup_dose_overlays(self):
         if not self.dose_image or not self.views:
             return
@@ -471,7 +468,6 @@ class DoseMixin:
             ren = ren_map[view_name]
             ct_reslice = d["reslice"]
             sp = tuple(float(v) for v in ct_reslice.GetOutputSpacing())
-
             existing_actor = self.dose_actors.get(view_name)
             existing_reslice = self.dose_reslices.get(view_name)
             existing_cm = self._dose_color_maps.get(view_name)
@@ -485,6 +481,7 @@ class DoseMixin:
                 existing_reslice.SetResliceAxes(ct_reslice.GetResliceAxes())
                 existing_reslice.SetOutputSpacing(*sp)
                 existing_cm.SetLookupTable(lut)
+                self._wire_wash_input(view_name)
                 existing_actor.SetOpacity(opacity)
                 existing_actor.SetVisibility(show)
                 continue
@@ -502,7 +499,6 @@ class DoseMixin:
             reslice.SetOutputSpacing(*sp)
 
             color_map = vtk.vtkImageMapToColors()
-            color_map.SetInputConnection(reslice.GetOutputPort())
             color_map.SetLookupTable(lut)
             color_map.SetOutputFormatToRGBA()
 
@@ -518,6 +514,7 @@ class DoseMixin:
             self.dose_reslices[view_name] = reslice
             self._dose_color_maps[view_name] = color_map
             self.dose_actors[view_name] = actor
+            self._wire_wash_input(view_name)
 
         self._setup_isodose_actors()
 
@@ -531,9 +528,9 @@ class DoseMixin:
         body_reslice.SetOutputExtent(*(int(v) for v in dr_out.GetExtent()))
 
     @staticmethod
-    def _build_isodose_mapper(resample_port, level_gy):
+    def _build_isodose_mapper(out_port, level_gy):
         contour = vtk.vtkContourFilter()
-        contour.SetInputConnection(resample_port)
+        contour.SetInputConnection(out_port)
         contour.SetValue(0, float(level_gy))
         contour.ComputeScalarsOff()
         contour.ComputeNormalsOff()
@@ -545,33 +542,40 @@ class DoseMixin:
         mapper = vtk.vtkPolyDataMapper()
         mapper.SetInputConnection(spline.GetOutputPort())
         mapper.ScalarVisibilityOff()
+        mapper._isodose_contour = contour
         return mapper
 
     def _wire_isodose_input(self, view_name, pipe):
-        """Connect dose_reslice (optionally clipped by body mask) into smooth filter."""
+        """Smooth unmasked dose first, upsample, then clip by body mask before contouring."""
         dose_reslice = pipe["dose_reslice"]
+        ct_reslice = self.views[view_name]["reslice"]
+        pipe["smooth"].SetInputConnection(dose_reslice.GetOutputPort())
+        mask_vtk = self._active_clip_mask_vtk()
         body_reslice = self._isodose_body_reslices.get(view_name)
-        if body_reslice is not None:
-            self._sync_body_reslice_to_dose(
-                self.views[view_name]["reslice"], dose_reslice, body_reslice
-            )
-            stencil_src = vtk.vtkImageToImageStencil()
-            stencil_src.SetInputConnection(body_reslice.GetOutputPort())
-            stencil_src.ThresholdByUpper(0.5)
-
-            stencil = vtk.vtkImageStencil()
-            stencil.SetInputConnection(dose_reslice.GetOutputPort())
-            stencil.SetStencilConnection(stencil_src.GetOutputPort())
-            stencil.SetBackgroundValue(0.0)
-            stencil.ReverseStencilOff()
-
+        if mask_vtk is not None and body_reslice is not None:
+            self._sync_body_reslice_to_dose(ct_reslice, dose_reslice, body_reslice)
+            body_hi = vtk.vtkImageReslice()
+            body_hi.SetInputData(mask_vtk)
+            body_hi.SetOutputDimensionality(2)
+            body_hi.SetInterpolationModeToNearestNeighbor()
+            body_hi.SetBackgroundLevel(0)
+            self._sync_body_reslice_to_dose(ct_reslice, pipe["resample"], body_hi)
+            stencil_src, stencil = utils.make_2d_body_stencil(pipe["resample"].GetOutputPort(), body_hi)
+            pipe["body_hi_reslice"] = body_hi
             pipe["stencil_src"] = stencil_src
             pipe["stencil"] = stencil
-            pipe["smooth"].SetInputConnection(stencil.GetOutputPort())
+            pipe["out_port"] = stencil.GetOutputPort()
+            pipe["mask_key"] = (id(mask_vtk), int(mask_vtk.GetMTime()))
         else:
+            pipe["body_hi_reslice"] = None
             pipe["stencil_src"] = None
             pipe["stencil"] = None
-            pipe["smooth"].SetInputConnection(dose_reslice.GetOutputPort())
+            pipe["out_port"] = pipe["resample"].GetOutputPort()
+            pipe["mask_key"] = None
+        for actor in self.isodose_actors.get(view_name, []):
+            m = actor.GetMapper()
+            if m is not None and hasattr(m, "_isodose_contour"):
+                m._isodose_contour.SetInputConnection(pipe["out_port"])
 
     def _ensure_isodose_pipeline(self, view_name):
         pipelines = getattr(self, "_isodose_pipelines", None)
@@ -584,6 +588,8 @@ class DoseMixin:
 
         sigma = float(self.isodose_smooth_slider.value()) * 0.1
         rad = max(sigma * 2.0, 0.5)
+        mask_vtk = self._active_clip_mask_vtk()
+        mask_key = (id(mask_vtk), int(mask_vtk.GetMTime())) if mask_vtk is not None else None
         pipe = pipelines.get(view_name)
         if pipe is None or pipe.get("dose_reslice") is not dose_reslice:
             smooth = vtk.vtkImageGaussianSmooth()
@@ -602,9 +608,12 @@ class DoseMixin:
                 "smooth": smooth,
                 "resample": resample,
                 "sigma": sigma,
+                "body_hi_reslice": None,
                 "stencil_src": None,
                 "stencil": None,
+                "out_port": resample.GetOutputPort(),
                 "body_reslice": None,
+                "mask_key": None,
             }
             pipelines[view_name] = pipe
             self._wire_isodose_input(view_name, pipe)
@@ -615,13 +624,14 @@ class DoseMixin:
                 pipe["smooth"].SetRadiusFactors(rad, rad, 0.0)
                 pipe["sigma"] = sigma
             cur_body = self._isodose_body_reslices.get(view_name)
-            if pipe.get("body_reslice") is not cur_body:
+            if pipe.get("body_reslice") is not cur_body or pipe.get("mask_key") != mask_key:
                 self._wire_isodose_input(view_name, pipe)
                 pipe["body_reslice"] = cur_body
             elif cur_body is not None:
-                self._sync_body_reslice_to_dose(
-                    self.views[view_name]["reslice"], dose_reslice, cur_body
-                )
+                ct_reslice = self.views[view_name]["reslice"]
+                self._sync_body_reslice_to_dose(ct_reslice, dose_reslice, cur_body)
+                if pipe.get("body_hi_reslice") is not None:
+                    self._sync_body_reslice_to_dose(ct_reslice, pipe["resample"], pipe["body_hi_reslice"])
         return pipe
 
     def _setup_isodose_actors(self):
@@ -698,9 +708,7 @@ class DoseMixin:
                 actor._isodose_level = level_gy
 
                 if pipe is not None:
-                    actor.SetMapper(
-                        self._build_isodose_mapper(pipe["resample"].GetOutputPort(), level_gy)
-                    )
+                    actor.SetMapper(self._build_isodose_mapper(pipe["out_port"], level_gy))
 
                 ren_map[view_name].AddActor(actor)
                 self.isodose_actors[view_name].append(actor)
@@ -728,6 +736,9 @@ class DoseMixin:
         if reslice.GetResliceAxes() is not axes:
             reslice.SetResliceAxes(axes)
         reslice.SetOutputSpacing(*(float(v) for v in ct_reslice.GetOutputSpacing()))
+        body_reslice = self._isodose_body_reslices.get(view_name)
+        if body_reslice is not None:
+            self._sync_body_reslice_to_dose(ct_reslice, reslice, body_reslice)
 
     def _update_isodose_overlay(self, view_name):
         """Sync the persistent isodose pipeline for ``view_name`` without recreating actors."""
@@ -740,11 +751,7 @@ class DoseMixin:
             return
         for actor in self.isodose_actors.get(view_name, []):
             if actor.GetMapper() is None:
-                actor.SetMapper(
-                    self._build_isodose_mapper(
-                        pipe["resample"].GetOutputPort(), actor._isodose_level
-                    )
-                )
+                actor.SetMapper(self._build_isodose_mapper(pipe["out_port"], actor._isodose_level))
 
     def _update_rt_overlays(self, view_name):
         if view_name not in self.views:
@@ -946,11 +953,8 @@ class DoseMixin:
 
     def _on_isodose_body_changed(self, _idx):
         name = self.isodose_body_combo.currentText()
-        mask_vtk = (
-            None
-            if not name or name.startswith("(")
-            else self.structures.get(name, {}).get("vtk_mask")
-        )
+        mask_vtk = None if not name or name.startswith("(") else self.structures.get(name, {}).get("vtk_mask")
+        self._clipped_dose_key = None
         if mask_vtk is None:
             self._isodose_body_name = None
             self._isodose_body_reslices = {}
@@ -965,11 +969,15 @@ class DoseMixin:
                 r.SetBackgroundLevel(0)
                 self._isodose_body_reslices[view_name] = r
 
+        for view_name in list(self.dose_reslices):
+            self._wire_wash_input(view_name)
         for view_name in list(getattr(self, "_isodose_pipelines", {})):
             self._ensure_isodose_pipeline(view_name)
         if self._dose_display_mode() in ("iso", "dose_rate_iso"):
             for view_name in self.isodose_actors:
                 self._update_isodose_overlay(view_name)
+        if self.dose_image is not None:
+            self._update_dose_3d()
             _render_panel(self)
 
     def _refresh_isodose_body_combo(self):

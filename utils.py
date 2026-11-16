@@ -717,3 +717,138 @@ def resample_mask_to_dose(mask_vtk, dose_origin, dose_spacing, dose_dims):
         reslicer.GetOutput().GetPointData().GetScalars()
     ).reshape(nz, ny, nx) > 0
     return arr, dose_grid_coverage(mask_vtk, dose_origin, dose_spacing, dose_dims)
+
+
+def clip_vtk_image_to_mask(dose_vtk, mask_vtk, out_vtk=None, mask_cache=None):
+    """Return a copy of ``dose_vtk`` zeroed outside ``mask_vtk`` without mutating ``dose_vtk``.
+
+    ``mask_cache`` is an optional ``(mask_id, mask_mtime, dims, spacing, origin, mask_zyx)``
+    tuple so repeated scale/display updates avoid re-reslicing the structure mask.
+    """
+    from vtk.util import numpy_support
+
+    dims = tuple(int(d) for d in dose_vtk.GetDimensions())
+    spacing = tuple(float(s) for s in dose_vtk.GetSpacing())
+    origin = tuple(float(o) for o in dose_vtk.GetOrigin())
+    mask_id = id(mask_vtk)
+    mask_mtime = int(mask_vtk.GetMTime())
+
+    if (
+        mask_cache is not None
+        and mask_cache[0] == mask_id
+        and mask_cache[1] == mask_mtime
+        and mask_cache[2] == dims
+        and mask_cache[3] == spacing
+        and mask_cache[4] == origin
+    ):
+        mask_zyx = mask_cache[5]
+    else:
+        mask_zyx, _ = resample_mask_to_dose(mask_vtk, origin, spacing, dims)
+        mask_cache = (mask_id, mask_mtime, dims, spacing, origin, mask_zyx)
+
+    src_scalars = dose_vtk.GetPointData().GetScalars()
+    src_arr = numpy_support.vtk_to_numpy(src_scalars).reshape(dims[2], dims[1], dims[0])
+    clipped = np.where(mask_zyx, src_arr, np.float32(0.0)).astype(np.float32, copy=False)
+
+    reuse = (
+        out_vtk is not None
+        and out_vtk.GetDimensions() == dims
+        and out_vtk.GetSpacing() == spacing
+        and out_vtk.GetOrigin() == origin
+    )
+    if reuse:
+        dst_scalars = out_vtk.GetPointData().GetScalars()
+        if (
+            dst_scalars is not None
+            and dst_scalars.GetDataType() == vtk.VTK_FLOAT
+            and dst_scalars.GetNumberOfTuples() == clipped.size
+        ):
+            dst = np.asarray(memoryview(dst_scalars)).reshape(clipped.shape)
+            np.copyto(dst, clipped, casting="unsafe")
+            dst_scalars.Modified()
+        else:
+            vtk_arr = numpy_support.numpy_to_vtk(
+                np.ascontiguousarray(clipped).ravel(), deep=True, array_type=vtk.VTK_FLOAT
+            )
+            out_vtk.GetPointData().SetScalars(vtk_arr)
+        out_vtk.Modified()
+    else:
+        vtk_arr = numpy_support.numpy_to_vtk(
+            np.ascontiguousarray(clipped).ravel(), deep=True, array_type=vtk.VTK_FLOAT
+        )
+        out_vtk = vtk.vtkImageData()
+        out_vtk.SetDimensions(*dims)
+        out_vtk.SetSpacing(*spacing)
+        out_vtk.SetOrigin(*origin)
+        out_vtk.GetPointData().SetScalars(vtk_arr)
+
+    return out_vtk, mask_cache
+
+
+def make_2d_body_stencil(input_port, body_reslice):
+    """Clip a 2D VTK image port to >= 0.5 of ``body_reslice``, zeroing exterior."""
+    stencil_src = vtk.vtkImageToImageStencil()
+    stencil_src.SetInputConnection(body_reslice.GetOutputPort())
+    stencil_src.ThresholdByUpper(0.5)
+    stencil = vtk.vtkImageStencil()
+    stencil.SetInputConnection(input_port)
+    stencil.SetStencilConnection(stencil_src.GetOutputPort())
+    stencil.SetBackgroundValue(0.0)
+    stencil.ReverseStencilOff()
+    return stencil_src, stencil
+
+
+def fmt_dose_legend(val):
+    v = float(val)
+    if v == 0.0:
+        return "0"
+    av = abs(v)
+    if av >= 10.0:
+        return f"{v:.1f}"
+    return f"{v:.2f}" if av >= 0.01 else f"{v:.2e}"
+
+
+def make_overlay_text_actor(text, nx, ny, size=10, color=(0.88, 0.90, 0.94)):
+    actor = vtk.vtkTextActor()
+    actor.SetInput(str(text))
+    p = actor.GetTextProperty()
+    p.SetFontFamilyToArial()
+    p.SetFontSize(int(size))
+    p.SetColor(*(float(c) for c in color))
+    p.BoldOff()
+    p.ItalicOff()
+    p.ShadowOff()
+    p.SetJustificationToRight()
+    p.SetVerticalJustificationToTop()
+    actor.GetPositionCoordinate().SetCoordinateSystemToNormalizedViewport()
+    actor.SetPosition(float(nx), float(ny))
+    actor.PickableOff()
+    return actor
+
+
+def style_dose_scalar_bar(sb, lut, is_rate=False):
+    hi = float(lut.GetRange()[1])
+    sb.SetLookupTable(lut)
+    sb.SetTitle("Gy/s" if is_rate else "Gy")
+    sb.SetNumberOfLabels(5)
+    fmt = "%.2g" if hi >= 1e4 else ("%.1f" if hi >= 10.0 else ("%.2f" if hi >= 0.05 else "%.2g"))
+    sb.SetLabelFormat(fmt)
+    sb.UnconstrainedFontSizeOn()
+    sb.SetPosition(0.88, 0.58)
+    sb.SetWidth(0.09)
+    sb.SetHeight(0.35)
+    sb.SetMaximumWidthInPixels(54)
+    sb.SetBarRatio(0.26)
+    sb.SetVerticalTitleSeparation(6)
+    sb.SetTextPad(4)
+    sb.DrawBackgroundOff()
+    sb.DrawFrameOff()
+    sb.PickableOff()
+    for tp, sz in ((sb.GetTitleTextProperty(), 11), (sb.GetLabelTextProperty(), 10)):
+        tp.SetFontFamilyToArial()
+        tp.SetFontSize(sz)
+        tp.BoldOff()
+        tp.ItalicOff()
+        tp.ShadowOff()
+        tp.SetColor(0.88, 0.90, 0.94)
+    return sb

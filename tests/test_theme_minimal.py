@@ -227,3 +227,97 @@ def test_centered_tabs_narrow_window_shrinks_right_balance():
         assert bar.x() + 2 >= left.geometry().right() + 1
     finally:
         tabs.close()
+
+
+def test_prone_mouse_3d_camera_and_body_clipping_all_modes(tmp_path):
+    """Prone small-animal CTs orient dorsal (+Y) up in 3D, auto-select body clip on
+    workspace import, and clip 2D wash, 2D isodose (post-smooth), and 3D dose volume."""
+    import numpy as np
+    import pytest
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+    import utils
+
+    app = _app()
+    theme.apply_theme(app)
+
+    nx, ny, nz = 40, 40, 60
+    hu = np.full((nz, ny, nx), -1000.0, dtype=np.float32)
+    z, y, x = np.meshgrid(
+        np.arange(nz, dtype=np.float32),
+        np.arange(ny, dtype=np.float32),
+        np.arange(nx, dtype=np.float32),
+        indexing="ij",
+    )
+    body = (((x - 20.0) / 10.0) ** 2 + ((y - 20.0) / 8.0) ** 2 + ((z - 30.0) / 22.0) ** 2) <= 1.0
+    spine = (((x - 20.0) / 2.5) ** 2 + ((y - 26.0) / 2.5) ** 2 + ((z - 30.0) / 20.0) ** 2) <= 1.0
+    hu[body] = 40.0
+    hu[spine] = 900.0
+
+    ct_path = tmp_path / "prone_mouse.nii.gz"
+    img_vtk = utils.arrays_to_vtk(hu, spacing=(1.0, 1.0, 1.0), origin=(-20.0, -20.0, -30.0))
+    utils.save_nifti(img_vtk, [1, 0, 0], [0, 1, 0], [0, 0, 1], str(ct_path))
+
+    w = MainWindow()
+    w.resize(1100, 760)
+    w.show()
+    ct = w.ct_panel
+    try:
+        ct._load_path(str(ct_path))
+        _settle(app)
+
+        cam = ct.ren_3d.GetActiveCamera()
+        vx, vy, vz = cam.GetViewUp()
+        assert vy > 0.85, f"Expected dorsal (+Y) ViewUp for prone mouse, got {(vx, vy, vz)}"
+        offset = np.asarray(cam.GetPosition(), dtype=float) - np.asarray(cam.GetFocalPoint(), dtype=float)
+        dx, dy, dz = offset / np.linalg.norm(offset)
+        assert dx < -0.4 and dy > 0.1, f"Expected right-dorsal 3D camera offset, got {(dx, dy, dz)}"
+
+        imported = ct.workspace.import_structures({"body": body.astype(np.uint8)})
+        assert imported == ["body"]
+        assert ct.isodose_body_combo.currentText() == "body"
+
+        ct._dose_raw = np.full((nz, ny, nx), 10.0, dtype=np.float32)
+        ct._dose_dims = (nx, ny, nz)
+        ct._dose_spacing = (1.0, 1.0, 1.0)
+        ct._dose_origin_lps = np.array([-20.0, -20.0, -30.0], dtype=float)
+        ct._rebuild_dose_vtk()
+        ct._setup_dose_overlays()
+        ct.dose_display_combo.setCurrentText("Color Wash")
+        ct._update_dose_3d()
+        _settle(app)
+
+        # Unmasked raw and self.dose_image stay intact (for DVH & Film Gamma)
+        assert float(ct._dose_raw.min()) == pytest.approx(10.0)
+        raw_scalars = vtk_to_numpy(ct.dose_image.GetPointData().GetScalars()).reshape(nz, ny, nx)
+        assert float(raw_scalars.min()) == pytest.approx(10.0)
+
+        # 3D dose volume mapper uses body-clipped scalars (0 outside body)
+        vol_input = ct.dose_volume_actor.GetMapper().GetInput()
+        vol_arr = vtk_to_numpy(vol_input.GetPointData().GetScalars()).reshape(nz, ny, nx)
+        assert float(vol_arr[~body].max()) == 0.0
+        assert float(vol_arr[body].min()) == pytest.approx(10.0)
+
+        # 2D wash stencil output zeroes exterior air
+        wash_prod = ct._dose_color_maps["Axial"].GetInputConnection(0, 0).GetProducer()
+        wash_prod.Update()
+        w_out = wash_prod.GetOutput()
+        w_dims = w_out.GetDimensions()
+        w_arr = vtk_to_numpy(w_out.GetPointData().GetScalars()).reshape(w_dims[1], w_dims[0])
+        assert float(w_arr[0, 0]) == 0.0
+        assert float(w_arr[w_dims[1] // 2, w_dims[0] // 2]) == pytest.approx(10.0)
+
+        # 2D isodose post-resample stencil preserves interior superficial dose without exterior spill
+        ct.dose_display_combo.setCurrentText("Isodose Lines")
+        ct.isodose_smooth_slider.setValue(20)
+        _settle(app)
+        pipe = ct._isodose_pipelines["Axial"]
+        iso_prod = pipe["out_port"].GetProducer()
+        iso_prod.Update()
+        iso_out = iso_prod.GetOutput()
+        i_dims = iso_out.GetDimensions()
+        i_arr = vtk_to_numpy(iso_out.GetPointData().GetScalars()).reshape(i_dims[1], i_dims[0])
+        assert float(i_arr[0, 0]) == 0.0
+        assert float(i_arr[i_dims[1] // 2, i_dims[0] // 2]) == pytest.approx(10.0)
+    finally:
+        ct.cleanup()
+        w.close()

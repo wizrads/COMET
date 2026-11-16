@@ -529,6 +529,20 @@ class WorkspaceAPI:
             if hasattr(ct, "ren_3d") and ct.ren_3d is not None:
                 ct.ren_3d.ResetCameraClippingRange()
 
+            if hasattr(ct, "isodose_body_combo"):
+                active_clip = getattr(ct, "_isodose_body_name", None)
+                if ct.isodose_body_combo.currentIndex() == 0:
+                    for candidate in ("body", "Body", "Mouse_Body"):
+                        if candidate in ct.structures:
+                            b_idx = ct.isodose_body_combo.findText(candidate)
+                            if b_idx > 0:
+                                ct.isodose_body_combo.setCurrentIndex(b_idx)
+                                break
+                elif active_clip and active_clip in new_structures:
+                    b_idx = ct.isodose_body_combo.findText(active_clip)
+                    if b_idx > 0:
+                        ct._on_isodose_body_changed(b_idx)
+
             chosen_ptv = (
                 name_map.get(set_ptv, set_ptv)
                 if set_ptv
