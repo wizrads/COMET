@@ -13,6 +13,17 @@ histogram (DRVH) evaluation. FLASH TPS is intended for research use only.
 
 <br clear="left" />
 
+<p align="center">
+  <img src="docs/screenshots/ct_mpr_isodose_film.png" alt="FLASH TPS 2x2 MPR and 3D CT workspace with normalized Monte Carlo isodose lines and registered Coronal film overlay" width="100%" />
+</p>
+
+*Synchronized Axial, Coronal, Sagittal, and 3D views of a subcutaneous sarcoma mouse plan showing normalized OpenTOPAS isodose contours, structure centroid normalization, and registered Coronal radiochromic film.*
+
+| Home Workspace | UHDR Dose Rate Wash |
+| :---: | :---: |
+| <img src="docs/screenshots/home_workspace.png" alt="Home tab workflow stepper and workspace status" width="100%" /> | <img src="docs/screenshots/ct_uhdr_dose_rate.png" alt="CT tab UHDR dose rate wash overlay" width="100%" /> |
+| Study status, workflow badges, and recent files in `Home`. | Pulsed UHDR dose rate (`Gy/s`) wash across MPR and 3D views. |
+
 ## Installation
 
 Python 3.10 through 3.12 is supported on macOS, Linux, and Windows. On macOS, PySide6
@@ -27,13 +38,9 @@ conda env create -f environment.yml && conda activate flash-tps
 python -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
 ```
 
-The `Segmentation` tab runs immediately with its built in Hounsfield unit (HU) mouse
-segmenter. Neural network auto segmentation on CPU uses optional packages that can be
-installed in the same environment:
-
-```bash
-pip install torch onnxruntime monai
-```
+`requirements.txt` and `environment.yml` include `onnxruntime`, `nibabel`, and `psutil` so
+the bundled CPU `MouseSeg` ONNX models (`models/mouseseg/`) run immediately at startup.
+External PyTorch and MONAI checkpoints (`.pt`, `.pth`) optionally use `pip install torch monai`.
 
 Dose simulation and geometry preview in the `Monte Carlo` tab call an external OpenTOPAS
 installation. At startup, FLASH TPS searches for the `topas` executable on `PATH`, at
@@ -100,24 +107,35 @@ Criteria presets include `3% / 1 mm` for preclinical mouse fields and `3% / 2 mm
 fields. Film conversion supports in field auto scale, relative peak, or polynomial optical
 density (`netOD`) calibration with global or local normalization and CSV and PDF exports.
 
+<p align="center">
+  <img src="docs/screenshots/film_gamma_analysis.png" alt="2D radiochromic film gamma analysis comparing TOPAS reference dose and registered EBT3 film" width="100%" />
+</p>
+
 ### Preclinical Auto Segmentation
 
 The `Segmentation` tab (`extensions/auto_segmentation.py`, backed by
-`panels/auto_seg_engine.py`) runs 3D organ segmentation on preclinical micro CT scans on CPU
-without requiring a GPU. Users can load custom trained PyTorch TorchScript models, MONAI
-`UNet` or `SegResNet` checkpoints (`.pt`, `.pth`), ONNX Runtime models (`.onnx`), or
-external `nnUNet` and custom CLI commands. A built in HU segmenter also extracts mouse body,
-lungs, and skeleton without external weights. Organ names and colors load automatically from
-`.labels.csv`, `.json`, or `dataset.json` sidecars or from the mouse organ preset.
+`panels/auto_seg_engine.py`, `panels/mouseseg_inference.py`, and
+`panels/contour_postprocess.py`) runs 3D organ and target segmentation on preclinical micro
+CT scans on CPU without a GPU or PyTorch. Bundled pure CPU `onnxruntime` INT8 `MouseSeg`
+models (`models/mouseseg/`) segment 11 internal organs plus skeleton (`bladder`, `lung`,
+`heart`, `liver`, `intestine`, `kidney`, `spleen`, `stomach`, `trachea`, `bone`,
+`thigh_muscle`), `subcutaneous_tumor` (GTV), and cradle stripped `body`. Calibrated tumor
+presets (`GTV Sensitivity`, `GTV Small Lesion`, `GTV Conformal`), `Single flank lesion`
+filtering, `Pick Seed` or `Isocenter` tumor selection, and `protect_internal_oars` conflict
+resolution prevent tumor contours from overlapping protected organs.
 
-Preprocessing resamples voxel spacing, clips and normalizes HU intensities, and removes the
-mouse cradle before 3D sliding window CPU inference. Inference runs with a configurable CPU
-thread count, live patch progress, and user cancellation. Postprocessing then removes small
-islands, keeps largest connected components, and fills 3D holes without rerunning the
-network. Users inspect contours in an interactive 2D slice preview and edit structure names
-in the summary table. Selected masks then import into the `CT` and `DVH` tabs via
-`self.workspace.import_structures(...)` or export as `<stem>.nii.gz` and `<stem>.labels.csv`
-files.
+Physical millimeter volume calibrated signed distance field (`SDF`) smoothing in
+`panels/contour_postprocess.py` refines masks with thick slice anisotropy guarding,
+organ specific 3D hole filling, and small island removal without rerunning the network.
+Enabling `Prepare kV dose inputs` generates a cradle stripped CT and 4 material map (`air`,
+`lung_air`, `soft_tissue`, `bone`) that transfers directly to `Monte Carlo` via
+`Send kV to MC`. External PyTorch TorchScript, MONAI (`UNet`, `SegResNet`), custom `.onnx`,
+or `nnUNet` CLI backends remain supported alongside `<stem>.nii.gz` and
+`<stem>.labels.csv` export and workspace import via `self.workspace.import_structures(...)`.
+
+<p align="center">
+  <img src="docs/screenshots/mouse_auto_segmentation.png" alt="Preclinical mouse CPU auto segmentation with MouseSeg 12-class OARs, subcutaneous tumor, and calibrated SDF smoothing" width="100%" />
+</p>
 
 ### Collimator Portal and Aperture Export
 
@@ -133,6 +151,10 @@ Whyatt tolerances. Completed apertures export as OpenTOPAS `.ap` coordinate file
 transfer in one click to the `Monte Carlo` tab along with the computed `Patient/TransX,Y`
 CAX alignment shifts.
 
+<p align="center">
+  <img src="docs/screenshots/collimator_bev_drr.png" alt="Collimator BEV portal over cached DRR radiograph with machined aperture polygon" width="100%" />
+</p>
+
 ### Monte Carlo Simulation and AAPM TG-268 Reporting
 
 The `Monte Carlo` tab reads OpenTOPAS templates and standalone parameter files without
@@ -141,7 +163,8 @@ modifying them and writes timestamped simulation files into `mc_runs/` so relati
 template (`data/topas_templates/phsp_template_default.txt`) with a phase space source
 (`.phsp`). In phase space mode, the composer inspects `.header` metadata to configure
 `PhaseSpaceMultipleUse`, checks `.ap` aperture vertices against `TsAperture` `RMax` bounds,
-and exports canonical LPS DICOM slices when needed.
+optionally applies `Use cradle-stripped kV CT` material maps (`-1000 HU` exterior and
+immobilization cradle), and exports canonical LPS DICOM slices when needed.
 
 `Preview Geometry (Qt)` launches a sub second 20 history OpenGL wireframe check before full
 particle transport. Batch simulations stream console output with stabilized `1 Hz` progress,
@@ -150,6 +173,10 @@ binary `Sum` and `Standard_Deviation` scorers into a companion 32 bit 1 sigma st
 uncertainty DICOM volume (`<dose_stem>_uncertainty.dcm`) and writes `AAPM TG-268`
 (`RECORDS`) simulation metadata to `<dose_stem>_records.json`. Built in exporters generate
 Markdown reports, draft Methods paragraphs, LaTeX tables, and CSV summaries for manuscripts.
+
+<p align="center">
+  <img src="docs/screenshots/monte_carlo_topas.png" alt="Monte Carlo OpenTOPAS runner showing phase space source, aperture alignment, cradle-stripped CT, and 1-sigma uncertainty scoring" width="100%" />
+</p>
 
 ### DVH and UHDR Dose Rate Evaluation
 
@@ -167,6 +194,11 @@ threshold in amber when a cropped Monte Carlo scorer omits peripheral structure 
 Metrics and plots export to CSV and white canvas vector PDF figures through
 `panels/figures.py`.
 
+| Cumulative DVH with 1 Sigma Bands | Pulsed UHDR DRVH |
+| :---: | :---: |
+| <img src="docs/screenshots/dvh_uncertainty.png" alt="Cumulative DVH plot and metrics table with 1 sigma Monte Carlo confidence bands" width="100%" /> | <img src="docs/screenshots/drvh_uhdr.png" alt="Dose Rate Volume Histogram with 40 Gy/s UHDR threshold and per-structure metrics" width="100%" /> |
+| Cumulative DVH with 1 sigma Monte Carlo ribbons and grid coverage. | Pulsed UHDR DRVH showing `40 Gy/s` threshold, `DPP`, and `IDR`. |
+
 ## Creating Extension Panels
 
 Contributors can add a new tab in a single Python file without editing core application
@@ -179,6 +211,10 @@ panel under `View > Extensions` and `--examples`. The bundled reference extensio
 biologically effective dose (`BED`) and equivalent dose in 2 Gy fractions (`EQD2`) weighted
 by a normal tissue dose rate FLASH modifying factor (`FMF`). Full helper details appear in
 [extensions/README.md](extensions/README.md).
+
+<p align="center">
+  <img src="docs/screenshots/flash_biology.png" alt="FLASH Biology extension tab computing cumulative BEDVH and EQD2 with normal tissue FMF" width="100%" />
+</p>
 
 Save the starter template below as `extensions/mean_check.py` and run `python main.py`:
 
@@ -254,7 +290,9 @@ restore a YAML safe dictionary inside `.yaml` study files under `extensions:<key
 | `panels/home.py` | Workflow stepper, study status summary, recent file lists, and study actions |
 | `panels/ct/` | Modular 2x2 MPR and 3D viewer, contouring, dose washes, normalization, and film overlay |
 | `panels/contouring.py` | Pure NumPy 2D brush, polygon rasterization, slice interpolation, and mask export |
-| `panels/auto_seg_engine.py` | CPU inference, resampling, mouse HU segmentation, and morphological postprocessing |
+| `panels/contour_postprocess.py` | Volume calibrated 3D SDF contour smoothing, hole filling, and OAR conflict protection |
+| `panels/auto_seg_engine.py` | CPU inference wrapper, resampling, mouse HU segmentation, and kV dose input orchestration |
+| `panels/mouseseg_inference.py` | Pure CPU 8 stage ONNX Runtime inference for whole body mouse micro CT and kV material maps |
 | `panels/collimator.py` | Anterior BEV portal, cached bone weighted DRR, polygon simplification, and `.ap` export |
 | `panels/monte_carlo.py` | Read only OpenTOPAS composer, Qt wireframe preview, and live console runner |
 | `panels/mc_helpers.py` | TOPAS parameter substitution, `.phsp` header parser, and `.ap` geometry checks |
@@ -264,6 +302,7 @@ restore a YAML safe dictionary inside `.yaml` study files under `extensions:<key
 | `panels/gamma_window.py` | Physical millimeter 2D radiochromic film gamma analysis (`pymedphys`) and PDF reports |
 | `panels/profile_window.py` | Interactive 1D dose, dose rate, and HU line profile window |
 | `panels/figures.py` | Clinical Arial Matplotlib helpers, significant digit formatters, and vector PDF export |
+| `models/mouseseg/` | Bundled INT8 ONNX `MouseSeg` weights (`ablation3_kd_clean_int8.onnx`, `student_a_2d_kd_degraded_int8.onnx`) |
 | `extensions/` | Auto discovered extension tabs (`extensions/auto_segmentation.py`, `extensions/example_flash_biology.py`) |
 | `tests/` | Automated unit, orientation, Monte Carlo, extension, and Qt/VTK regression tests |
 
