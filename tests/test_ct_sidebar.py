@@ -50,6 +50,10 @@ def test_five_sections_in_order(ct):
     assert all(b.isHidden() for k, b in ct.sections.items() if k != "data")
 
 
+@pytest.mark.skipif(
+    not (os.path.isdir(CT_PATH) and os.path.isfile(SEG) and os.path.isfile(DOSE)),
+    reason="Local MousePhantomCT/testContours/RTDOSE fixtures not present in data/",
+)
 def test_auto_open_on_load(ct):
     for load, path, key in ((ct._load_path, CT_PATH, "view"),
                             (ct._on_load_nifti_seg_path, SEG, "structures"),
@@ -75,6 +79,10 @@ def test_more_subsections_collapsible(ct):
     assert all(b.isChecked() for b in btns)
 
 
+@pytest.mark.skipif(
+    not (os.path.isdir(CT_PATH) and os.path.isfile(DOSE)),
+    reason="Local MousePhantomCT/RTDOSE fixtures not present in data/",
+)
 def test_mc_opens_dose_section(ct, tmp_path, monkeypatch):
     assert not hasattr(ct, "_dn_section_body")
     mc = ct.app.mc_panel

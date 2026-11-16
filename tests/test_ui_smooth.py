@@ -77,7 +77,17 @@ def test_ct_views_redraw_when_tab_shown():
     _settle(app)
     w.tabs.setCurrentIndex(0)                 # load while CT tab is hidden
     _settle(app)
-    w.ct_panel._load_path(CT_PATH)
+    tmp_dir = None
+    if os.path.isdir(CT_PATH):
+        w.ct_panel._load_path(CT_PATH)
+    else:
+        import tempfile
+        import SimpleITK as sitk
+
+        tmp_dir = tempfile.TemporaryDirectory()
+        synth_ct = os.path.join(tmp_dir.name, "synth_ct.nii.gz")
+        sitk.WriteImage(sitk.Image([16, 16, 8], sitk.sitkInt16), synth_ct)
+        w.ct_panel._load_path(synth_ct)
     _settle(app)
 
     rw = w.ct_panel.render_window
@@ -93,6 +103,8 @@ def test_ct_views_redraw_when_tab_shown():
         rw.RemoveObserver(tag)
     w.ct_panel.cleanup()
     w.close()
+    if tmp_dir is not None:
+        tmp_dir.cleanup()
     assert sizes, "CT views were not redrawn when the CT tab became visible"
     assert sizes[-1] == expected, (
         f"last redraw at {sizes[-1]}, but the visible view is {expected}: "

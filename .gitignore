@@ -1,17 +1,80 @@
-data/
+# Python bytecode, packaging, environments, and caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+env/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# OS metadata
+.DS_Store
+._*
+.AppleDouble
+.LSOverride
+
+# Editors, IDEs, and local agent configs
+.vscode/
+.idea/
+*.swp
+*.swo
+.claude/
+.cursor/
+.superpowers/
+AGENTS.md
+CLAUDE.md
+TODO.md
+TPS_CURRENT_ISSUES.md
+orientation.md
+docs/superpowers/
+
+# Local manuscript drafts, LaTeX build files, and exported figures/PDFs
+flashtps.*
+*.tex
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.synctex.gz
+*.toc
+figures/
+dvh.pdf
+
+# Medical imaging, studies, MC run outputs, and legacy reference folders
+MousePhantomCT/
 dicom_export/
 mc_runs/
-to_refactor/
+studies/
+reoriented_scan*
 archive/
-__pycache__/
-.claude
-.git
-.DS_Store
-tests/*
-# ...except the RTSTRUCT orientation regression test: it guards a bug whose
-# failure mode is a silently mirrored structure, so it belongs in the repo.
-# Runs headless (no Qt): python tests/test_rtstruct_orientation.py
-!tests/test_rtstruct_orientation.py
-!tests/test_dose_coverage.py
-!tests/test_mouseseg_integration.py
-!tests/test_contour_postprocess.py
+to_refactor/
+panels/ai.py
+*.dcm
+*.nii
+*.nii.gz
+*.phsp
+*.npz
+
+# Local data directory (keep only small default TOPAS/aperture/HU templates)
+data/*
+!data/topas_templates/
+!data/topas_templates/**
+!data/apertures_templates/
+!data/apertures_templates/**
+!data/HUtoMaterialSchneider.txt
+
+# Local manual DICOM probe scripts in tests/
+tests/make_test_dicoms.py
+tests/probe_vtk_dicom_reader.py
+tests/test_flip_roundtrip.py
+tests/test_orientation_roundtrip.py
