@@ -422,3 +422,38 @@ def test_brain_protected_and_dynamic_organ_order() -> None:
     assert int(np.count_nonzero((out == 12) & (out == 11))) == 0
     # Trachea lumen at class 4 stays open
     assert int(np.count_nonzero(out[16:32, 9:12, 23:26] == 4)) == 0
+
+
+def test_max_abs_volume_drift_excludes_tiny_specks_and_2x_stride_008mm_accuracy() -> None:
+    # 1. Tiny 0.25 mm^3 speck beside a 20 mm^3 liver should not inflate max_abs_volume_drift_pct
+    sp = (0.20, 0.20, 0.20)
+    vol = np.zeros((48, 48, 48), dtype=np.uint8)
+    zz, yy, xx = np.ogrid[:48, :48, :48]
+    liver = (((zz - 24) / 8.5) ** 2 + ((yy - 24) / 8.5) ** 2 + ((xx - 24) / 8.5) ** 2) <= 1.0
+    vol[liver] = 4
+    vol[4:6, 4:8, 4:8] = 7  # 32 voxels = 0.256 mm^3 (< 0.5 mm^3 min_island_mm3) -> shrinks via island removal
+
+    _, rep = postprocess_label_volume(
+        vol,
+        sp,
+        config=ContourPostprocessConfig(mode="calibrated", sigma_mm=0.25, min_island_mm3=0.5),
+        body_label_id=None,
+    )
+    assert rep["per_structure"]["spleen"]["raw_vol_mm3"] < 5.0
+    assert rep["max_abs_volume_drift_pct"] == pytest.approx(abs(rep["per_structure"]["liver"]["volume_drift_pct"]))
+    assert rep["max_abs_volume_drift_pct"] < 1.5
+
+    # 2. High-res 0.080 mm subvolume (> 4,000,000 voxels) hits 2x strided SDF path with < 1.5% drift
+    sp_08 = (0.08, 0.08, 0.08)
+    shape_08 = (164, 164, 164)  # 4,410,944 voxels > 4_000_000
+    z8, y8, x8 = np.ogrid[: shape_08[0], : shape_08[1], : shape_08[2]]
+    sphere_08 = (((z8 - 82) * 0.08) ** 2 + ((y8 - 82) * 0.08) ** 2 + ((x8 - 82) * 0.08) ** 2) <= (2.5 ** 2)
+    _, info_08 = smooth_binary_mask_calibrated(
+        sphere_08,
+        sp_08,
+        sigma_mm=0.30,
+        calibrate_volume=True,
+        fill_holes=True,
+        min_island_mm3=0.5,
+    )
+    assert abs(info_08["volume_drift_pct"]) < 1.5

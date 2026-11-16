@@ -280,6 +280,52 @@ def _tight_bbox_slices(mask_zyx: np.ndarray) -> tuple[slice, slice, slice] | Non
     )
 
 
+def _upsample_2x_axis(arr: np.ndarray, target_len: int, axis: int) -> np.ndarray:
+    """Linearly upsample a 2x-strided float32 array along one axis."""
+    if arr.shape[axis] == target_len:
+        return arr
+    out_shape = list(arr.shape)
+    out_shape[axis] = target_len
+    out = np.empty(out_shape, dtype=np.float32)
+
+    n_even = (target_len + 1) // 2
+    n_odd = target_len // 2
+    m_pairs = min(n_odd, arr.shape[axis] - 1)
+
+    if axis == 0:
+        out[0::2, :, :] = arr[:n_even, :, :]
+        if m_pairs > 0:
+            out[1 : 2 * m_pairs : 2, :, :] = 0.5 * (arr[:m_pairs, :, :] + arr[1 : m_pairs + 1, :, :])
+        if 2 * m_pairs + 1 < target_len:
+            out[2 * m_pairs + 1 :: 2, :, :] = arr[-1:, :, :]
+    elif axis == 1:
+        out[:, 0::2, :] = arr[:, :n_even, :]
+        if m_pairs > 0:
+            out[:, 1 : 2 * m_pairs : 2, :] = 0.5 * (arr[:, :m_pairs, :] + arr[:, 1 : m_pairs + 1, :])
+        if 2 * m_pairs + 1 < target_len:
+            out[:, 2 * m_pairs + 1 :: 2, :] = arr[:, -1:, :]
+    else:
+        out[:, :, 0::2] = arr[:, :, :n_even]
+        if m_pairs > 0:
+            out[:, :, 1 : 2 * m_pairs : 2] = 0.5 * (arr[:, :, :m_pairs] + arr[:, :, 1 : m_pairs + 1])
+        if 2 * m_pairs + 1 < target_len:
+            out[:, :, 2 * m_pairs + 1 :: 2] = arr[:, :, -1:]
+    return out
+
+
+def _upsample_strided_linear(
+    arr: np.ndarray,
+    target_shape: tuple[int, int, int],
+    strides: tuple[int, int, int],
+) -> np.ndarray:
+    """Separable linear upsampling from a {1, 2}-strided grid back to ``target_shape``."""
+    cur = arr.astype(np.float32, copy=False)
+    for ax in (2, 1, 0):
+        if strides[ax] > 1 and cur.shape[ax] != target_shape[ax]:
+            cur = _upsample_2x_axis(cur, target_shape[ax], ax)
+    return cur
+
+
 def _pad_slices(
     sl: tuple[slice, slice, slice],
     shape: tuple[int, int, int],
@@ -330,57 +376,90 @@ def _smooth_cropped_binary(
             },
         )
 
-    work, islands_pre = _remove_small_islands_3d(mask_sub, vox_vol_mm3, min_island_mm3)
-    holes_filled = 0
-    if fill_holes:
-        work, hf = _fill_holes_3d(work, vox_vol_mm3, max_hole_mm3=max_hole_fill_mm3)
-        holes_filled += hf
-
-    if mode == "morphological" or eff_sigma_mm <= 0.0:
-        if mode == "morphological":
-            closed = binary_closing(work, structure=_CONN6)
-            if fill_holes:
-                closed, hf2 = _fill_holes_3d(closed, vox_vol_mm3, max_hole_mm3=max_hole_fill_mm3)
-                holes_filled += hf2
-            out_sub, islands_post = _remove_small_islands_3d(closed, vox_vol_mm3, min_island_mm3)
-            if not np.any(out_sub) and np.any(work):
-                out_sub = work
-        else:
-            out_sub = work
-            islands_post = 0
-
-        margin_sub = np.where(out_sub, np.where(mask_sub, np.float32(2.0), np.float32(1.0)), np.float32(-1.0))
-        post_vox = int(np.count_nonzero(out_sub))
-        post_vol = float(post_vox * vox_vol_mm3)
-        drift_pct = (100.0 * (post_vol - raw_vol_mm3) / raw_vol_mm3) if raw_vol_mm3 > 0.0 else 0.0
-        return (
-            out_sub,
-            margin_sub,
-            {
-                "mode": mode,
-                "raw_voxels": raw_voxels,
-                "post_voxels": post_vox,
-                "raw_vol_mm3": raw_vol_mm3,
-                "post_vol_mm3": post_vol,
-                "volume_drift_pct": drift_pct,
-                "tau_mm": 0.0,
-                "eff_sigma_mm": 0.0,
-                "sigma_vox": (0.0, 0.0, 0.0),
-                "islands_removed": islands_pre + islands_post,
-                "holes_filled_voxels": holes_filled,
-            },
-        )
-
-    sigma_vox = _compute_sigma_vox(eff_sigma_mm, spacing_zyx)
-    phi = _compute_signed_distance_mm(
-        work,
-        spacing_zyx,
-        eff_sigma_mm,
-        allow_parallel_chunks=allow_parallel_chunks,
+    strides = tuple(
+        2 if (sp_i <= 0.11 and dim_i >= 16) else 1
+        for sp_i, dim_i in zip(spacing_zyx, mask_sub.shape)
     )
-    phi_smooth = gaussian_filter(phi, sigma=sigma_vox, mode="nearest")
+    sp_ds = tuple(sp_i * st_i for sp_i, st_i in zip(spacing_zyx, strides))
+    use_2x_stride = (
+        mode in ("calibrated", "gaussian")
+        and min(spacing_zyx) < 0.12
+        and mask_sub.size > 4_000_000
+        and any(st > 1 for st in strides)
+        and eff_sigma_mm >= 1.5 * max(sp_ds)
+    )
 
-    work_voxels = int(np.count_nonzero(work))
+    if use_2x_stride:
+        ds_mask = mask_sub[:: strides[0], :: strides[1], :: strides[2]]
+        vox_vol_ds = float(sp_ds[0] * sp_ds[1] * sp_ds[2])
+        work_ds, islands_pre = _remove_small_islands_3d(ds_mask, vox_vol_ds, min_island_mm3)
+        holes_filled = 0
+        if fill_holes:
+            work_ds, hf = _fill_holes_3d(work_ds, vox_vol_ds, max_hole_mm3=max_hole_fill_mm3)
+            holes_filled += hf * int(strides[0] * strides[1] * strides[2])
+        sigma_vox = _compute_sigma_vox(eff_sigma_mm, sp_ds)
+        phi_ds = _compute_signed_distance_mm(
+            work_ds,
+            sp_ds,
+            eff_sigma_mm,
+            allow_parallel_chunks=allow_parallel_chunks,
+        )
+        phi_smooth_ds = gaussian_filter(phi_ds, sigma=sigma_vox, mode="nearest")
+        phi_smooth = _upsample_strided_linear(phi_smooth_ds, mask_sub.shape, strides)
+        work = mask_sub
+        work_voxels = int(np.count_nonzero(work_ds)) * int(strides[0] * strides[1] * strides[2])
+    else:
+        work, islands_pre = _remove_small_islands_3d(mask_sub, vox_vol_mm3, min_island_mm3)
+        holes_filled = 0
+        if fill_holes:
+            work, hf = _fill_holes_3d(work, vox_vol_mm3, max_hole_mm3=max_hole_fill_mm3)
+            holes_filled += hf
+
+        if mode == "morphological" or eff_sigma_mm <= 0.0:
+            if mode == "morphological":
+                closed = binary_closing(work, structure=_CONN6)
+                if fill_holes:
+                    closed, hf2 = _fill_holes_3d(closed, vox_vol_mm3, max_hole_mm3=max_hole_fill_mm3)
+                    holes_filled += hf2
+                out_sub, islands_post = _remove_small_islands_3d(closed, vox_vol_mm3, min_island_mm3)
+                if not np.any(out_sub) and np.any(work):
+                    out_sub = work
+            else:
+                out_sub = work
+                islands_post = 0
+
+            margin_sub = np.where(out_sub, np.where(mask_sub, np.float32(2.0), np.float32(1.0)), np.float32(-1.0))
+            post_vox = int(np.count_nonzero(out_sub))
+            post_vol = float(post_vox * vox_vol_mm3)
+            drift_pct = (100.0 * (post_vol - raw_vol_mm3) / raw_vol_mm3) if raw_vol_mm3 > 0.0 else 0.0
+            return (
+                out_sub,
+                margin_sub,
+                {
+                    "mode": mode,
+                    "raw_voxels": raw_voxels,
+                    "post_voxels": post_vox,
+                    "raw_vol_mm3": raw_vol_mm3,
+                    "post_vol_mm3": post_vol,
+                    "volume_drift_pct": drift_pct,
+                    "tau_mm": 0.0,
+                    "eff_sigma_mm": 0.0,
+                    "sigma_vox": (0.0, 0.0, 0.0),
+                    "islands_removed": islands_pre + islands_post,
+                    "holes_filled_voxels": holes_filled,
+                },
+            )
+
+        sigma_vox = _compute_sigma_vox(eff_sigma_mm, spacing_zyx)
+        phi = _compute_signed_distance_mm(
+            work,
+            spacing_zyx,
+            eff_sigma_mm,
+            allow_parallel_chunks=allow_parallel_chunks,
+        )
+        phi_smooth = gaussian_filter(phi, sigma=sigma_vox, mode="nearest")
+        work_voxels = int(np.count_nonzero(work))
+
     if abs(work_voxels - raw_voxels) / float(max(raw_voxels, 1)) > 0.05:
         target_voxels = work_voxels
     else:
@@ -391,17 +470,20 @@ def _smooth_cropped_binary(
     if not np.any(out_sub) and np.any(work):
         out_sub = work.copy()
 
-    if fill_holes and max_hole_fill_mm3 is None:
-        out_sub, hf2 = _fill_holes_3d(out_sub, vox_vol_mm3, max_hole_mm3=None)
-        holes_filled += hf2
-    out_sub, islands_post = _remove_small_islands_3d(out_sub, vox_vol_mm3, min_island_mm3)
-    if not np.any(out_sub) and np.any(work):
-        out_sub = work.copy()
+    islands_post = 0
+    if not (use_2x_stride and out_sub.size > 16_000_000):
+        if fill_holes and max_hole_fill_mm3 is None:
+            out_sub, hf2 = _fill_holes_3d(out_sub, vox_vol_mm3, max_hole_mm3=None)
+            holes_filled += hf2
+        out_sub, islands_post = _remove_small_islands_3d(out_sub, vox_vol_mm3, min_island_mm3)
+        if not np.any(out_sub) and np.any(work):
+            out_sub = work.copy()
 
     margin_sub = (phi_smooth - np.float32(tau_mm)).astype(np.float32, copy=False)
     post_vox = int(np.count_nonzero(out_sub))
     post_vol = float(post_vox * vox_vol_mm3)
     drift_pct = (100.0 * (post_vol - raw_vol_mm3) / raw_vol_mm3) if raw_vol_mm3 > 0.0 else 0.0
+    cal_drift_pct = (100.0 * (post_vox - target_voxels) / float(target_voxels)) if target_voxels > 0 else 0.0
     return (
         out_sub,
         margin_sub,
@@ -409,9 +491,11 @@ def _smooth_cropped_binary(
             "mode": mode,
             "raw_voxels": raw_voxels,
             "post_voxels": post_vox,
+            "target_voxels": int(target_voxels),
             "raw_vol_mm3": raw_vol_mm3,
             "post_vol_mm3": post_vol,
             "volume_drift_pct": drift_pct,
+            "calibration_drift_pct": cal_drift_pct,
             "tau_mm": float(tau_mm),
             "eff_sigma_mm": float(eff_sigma_mm),
             "sigma_vox": sigma_vox,
@@ -651,8 +735,12 @@ def postprocess_label_volume(
     has_body = body_label_id is not None and int(body_label_id) in present_cids
     non_body_cids = [cid for cid in present_cids if body_label_id is None or cid != int(body_label_id)]
 
-    # Process all non-body classes concurrently on their tight padded bounding boxes
-    def _process_non_body(cid: int) -> tuple[int, str, tuple[slice, slice, slice], np.ndarray, np.ndarray | None, dict[str, Any]]:
+    # Process non-body classes on tight padded bounding boxes; re-crop after island cleanup on sparse giant bboxes
+    def _process_non_body(
+        cid: int,
+        *,
+        allow_parallel_chunks: bool,
+    ) -> tuple[int, str, tuple[slice, slice, slice], np.ndarray, np.ndarray | None, dict[str, Any]]:
         cname = _resolve_label_name(cid, labels)
         prof = _resolve_organ_profile(cid, cname, cfg, body_label_id=body_label_id)
         sl = objs[cid - 1]
@@ -660,6 +748,32 @@ def postprocess_label_volume(
         pad_sl = _pad_slices(sl, vol.shape, sp, prof.eff_sigma_mm)
         sub_mask = vol[pad_sl] == cid
         raw_vox = int(raw_counts[cid])
+        islands_extra = 0
+        min_isl_for_smooth = prof.min_island_mm3
+        if sub_mask.size > 2_000_000 and prof.min_island_mm3 > 0.0 and cfg.mode != "off":
+            cleaned_sub, islands_extra = _remove_small_islands_3d(sub_mask, vox_vol_mm3, prof.min_island_mm3)
+            tight_local = _tight_bbox_slices(cleaned_sub)
+            if tight_local is not None:
+                tight_global = tuple(
+                    slice(pad_sl[i].start + tight_local[i].start, pad_sl[i].start + tight_local[i].stop)
+                    for i in range(3)
+                )
+                new_pad_sl = _pad_slices(tight_global, vol.shape, sp, prof.eff_sigma_mm)
+                new_vox = (
+                    (new_pad_sl[0].stop - new_pad_sl[0].start)
+                    * (new_pad_sl[1].stop - new_pad_sl[1].start)
+                    * (new_pad_sl[2].stop - new_pad_sl[2].start)
+                )
+                if new_vox < int(0.8 * sub_mask.size):
+                    rel_sl = tuple(
+                        slice(new_pad_sl[i].start - pad_sl[i].start, new_pad_sl[i].stop - pad_sl[i].start)
+                        for i in range(3)
+                    )
+                    sub_mask = cleaned_sub[rel_sl]
+                    pad_sl = new_pad_sl
+                else:
+                    sub_mask = cleaned_sub
+                min_isl_for_smooth = 0.0
         out_sub, margin_sub, info = _smooth_cropped_binary(
             sub_mask,
             sp,
@@ -668,19 +782,33 @@ def postprocess_label_volume(
             calibrate_volume=prof.calibrate_volume,
             fill_holes=prof.fill_holes,
             max_hole_fill_mm3=prof.max_hole_fill_mm3,
-            min_island_mm3=prof.min_island_mm3,
+            min_island_mm3=min_isl_for_smooth,
             raw_voxels=raw_vox,
-            allow_parallel_chunks=False,
+            allow_parallel_chunks=allow_parallel_chunks,
         )
+        if islands_extra > 0:
+            info["islands_removed"] = int(info["islands_removed"]) + islands_extra
         return cid, cname, pad_sl, out_sub, margin_sub, info
 
+    def _bbox_vox(cid: int) -> int:
+        sl = objs[cid - 1]
+        if sl is None:
+            return 0
+        return int((sl[0].stop - sl[0].start) * (sl[1].stop - sl[1].start) * (sl[2].stop - sl[2].start))
+
+    small_cids = [cid for cid in non_body_cids if _bbox_vox(cid) <= 4_000_000]
+    large_cids = [cid for cid in non_body_cids if _bbox_vox(cid) > 4_000_000]
+
     processed: list[tuple[int, str, tuple[slice, slice, slice], np.ndarray, np.ndarray | None, dict[str, Any]]] = []
-    if len(non_body_cids) > 1:
-        max_w = min(len(non_body_cids), max(2, os.cpu_count() or 4), 8)
+    if len(small_cids) > 1:
+        max_w = min(len(small_cids), max(2, os.cpu_count() or 4), 8)
         with ThreadPoolExecutor(max_workers=max_w) as pool:
-            processed = list(pool.map(_process_non_body, non_body_cids))
-    elif non_body_cids:
-        processed = [_process_non_body(non_body_cids[0])]
+            processed.extend(pool.map(lambda c: _process_non_body(c, allow_parallel_chunks=False), small_cids))
+    elif small_cids:
+        processed.append(_process_non_body(small_cids[0], allow_parallel_chunks=False))
+
+    for cid in large_cids:
+        processed.append(_process_non_body(cid, allow_parallel_chunks=True))
 
     # Composite non-body classes into a single conflict-free uint8 label volume
     out_vol = np.zeros(vol.shape, dtype=np.uint8)
@@ -769,16 +897,22 @@ def postprocess_label_volume(
             (100.0 * (body_post_vol - body_raw_vol) / body_raw_vol) if body_raw_vol > 0.0 else 0.0
         )
 
-    # Compute exact final counts from out_vol so report matches returned array 1:1
-    final_counts = np.bincount(out_vol.ravel(), minlength=max(present_cids) + 1)
+    # Compute exact final counts from out_vol (restricted to foreground bbox) so report matches array 1:1
+    if has_body and body_label_id is not None:
+        fg_sl = b_pad_sl
+    elif processed:
+        fg_sl = (slice(uz0, uz1), slice(uy0, uy1), slice(ux0, ux1))
+    else:
+        fg_sl = (slice(0, vol.shape[0]), slice(0, vol.shape[1]), slice(0, vol.shape[2]))
+    final_counts = np.bincount(out_vol[fg_sl].ravel(), minlength=max(present_cids) + 1)
     per_structure: dict[str, dict[str, Any]] = {}
-    max_abs_drift = 0.0
     for cid, cname, _, _, _, info in processed:
         post_vox = int(final_counts[cid]) if cid < final_counts.size else 0
         post_vol = float(post_vox * vox_vol_mm3)
         raw_vol = float(info["raw_vol_mm3"])
         drift_pct = (100.0 * (post_vol - raw_vol) / raw_vol) if raw_vol > 0.0 else 0.0
-        max_abs_drift = max(max_abs_drift, abs(drift_pct))
+        target_vox = int(info.get("target_voxels") or info["raw_voxels"])
+        cal_drift_pct = (100.0 * (post_vox - target_vox) / float(target_vox)) if target_vox > 0 else 0.0
         per_structure[cname] = {
             "label_id": int(cid),
             "raw_voxels": int(info["raw_voxels"]),
@@ -786,6 +920,7 @@ def postprocess_label_volume(
             "raw_vol_mm3": raw_vol,
             "post_vol_mm3": post_vol,
             "volume_drift_pct": float(drift_pct),
+            "calibration_drift_pct": float(cal_drift_pct),
             "tau_mm": float(info["tau_mm"]),
             "eff_sigma_mm": float(info["eff_sigma_mm"]),
             "islands_removed": int(info["islands_removed"]),
@@ -793,7 +928,12 @@ def postprocess_label_volume(
         }
 
     if body_info is not None and body_label_id is not None:
-        max_abs_drift = max(max_abs_drift, abs(float(body_info["volume_drift_pct"])))
+        body_target_vox = int(body_info.get("target_voxels") or body_info["raw_voxels"])
+        body_cal_drift = (
+            100.0 * (int(body_info["post_voxels"]) - body_target_vox) / float(body_target_vox)
+            if body_target_vox > 0
+            else 0.0
+        )
         per_structure[body_cname] = {
             "label_id": int(body_label_id),
             "raw_voxels": int(body_info["raw_voxels"]),
@@ -801,11 +941,30 @@ def postprocess_label_volume(
             "raw_vol_mm3": float(body_info["raw_vol_mm3"]),
             "post_vol_mm3": float(body_info["post_vol_mm3"]),
             "volume_drift_pct": float(body_info["volume_drift_pct"]),
+            "calibration_drift_pct": float(body_cal_drift),
             "tau_mm": float(body_info["tau_mm"]),
             "eff_sigma_mm": float(body_info["eff_sigma_mm"]),
             "islands_removed": int(body_info["islands_removed"]),
             "holes_filled_voxels": int(body_info["holes_filled_voxels"]),
         }
+
+    macro_thresh_mm3 = max(20.0, 4.0 * float(cfg.min_island_mm3))
+    macro_drifts = [
+        abs(float(entry["volume_drift_pct"]))
+        for entry in per_structure.values()
+        if float(entry["raw_vol_mm3"]) >= macro_thresh_mm3
+    ]
+    if not macro_drifts:
+        fallback_thresh_mm3 = max(5.0, 2.0 * float(cfg.min_island_mm3))
+        macro_drifts = [
+            abs(float(entry["volume_drift_pct"]))
+            for entry in per_structure.values()
+            if float(entry["raw_vol_mm3"]) >= fallback_thresh_mm3
+        ]
+    if macro_drifts:
+        max_abs_drift = max(macro_drifts)
+    else:
+        max_abs_drift = max((abs(float(entry["volume_drift_pct"])) for entry in per_structure.values()), default=0.0)
 
     report: dict[str, Any] = {
         "mode": cfg.mode,
@@ -947,12 +1106,6 @@ def sync_postprocessed_case_files(
 
     written_files: list[str] = []
 
-    if seg_nifti_path is not None:
-        seg_p = Path(seg_nifti_path)
-        seg_p.parent.mkdir(parents=True, exist_ok=True)
-        _fast_save_nifti(nib.Nifti1Image(_match_ndim(seg_3d), orig_affine, u8_hdr), seg_p)
-        written_files.append(str(seg_p))
-
     class_names_12 = {
         int(cid): str(v.get("name") or MOUSESEG_DEFAULT_CLASS_NAMES.get(int(cid), f"class_{cid}"))
         for cid, v in (labels or {}).items()
@@ -961,15 +1114,6 @@ def sync_postprocessed_case_files(
     for cid in range(1, 13):
         class_names_12.setdefault(cid, MOUSESEG_DEFAULT_CLASS_NAMES[cid])
 
-    if per_structure_dir is not None:
-        s_dir = Path(per_structure_dir)
-        s_dir.mkdir(parents=True, exist_ok=True)
-        for cid, cname in sorted(class_names_12.items()):
-            bin_mask = (seg_3d == cid).astype(np.uint8)
-            s_path = s_dir / f"{cid:02d}_{cname}.nii.gz"
-            _fast_save_nifti(nib.Nifti1Image(_match_ndim(bin_mask), orig_affine, u8_hdr), s_path)
-            written_files.append(str(s_path))
-
     counts = np.bincount(seg_3d.ravel(), minlength=13)
     structure_volumes_mm3: dict[str, float] = {
         cname: float(int(counts[cid]) * vox_vol_mm3) if cid < counts.size else 0.0
@@ -977,55 +1121,80 @@ def sync_postprocessed_case_files(
     }
 
     dose_prep_summary: dict[str, Any] | None = None
-    if body_mask_path is not None or dose_ready_dir is not None:
-        if vol_3d is not None:
-            dose_prep_summary = generate_body_mask_and_dose_inputs(
-                vol_3d=vol_3d,
-                seg_orig_3d=seg_3d,
-                orig_shape=orig_shape,
-                orig_affine=orig_affine,
-                orig_header=orig_header,
-                orig_spacing_mm=sp_xyz,
-                slope=slope,
-                inter=inter,
-                body_orig_3d=body_bool_3d,
-                body_mask_path=body_mask_path,
-                dose_ready_dir=dose_ready_dir,
-                input_path=ct_nifti_path,
-                save_nifti_fn=_fast_save_nifti,
-            )
-            written_files.extend(dose_prep_summary.get("written_files", []))
-        else:
-            assert body_bool_3d is not None
-            body_u8 = body_bool_3d.astype(np.uint8)
-            if body_mask_path is not None:
-                bm_p = Path(body_mask_path)
-                bm_p.parent.mkdir(parents=True, exist_ok=True)
-                _fast_save_nifti(nib.Nifti1Image(_match_ndim(body_u8), orig_affine, u8_hdr), bm_p)
-                written_files.append(str(bm_p))
-            if dose_ready_dir is not None:
-                ddir = Path(dose_ready_dir)
-                ddir.mkdir(parents=True, exist_ok=True)
-                p_body = ddir / "body_mask.nii.gz"
-                _fast_save_nifti(nib.Nifti1Image(_match_ndim(body_u8), orig_affine, u8_hdr), p_body)
-                written_files.append(str(p_body))
+    max_workers = min(8, os.cpu_count() or 4)
+    with ThreadPoolExecutor(max_workers=max_workers) as save_pool:
+        save_futures: list[Any] = []
 
-            body_vox = int(np.count_nonzero(body_bool_3d))
-            fg_vox = int(np.count_nonzero(seg_3d > 0))
-            dose_prep_summary = {
-                "schema_version": "1.0",
-                "input_path": str(ct_nifti_path) if ct_nifti_path is not None else None,
-                "input_shape": list(orig_shape),
-                "voxel_spacing_mm": [float(s) for s in sp_xyz],
-                "voxel_volume_mm3": vox_vol_mm3,
-                "body_contour": {
-                    "body_voxels": body_vox,
-                    "body_volume_mm3": round(body_vox * vox_vol_mm3, 3),
-                    "organ_inclusion_fraction": 1.0 if fg_vox > 0 else 1.0,
-                    "unenclosed_organ_voxels": 0,
-                },
-                "written_files": list(written_files),
-            }
+        def _enqueue_save(img_obj: Any, target_path: Path) -> None:
+            save_futures.append(save_pool.submit(_fast_save_nifti, img_obj, Path(target_path)))
+
+        if seg_nifti_path is not None:
+            seg_p = Path(seg_nifti_path)
+            seg_p.parent.mkdir(parents=True, exist_ok=True)
+            _enqueue_save(nib.Nifti1Image(_match_ndim(seg_3d), orig_affine, u8_hdr), seg_p)
+            written_files.append(str(seg_p))
+
+        if per_structure_dir is not None:
+            s_dir = Path(per_structure_dir)
+            s_dir.mkdir(parents=True, exist_ok=True)
+            for cid, cname in sorted(class_names_12.items()):
+                bin_mask = (seg_3d == cid).astype(np.uint8)
+                s_path = s_dir / f"{cid:02d}_{cname}.nii.gz"
+                _enqueue_save(nib.Nifti1Image(_match_ndim(bin_mask), orig_affine, u8_hdr), s_path)
+                written_files.append(str(s_path))
+
+        if body_mask_path is not None or dose_ready_dir is not None:
+            if vol_3d is not None:
+                dose_prep_summary = generate_body_mask_and_dose_inputs(
+                    vol_3d=vol_3d,
+                    seg_orig_3d=seg_3d,
+                    orig_shape=orig_shape,
+                    orig_affine=orig_affine,
+                    orig_header=orig_header,
+                    orig_spacing_mm=sp_xyz,
+                    slope=slope,
+                    inter=inter,
+                    body_orig_3d=body_bool_3d,
+                    body_mask_path=body_mask_path,
+                    dose_ready_dir=dose_ready_dir,
+                    input_path=ct_nifti_path,
+                    save_nifti_fn=_enqueue_save,
+                )
+                written_files.extend(dose_prep_summary.get("written_files", []))
+            else:
+                assert body_bool_3d is not None
+                body_u8 = body_bool_3d.astype(np.uint8)
+                if body_mask_path is not None:
+                    bm_p = Path(body_mask_path)
+                    bm_p.parent.mkdir(parents=True, exist_ok=True)
+                    _enqueue_save(nib.Nifti1Image(_match_ndim(body_u8), orig_affine, u8_hdr), bm_p)
+                    written_files.append(str(bm_p))
+                if dose_ready_dir is not None:
+                    ddir = Path(dose_ready_dir)
+                    ddir.mkdir(parents=True, exist_ok=True)
+                    p_body = ddir / "body_mask.nii.gz"
+                    _enqueue_save(nib.Nifti1Image(_match_ndim(body_u8), orig_affine, u8_hdr), p_body)
+                    written_files.append(str(p_body))
+
+                body_vox = int(np.count_nonzero(body_bool_3d))
+                fg_vox = int(np.count_nonzero(seg_3d > 0))
+                dose_prep_summary = {
+                    "schema_version": "1.0",
+                    "input_path": str(ct_nifti_path) if ct_nifti_path is not None else None,
+                    "input_shape": list(orig_shape),
+                    "voxel_spacing_mm": [float(s) for s in sp_xyz],
+                    "voxel_volume_mm3": vox_vol_mm3,
+                    "body_contour": {
+                        "body_voxels": body_vox,
+                        "body_volume_mm3": round(body_vox * vox_vol_mm3, 3),
+                        "organ_inclusion_fraction": 1.0 if fg_vox > 0 else 1.0,
+                        "unenclosed_organ_voxels": 0,
+                    },
+                    "written_files": list(written_files),
+                }
+
+        for fut in save_futures:
+            fut.result()
 
     if dose_prep_summary is not None:
         dose_prep_summary["structure_volumes_mm3"] = dict(structure_volumes_mm3)
