@@ -1,5 +1,5 @@
 # === Phase Space TOPAS template ===
-# Rendered at run time by FLASH TPS MonteCarloPanel without modifying this file.
+# Rendered at run time by COMET MonteCarloPanel without modifying this file.
 # The two PLACEHOLDER lines below are substituted with a PhaseSpace source
 # block and a histories count respectively. Do not delete them.
 #
@@ -122,7 +122,7 @@ s:Ge/Aperture3/FileFormat    = "XYCoordinates"
 b:Ge/Aperture3/PrintPoints   = "True"
 sc:Ge/Aperture3/DrawingStyle = "WireFrame"
 
-# --- Patient (DICOM volume; DicomDirectory is overwritten by FLASH TPS at run time) ---
+# --- Patient (DICOM volume; DicomDirectory is overwritten by COMET at run time) ---
 d:Ge/PhantomAirgap = 1.5 cm
 d:Ge/c             = Ge/Aperture3/TransZ + Ge/Aperture3/HL cm
 d:Ge/PhantomSSD    = Ge/c + Ge/PhantomAirgap cm

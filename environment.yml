@@ -1,4 +1,4 @@
-# FLASH TPS — conda environment
+# COMET — conda environment
 # Create with:  conda env create -f environment.yml
 # Activate:     conda activate flash-tps
 #

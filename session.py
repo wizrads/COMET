@@ -1,4 +1,4 @@
-"""Study save / load for FLASH TPS.
+"""Study save / load for COMET.
 
 A study is a titled YAML file that captures session state: file paths, CT view
 settings, structures, RCF film registration, dose normalization, and per-panel
@@ -771,7 +771,7 @@ def _restore_study(path, app) -> None:
         if hasattr(app, "update_workflow_status"):
             app.update_workflow_status()
         app.home_panel.refresh_status()
-        app.setWindowTitle(f"FLASH TPS — {title}")
+        app.setWindowTitle(f"COMET — {title}")
         app.statusBar().showMessage(f"Study loaded: {title}")
     except Exception as exc:
         log.warning("Study: post-load refresh error: %s", exc)

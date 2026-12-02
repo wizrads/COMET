@@ -195,7 +195,7 @@ def test_centered_tabs_narrow_window_shrinks_right_balance():
     app = _app()
     theme.apply_theme(app)
     tabs = CenteredTabs()
-    left = QLabel("FLASH")
+    left = QLabel("COMET")
     left.setFixedSize(77, 26)
     right = _CornerBalanceWidget()
     tabs.setCornerWidget(left, Qt.TopLeftCorner)

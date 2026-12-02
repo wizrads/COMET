@@ -1,4 +1,4 @@
-"""Preclinical mouse CT auto-segmentation extension panel for FLASH TPS.
+"""Preclinical mouse CT auto-segmentation extension panel for COMET.
 
 Supports CPU-first 3D inference with PyTorch/TorchScript, MONAI ``state_dict``
 checkpoints, ONNX Runtime, nnU-Net v2 or custom CLI commands, and a zero-weight

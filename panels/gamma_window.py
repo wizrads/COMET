@@ -1,4 +1,4 @@
-"""Publication-grade 2D Film Gamma Analysis window for FLASH TPS.
+"""Publication-grade 2D Film Gamma Analysis window for COMET.
 
 Compares the registered radiochromic film (RCF) overlay against the simulated
 TOPAS Coronal RT Dose plane in physical millimeter coordinates using the
@@ -2358,7 +2358,7 @@ class GammaWindow(QDialog):
         norm_tag = "Local" if res.is_local else "Global (Van Dyk)"
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
-            w.writerow(["# FLASH TPS: 2D Film Gamma Analysis"])
+            w.writerow(["# COMET: 2D Film Gamma Analysis"])
             w.writerow([
                 "# Pass Rate (%)",
                 f"{res.pass_rate:.2f}" if np.isfinite(res.pass_rate) else "N/A",

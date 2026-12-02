@@ -1,4 +1,4 @@
-"""FLASH TPS — minimalist dark clinical theme.
+"""COMET — minimalist dark clinical theme.
 
 Call :func:`apply_theme` on the QApplication right after creation. Panels and
 plots can read :func:`current_colors` or call :func:`style_mpl` to style
@@ -667,7 +667,7 @@ def style_mpl(fig, axes=None, grid=True):
 
 
 def apply_theme(app):
-    """Apply the FLASH TPS dark clinical theme."""
+    """Apply the COMET dark clinical theme."""
     app.setStyle("Fusion")
     base_font = QFont("Arial", 10)
     base_font.setFamilies(["Arial", "Helvetica Neue", "Helvetica"])

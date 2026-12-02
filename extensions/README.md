@@ -1,7 +1,7 @@
-# Writing Extension Panels for FLASH TPS
+# Writing Extension Panels for COMET
 
-You can add a new tab to FLASH TPS without editing any core application files.
-Create a `.py` file in `extensions/` that subclasses `BasePanel`, and FLASH TPS
+You can add a new tab to COMET without editing any core application files.
+Create a `.py` file in `extensions/` that subclasses `BasePanel`, and COMET
 discovers and mounts it automatically at startup.
 
 ## 30-Line Starter Template

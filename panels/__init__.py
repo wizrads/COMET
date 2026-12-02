@@ -1,4 +1,4 @@
-"""Panels and workspace interface for FLASH TPS.
+"""Panels and workspace interface for COMET.
 
 Drop a ``.py`` file subclassing :class:`BasePanel` into ``extensions/`` to add
 a new tab automatically at startup, or register a panel directly with

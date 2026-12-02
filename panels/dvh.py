@@ -1685,7 +1685,7 @@ class DVHPanel(BasePanel):
         T_total = max((n_p - 1) / prf + tau_us / 1_000_000.0, 1e-12)
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
-            w.writerow(["# DRVH export — FLASH TPS"])
+            w.writerow(["# DRVH export — COMET"])
             w.writerow(["# PRF (Hz)", prf])
             w.writerow(["# Pulse duration (us)", tau_us])
             w.writerow(["# N pulses", n_p])

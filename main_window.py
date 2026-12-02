@@ -1,4 +1,4 @@
-"""FLASH TPS — main application window."""
+"""COMET — main application window."""
 
 from pathlib import Path
 import sys
@@ -79,13 +79,13 @@ def _macos_objc_bridge():
 
 
 def set_macos_dock_icon() -> bool:
-    """Set the macOS Dock icon from the cropped transparent FLASH emblem."""
+    """Set the macOS Dock icon to the COMET app tile (``app_icon.png``)."""
     if sys.platform != "darwin":
         return False
     try:
         import ctypes
 
-        pix = icons.get_app_logo_pixmap(256)
+        pix = icons.get_app_tile_pixmap(512)
         ba = QByteArray()
         buf = QBuffer(ba)
         buf.open(QIODevice.WriteOnly)
@@ -262,7 +262,7 @@ class CenteredTabs(QTabWidget):
 
 
 class MainWindow(QMainWindow):
-    """Top-level FLASH TPS window."""
+    """Top-level COMET window."""
 
     _TAB_ORDER = ("home", "ct", "cc", "mc", "dvh")
 
@@ -276,7 +276,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self, *, enable_examples: bool = False):
         super().__init__()
-        self.setWindowTitle("FLASH TPS")
+        self.setWindowTitle("COMET")
         self.fit_to_screen()
 
         self.recents = RecentFilesManager(max_items=10)
@@ -317,7 +317,7 @@ class MainWindow(QMainWindow):
 
         self.brand_widget = QWidget()
         self.brand_widget.setObjectName("topBarBrand")
-        self.brand_widget.setToolTip("FLASH Treatment Planning System")
+        self.brand_widget.setToolTip("COMET Treatment Planning System")
         brand_layout = QHBoxLayout(self.brand_widget)
         brand_layout.setContentsMargins(8, 2, 2, 2)
         brand_layout.setSpacing(5)
@@ -326,7 +326,7 @@ class MainWindow(QMainWindow):
         self.brand_logo_label.setAlignment(Qt.AlignCenter)
         self.brand_logo_label.setPixmap(icons.get_app_logo_pixmap(icons.TOPBAR_LOGO_SIZE))
         brand_layout.addWidget(self.brand_logo_label)
-        self.brand_text_label = QLabel("FLASH")
+        self.brand_text_label = QLabel("COMET")
         self.brand_text_label.setObjectName("topBarBrandText")
         brand_layout.addWidget(self.brand_text_label)
         self.tabs.setCornerWidget(self.brand_widget, Qt.TopLeftCorner)
@@ -769,7 +769,7 @@ class MainWindow(QMainWindow):
         try:
             out = _session.save_study(title.strip(), self)
             self._current_study_path = str(out.resolve())
-            self.setWindowTitle(f"FLASH TPS — {title.strip()}")
+            self.setWindowTitle(f"COMET — {title.strip()}")
             self.statusBar().showMessage(f"Study saved: {out}")
         except Exception as exc:
             QMessageBox.critical(self, "Save Study", f"Could not save study:\n{exc}")
@@ -833,7 +833,7 @@ class MainWindow(QMainWindow):
                 self,
                 "Simulation Running",
                 "A TOPAS Monte Carlo simulation is currently running.\n\n"
-                "Stop the simulation and quit FLASH TPS?",
+                "Stop the simulation and quit COMET?",
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No,
             )

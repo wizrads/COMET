@@ -1,4 +1,4 @@
-"""Home panel — FLASH TPS landing page (workflow, workspace status, recents, actions)."""
+"""Home panel — COMET landing page (workflow, workspace status, recents, actions)."""
 
 from pathlib import Path
 
@@ -54,7 +54,7 @@ class HomePanel(BasePanel):
         self._brand_logo.setFixedSize(icons.HOME_LOGO_SIZE, icons.HOME_LOGO_SIZE)
         self._brand_logo.setAlignment(Qt.AlignCenter)
         self._brand_logo.setPixmap(icons.get_app_logo_pixmap(icons.HOME_LOGO_SIZE))
-        self._brand_logo.setToolTip("FLASH Treatment Planning System")
+        self._brand_logo.setToolTip("COMET Treatment Planning System")
         brand_row.addWidget(self._brand_logo)
 
         brand_text_col = QVBoxLayout()
@@ -62,7 +62,7 @@ class HomePanel(BasePanel):
         brand_text_col.setSpacing(2)
         brand_text_col.addStretch(1)
 
-        title = QLabel("FLASH")
+        title = QLabel("COMET")
         title.setObjectName("appTitle")
         f = title.font()
         f.setPointSize(21)

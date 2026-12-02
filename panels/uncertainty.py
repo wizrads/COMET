@@ -1,4 +1,4 @@
-"""Shared Monte Carlo statistical uncertainty (1-sigma) helpers for FLASH TPS.
+"""Shared Monte Carlo statistical uncertainty (1-sigma) helpers for COMET.
 
 Provides companion uncertainty DICOM and AAPM TG-268 RECORDS JSON discovery,
 linear prescription-scale uncertainty propagation, Gaussian smoothing variance

@@ -26,7 +26,7 @@ SIDEBAR_MAX_WIDTH = 900
 SIDEBAR_DEFAULT_WIDTH = 300
 _CONTENT_MIN_WIDTH = 180
 
-_SETTINGS_ORG = "FLASH TPS"
+_SETTINGS_ORG = "FLASH TPS"  # pre-COMET name, kept so saved settings carry over
 _SETTINGS_APP = "FLASH TPS"
 
 _sidebar_state = {"width": None}
