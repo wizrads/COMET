@@ -1,4 +1,4 @@
-"""FLASH TPS — entry point.
+"""COMET — entry point.
 
 Usage:
     python main.py [path]
@@ -53,8 +53,17 @@ def main():
 
     install_qt_message_filter(qInstallMessageHandler(qt_message_filter))
 
+    if sys.platform == "win32":
+        # Own taskbar identity, so Windows shows the COMET icon instead of python.exe's.
+        try:
+            import ctypes
+
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("COMET.TPS")
+        except Exception:
+            pass
+
     app = QApplication(sys.argv)
-    app.setApplicationName("FLASH TPS")
+    app.setApplicationName("COMET")
     apply_theme(app)
     app.setWindowIcon(icons.get_app_icon())
 

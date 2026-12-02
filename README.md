@@ -1,27 +1,29 @@
-<img src="icon.png" alt="FLASH TPS" width="72" align="left" />
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/branding/comet_logo_horizontal_dark.png" />
+    <img src="docs/branding/comet_logo_horizontal.png" alt="COMET" width="420" />
+  </picture>
+</h1>
 
-# FLASH TPS
-
-FLASH TPS is an open source Python treatment planning system for small animal preclinical
-and clinical ultra high dose rate (UHDR) FLASH radiotherapy research. The desktop interface
+COMET is an open source Python treatment planning system for small animal preclinical and
+clinical radiotherapy research, from conventional dose rates to ultra high dose rate (UHDR)
+FLASH. Its emblem is a comet-shaped isodose distribution. The desktop interface
 combines PySide6, VTK, SimpleITK, and Matplotlib in one clinical workspace. Core tabs and
 bundled extensions cover computed tomography (CT) and structure visualization, CPU mouse
 auto segmentation, and beam eye view (BEV) collimator design. Planning tools also support
 OpenTOPAS Monte Carlo dose and 1 sigma statistical uncertainty simulation, radiochromic film
 2D gamma verification, and cumulative dose volume histogram (DVH) and dose rate volume
-histogram (DRVH) evaluation. FLASH TPS is intended for research use only.
-
-<br clear="left" />
+histogram (DRVH) evaluation. COMET is intended for research use only.
 
 <p align="center">
-  <img src="docs/screenshots/home_workspace.png" alt="FLASH TPS Home workspace showing six step workflow status, loaded study summary, and quick actions" width="100%" />
+  <img src="docs/screenshots/home_workspace.png" alt="COMET Home workspace showing six step workflow status, loaded study summary, and quick actions" width="100%" />
 </p>
 
 *Home workspace showing the six step treatment planning workflow, active study summary, recent datasets, and study actions.*
 
 | CT, Isodose, and Film | UHDR Dose Rate Wash |
 | :---: | :---: |
-| <img src="docs/screenshots/ct_mpr_isodose_film.png" alt="FLASH TPS 2x2 MPR and 3D CT workspace with normalized Monte Carlo isodose lines and registered Coronal film overlay" width="100%" /> | <img src="docs/screenshots/ct_uhdr_dose_rate.png" alt="CT tab UHDR dose rate wash overlay" width="100%" /> |
+| <img src="docs/screenshots/ct_mpr_isodose_film.png" alt="COMET 2x2 MPR and 3D CT workspace with normalized Monte Carlo isodose lines and registered Coronal film overlay" width="100%" /> | <img src="docs/screenshots/ct_uhdr_dose_rate.png" alt="CT tab UHDR dose rate wash overlay" width="100%" /> |
 | Synchronized MPR, 3D volume, `body` clipped isodoses, and Coronal film. | Pulsed UHDR dose rate (`Gy/s`) wash across MPR and 3D views. |
 
 ## Installation
@@ -43,7 +45,7 @@ the bundled CPU `MouseSeg` ONNX models (`models/mouseseg/`) run immediately at s
 External PyTorch and MONAI checkpoints (`.pt`, `.pth`) optionally use `pip install torch monai`.
 
 Dose simulation and geometry preview in the `Monte Carlo` tab call an external OpenTOPAS
-installation. At startup, FLASH TPS searches for the `topas` executable on `PATH`, at
+installation. At startup, COMET searches for the `topas` executable on `PATH`, at
 `~/shellScripts/topas`, and at `/Applications/TOPAS/OpenTOPAS-install/bin/topas`. Any local
 `topas` binary can also be selected in the `Monte Carlo` sidebar, and that path is saved in
 `~/.ct_viewer/mc_config.json`.
@@ -222,7 +224,6 @@ Save the starter template below as `extensions/mean_check.py` and run `python ma
 import numpy as np
 from PySide6.QtWidgets import QLabel, QPushButton, QVBoxLayout
 from panels.base import BasePanel
-
 
 class MeanDoseCheckPanel(BasePanel):
     key = "mean_check"

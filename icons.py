@@ -1,4 +1,4 @@
-"""FLASH TPS — centralized HiDPI clinical vector icon engine and theme binder.
+"""COMET — centralized HiDPI clinical vector icon engine and theme binder.
 
 Renders crisp geometric ``1.5 px`` stroke icons onto ``@2x`` HiDPI ``QPixmap``
 surfaces via ``QPainter`` antialiasing, populating both ``QIcon.Normal`` (full
@@ -48,6 +48,8 @@ TOPBAR_LOGO_SIZE = 22
 HOME_LOGO_SIZE = 52
 
 _ICON_PNG_PATH = Path(__file__).resolve().parent / "icon.png"
+# Dock / taskbar tile: the emblem on a dark rounded square (docs/branding/make_comet_logo.py)
+_APP_TILE_PNG_PATH = Path(__file__).resolve().parent / "app_icon.png"
 
 _ICON_CACHE: dict[tuple[str, str, int], QIcon] = {}
 _LOGO_CROPPED_IMAGE: QImage | None = None
@@ -827,15 +829,27 @@ def get_app_logo_pixmap(size: int = HOME_LOGO_SIZE) -> QPixmap:
     return pix
 
 
+def get_app_tile_pixmap(size: int = 256) -> QPixmap:
+    """Return the COMET app-icon tile (emblem on a dark rounded square) at ``size`` px.
+
+    Used for the macOS Dock and the window / taskbar icon. Falls back to the
+    transparent emblem when ``app_icon.png`` is missing.
+    """
+    src = QImage(str(_APP_TILE_PNG_PATH))
+    if src.isNull():
+        return get_app_logo_pixmap(size)
+    return QPixmap.fromImage(src.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+
 def get_app_icon() -> QIcon:
-    """Return a multi-resolution ``QIcon`` for window and Dock branding."""
+    """Return a multi-resolution ``QIcon`` for window, Dock and taskbar branding."""
     global _APP_ICON_CACHE
     if _APP_ICON_CACHE is not None:
         return _APP_ICON_CACHE
 
     ico = QIcon()
-    for sz in (16, 24, 32, 48, 64, 128, 256):
-        ico.addPixmap(get_app_logo_pixmap(sz))
+    for sz in (16, 24, 32, 48, 64, 128, 256, 512):
+        ico.addPixmap(get_app_tile_pixmap(sz))
     _APP_ICON_CACHE = ico
     return ico
 

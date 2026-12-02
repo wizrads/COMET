@@ -1,4 +1,4 @@
-# FLASH TPS — runtime dependencies
+# COMET — runtime dependencies
 # Install with:  pip install -r requirements.txt
 
 PySide6>=6.5

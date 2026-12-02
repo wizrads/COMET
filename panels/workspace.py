@@ -1,4 +1,4 @@
-"""Workspace data access and structure import for FLASH TPS panels and extensions.
+"""Workspace data access and structure import for COMET panels and extensions.
 
 ``WorkspaceAPI`` (available as ``self.workspace`` on every ``BasePanel``) gives
 panels direct NumPy access to the loaded CT volume, prescription-scaled dose and

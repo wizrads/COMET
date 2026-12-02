@@ -412,6 +412,12 @@ def test_app_logo_pixmap_exterior_transparent_and_isodose_bands_kept(main_win):
     assert tuple(cleaned[c_mid, c_mid]) == (255, 255, 255, 255)
 
     assert not icons.get_app_icon().isNull()
+
+    # Dock / taskbar tile: rounded dark square with transparent corners
+    tile = _pixmap_rgba(icons.get_app_tile_pixmap(128))
+    assert tile.shape[:2] == (128, 128)
+    assert tile[0, 0, 3] == 0 and tile[-1, -1, 3] == 0
+    assert tile[20, 64, 3] == 255, "Tile body should be opaque"
     assert w.tabs.cornerWidget(Qt.TopLeftCorner) is w.brand_widget
     assert w.brand_logo_label.pixmap().size() == QSize(44, 44)
     assert w.home_panel._brand_logo.pixmap().size() == QSize(104, 104)

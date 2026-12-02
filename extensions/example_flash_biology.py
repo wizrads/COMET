@@ -1,6 +1,6 @@
 """Example extension panel: FLASH Radiobiological Effective Dose (BED & EQD2).
 
-Demonstrates how to build a FLASH TPS tab using only ``BasePanel``,
+Demonstrates how to build a COMET tab using only ``BasePanel``,
 ``self.workspace`` (``WorkspaceAPI``), and ``panels.figures``. Enable from the
 ``View`` menu under ``Extensions`` or launch with ``python main.py --examples``.
 """

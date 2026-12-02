@@ -1,4 +1,4 @@
-"""Publication-quality figure export and shared Matplotlib styling for FLASH TPS.
+"""Publication-quality figure export and shared Matplotlib styling for COMET.
 
 Provides:
   - Standard clinical sans-serif Matplotlib typography (Arial / Helvetica)
@@ -132,7 +132,7 @@ def legible_color(rgb, light_bg: bool = False) -> tuple[float, float, float]:
 
 
 def apply_mpl_theme(fig, axes=None, colors: dict | None = None) -> dict:
-    """Style a Matplotlib figure and axes using the active FLASH TPS palette."""
+    """Style a Matplotlib figure and axes using the active COMET palette."""
     configure_mpl_typography()
     c = colors or theme.current_colors()
     if hasattr(theme, "style_mpl"):

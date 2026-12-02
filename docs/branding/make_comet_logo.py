@@ -3,12 +3,15 @@
 A Gaussian dose spot moves along a gentle arc. Its width swells, then tapers
 to a point (the brush lift). Its weight scales as 1/width, so the dose along
 the stroke fades smoothly and every isodose line ends in a point.
-Run from the repo root: python docs/branding/make_comet_logo.py   -> rewrites icon.png
+Run from the repo root: python docs/branding/make_comet_logo.py
+  -> rewrites icon.png (transparent emblem for the top bar and Home),
+     app_icon.png (Dock / taskbar tile), and docs/branding/comet.icns + comet.ico.
 """
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+from pathlib import Path
 
 BLUE, GREEN, YELLOW, RED = "#399EE9", "#48B569", "#F5C242", "#E84134"
 LEVELS = [0.10, 0.30, 0.55, 0.80]          # fraction of max dose
@@ -54,6 +57,59 @@ def render(dose, out, style="fill", size=1024, margin=0.05):
     plt.close(fig)
 
 
+def app_tile(emblem_png, out_png, size=1024):
+    """App icon tile: the emblem on a dark rounded square (macOS icon grid:
+    824 px tile with 100 px margins on a 1024 canvas)."""
+    from PIL import Image, ImageDraw
+
+    s = size / 1024
+    tile, margin, radius = round(824 * s), round(100 * s), round(185 * s)
+    # Vertical gradient matching the app's dark clinical theme.
+    top, bottom = np.array([36, 43, 58]), np.array([14, 17, 24])
+    t = np.linspace(0, 1, tile)[:, None, None]
+    grad = (top + (bottom - top) * t).repeat(tile, axis=1).astype(np.uint8)
+    bg = Image.fromarray(np.dstack([grad, np.full((tile, tile, 1), 255, np.uint8)]))
+    mask = Image.new("L", (tile, tile), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, tile - 1, tile - 1), radius, fill=255)
+    bg.putalpha(mask)
+    ImageDraw.Draw(bg).rounded_rectangle((1, 1, tile - 2, tile - 2), radius - 1,
+                                         outline=(255, 255, 255, 26), width=max(1, round(3 * s)))
+    em = Image.open(emblem_png).convert("RGBA")
+    em = em.crop(em.getbbox())
+    fit = 0.80 * tile
+    k = fit / max(em.size)
+    em = em.resize((round(em.width * k), round(em.height * k)), Image.LANCZOS)
+    bg.alpha_composite(em, ((tile - em.width) // 2, (tile - em.height) // 2))
+    canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    canvas.alpha_composite(bg, (margin, margin))
+    canvas.save(out_png)
+    return canvas, bg
+
+
+def export_icns_ico(canvas, tile, out_dir):
+    """comet.icns (macOS, via iconutil) and comet.ico (Windows, tile without margins)."""
+    import shutil
+    import subprocess
+    import tempfile
+    from PIL import Image
+
+    tile.save(out_dir / "comet.ico", sizes=[(s, s) for s in (16, 24, 32, 48, 64, 128, 256)])
+    if shutil.which("iconutil"):
+        with tempfile.TemporaryDirectory() as tmp:
+            iconset = Path(tmp) / "comet.iconset"
+            iconset.mkdir()
+            for base in (16, 32, 128, 256, 512):
+                for scale in (1, 2):
+                    px = base * scale
+                    name = f"icon_{base}x{base}{'@2x' if scale == 2 else ''}.png"
+                    canvas.resize((px, px), Image.LANCZOS).save(iconset / name)
+            subprocess.run(["iconutil", "-c", "icns", str(iconset), "-o", str(out_dir / "comet.icns")],
+                           check=True)
+
+
 if __name__ == "__main__":
     from pathlib import Path
-    render(stroke(), Path(__file__).resolve().parents[2] / "icon.png")
+    root = Path(__file__).resolve().parents[2]
+    render(stroke(), root / "icon.png")
+    canvas, tile = app_tile(root / "icon.png", root / "app_icon.png")
+    export_icns_ico(canvas, tile, Path(__file__).resolve().parent)

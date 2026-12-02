@@ -15,7 +15,7 @@ import vtk
 
 
 class RecentFilesManager:
-    """JSON-backed recent files tracker used by the FLASH TPS home page."""
+    """JSON-backed recent files tracker used by the COMET home page."""
 
     CATEGORIES = ("ct", "dose", "rtstruct")
 
