@@ -1,0 +1,71 @@
+cff-version: 1.2.0
+message: "If you use COMET in your research, please cite the accompanying preprint."
+type: software
+title: "COMET: Computational Optimization and Modeling for e-FLASH Therapy"
+abstract: "Open-source Python treatment planning system for preclinical and clinical electron ultra-high dose rate (UHDR) radiotherapy research, integrating CT import, contouring, beam's-eye-view collimator design, OpenTOPAS Monte Carlo dose calculation, reference-point normalization, film gamma verification, and DVH and dose-rate volume histogram evaluation."
+authors:
+  - family-names: Chen
+    given-names: Dixin
+  - family-names: Schulz
+    given-names: Joseph B.
+  - family-names: Corvino
+    given-names: Angela
+  - family-names: Salman
+    given-names: Hamza
+  - family-names: Yang
+    given-names: Zi
+  - family-names: Melemenidis
+    given-names: Stavros
+  - family-names: Skinner
+    given-names: Lawrie B.
+  - family-names: Loo
+    given-names: Billy W.
+  - family-names: Ashraf
+    given-names: M. Ramish
+repository-code: "https://github.com/wizrads/COMET"
+url: "https://arxiv.org/abs/2611.41654"
+license: CC-BY-NC-4.0
+keywords:
+  - treatment planning system
+  - FLASH radiotherapy
+  - ultra-high dose rate
+  - electron radiotherapy
+  - preclinical radiotherapy
+  - small-animal irradiation
+  - Monte Carlo
+  - OpenTOPAS
+  - collimator design
+  - dose-volume histogram
+  - radiochromic film
+preferred-citation:
+  type: article
+  title: "An open-source treatment planning system for preclinical and clinical electron ultra-high dose rate radiotherapy"
+  authors:
+    - family-names: Chen
+      given-names: Dixin
+    - family-names: Schulz
+      given-names: Joseph B.
+    - family-names: Corvino
+      given-names: Angela
+    - family-names: Salman
+      given-names: Hamza
+    - family-names: Yang
+      given-names: Zi
+    - family-names: Melemenidis
+      given-names: Stavros
+    - family-names: Skinner
+      given-names: Lawrie B.
+    - family-names: Loo
+      given-names: Billy W.
+    - family-names: Ashraf
+      given-names: M. Ramish
+  year: 2026
+  month: 11
+  journal: "arXiv preprint arXiv:2611.41654"
+  doi: "10.48550/arXiv.2611.41654"
+  url: "https://arxiv.org/abs/2611.41654"
+  identifiers:
+    - type: url
+      value: "https://arxiv.org/abs/2611.41654"
+      description: "arXiv:2611.41654"
+  notes: "Code: https://github.com/wizrads/COMET"

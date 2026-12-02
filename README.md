@@ -7,6 +7,8 @@
 
 <p align="center"><b>C</b>omputational <b>O</b>ptimization and <b>M</b>odeling for <b>E</b>-FLASH <b>T</b>herapy</p>
 
+<p align="center"><b>Paper:</b> <a href="https://arxiv.org/abs/2611.41654">arXiv:2611.41654</a> &nbsp;·&nbsp; <a href="#citation">Cite</a> &nbsp;·&nbsp; <a href="LICENSE">License</a></p>
+
 COMET (Computational Optimization and Modeling for e-FLASH Therapy) is an open source
 Python treatment planning system for small animal preclinical and clinical radiotherapy
 research, from conventional dose rates to ultra high dose rate (UHDR) FLASH. Its emblem is a
@@ -18,7 +20,10 @@ statistical uncertainty simulation, radiochromic film 2D gamma verification, and
 dose volume histogram (DVH) and dose rate volume histogram (DRVH) evaluation. A bundled
 extension adds CPU mouse auto segmentation with
 [MouseSeg](https://github.com/wizrads/MouseSeg). COMET is intended for research
-use only.
+use only. The
+accompanying preprint, [arXiv:2611.41654](https://arxiv.org/abs/2611.41654), describes the
+planning workflow and its film validation in mouse and anthropomorphic head phantoms, under
+the earlier name FLASH TPS.
 
 <p align="center">
   <img src="docs/screenshots/home_workspace.png" alt="COMET Home workspace showing six step workflow status, loaded study summary, and quick actions" width="100%" />
@@ -30,6 +35,21 @@ use only.
 | :---: | :---: |
 | <img src="docs/screenshots/ct_mpr_isodose_film.png" alt="COMET 2x2 MPR and 3D CT workspace with normalized Monte Carlo isodose lines and registered Coronal film overlay" width="100%" /> | <img src="docs/screenshots/ct_uhdr_dose_rate.png" alt="CT tab UHDR dose rate wash overlay" width="100%" /> |
 | Synchronized MPR, 3D volume, `body` clipped isodoses, and Coronal film. | Pulsed UHDR dose rate (`Gy/s`) wash across MPR and 3D views. |
+
+## Application Tabs
+
+| Tab | Shortcut | What it does |
+| --- | --- | --- |
+| `Home` | `Ctrl+1` | Six step workflow tracker, study status, recent files, and study save and open |
+| `CT` | `Ctrl+2` | 2x2 MPR and 3D viewer with structures, contouring, PTV selection, dose wash, isodose lines, UHDR dose rate, normalization, and film overlay |
+| `Collimator` | `Ctrl+3` | Beam's eye view aperture design over a DRR with margins and polygon simplification, exported as an OpenTOPAS `.ap` file |
+| `Monte Carlo` | `Ctrl+4` | Composes and runs OpenTOPAS simulations from read only templates, with geometry preview, live console, uncertainty, and TG-268 records |
+| `DVH` | `Ctrl+5` | Cumulative DVH and pulsed UHDR DRVH plots with metrics tables, 1 sigma bands, and CSV and PDF export |
+| `Segmentation` | `Ctrl+6` | Bundled extension for CPU mouse auto segmentation with MouseSeg ([details](#bundled-extension-preclinical-auto-segmentation)) |
+| `FLASH Biology` | `View > Extensions` | Optional example extension computing LQ BED and EQD2 with a FLASH modifying factor |
+
+The planning workflow walks through these tabs in order: load the CT, define structures and
+the target, design the aperture, run Monte Carlo, normalize the dose, and evaluate DVHs.
 
 ## Installation
 
@@ -57,15 +77,14 @@ installation. At startup, COMET searches for the `topas` executable on `PATH`, a
 
 ## Quick Start and Navigation
 
-Launch an empty workspace, preload a DICOM directory or NIfTI scan, mount optional example
-tabs, or open the minimal pure VTK viewer from the command line:
+Launch an empty workspace, preload a DICOM directory or NIfTI scan, or mount optional example
+tabs from the command line:
 
 ```bash
 python main.py                            # Empty workspace on the Home tab
 python main.py /path/to/dicom_dir         # Preload a DICOM CT directory
 python main.py scan.nii.gz                # Preload a NIfTI CT scan
 python main.py --examples                 # Mount bundled example extension tabs
-python main.py /path/to/dicom_dir --vtk   # Minimal pure VTK fallback viewer
 ```
 
 Local DICOM series, NIfTI volumes, RT Dose files, and saved study files can be opened
@@ -293,7 +312,7 @@ at [mouseseg.joeyschulz.com](https://mouseseg.joeyschulz.com).
 
 | Path | Role |
 | --- | --- |
-| `main.py` | Application entry point, CLI flag parser (`--examples`, `--vtk`), and CT preload |
+| `main.py` | Application entry point, CLI flag parser (`--examples`), and CT preload |
 | `main_window.py` | Centered tab bar, menus, keyboard shortcuts, and live extension mounting |
 | `theme.py` | Clinical dark palette, Qt stylesheet rules, and Matplotlib styling |
 | `icons.py` | Vector clinical icon renderer for tabs, collapsible headers, menus, and buttons |
@@ -328,3 +347,37 @@ pytest -q tests/test_rtstruct_orientation.py tests/test_dose_coverage.py
 pytest -q tests/test_extensions.py tests/test_auto_segmentation.py
 pytest -q
 ```
+
+## Citation
+
+If you use COMET in your research, please cite:
+
+```bibtex
+@article{chen2026comet,
+  title         = {An open-source treatment planning system for preclinical and clinical electron ultra-high dose rate radiotherapy},
+  author        = {Chen, Dixin and Schulz, Joseph B. and Corvino, Angela and Salman, Hamza and Yang, Zi and Melemenidis, Stavros and Skinner, Lawrie B. and Loo, Billy W. and Ashraf, M. Ramish},
+  journal       = {arXiv preprint arXiv:2611.41654},
+  year          = {2026},
+  eprint        = {2611.41654},
+  archivePrefix = {arXiv},
+  primaryClass  = {physics.med-ph},
+  doi           = {10.48550/arXiv.2611.41654},
+  url           = {https://arxiv.org/abs/2611.41654},
+  note          = {Code: https://github.com/wizrads/COMET}
+}
+```
+
+GitHub's "Cite this repository" button reads the same reference from
+[CITATION.cff](CITATION.cff). If you use the `Segmentation` tab, please also cite
+[MouseSeg](#bundled-extension-preclinical-auto-segmentation).
+
+## License & Research Use Disclaimer
+
+- **License:** Released for **Academic and Non-Commercial Research Use Only** under
+  **[CC BY-NC 4.0](LICENSE)**. Commercial use requires prior written permission. The bundled
+  MouseSeg weights, reference data, and library attributions are listed in
+  **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)**.
+- **Research Use Only:** COMET is not cleared or approved by the FDA or any other regulatory
+  agency for diagnostic use or for planning treatment of human patients. Verify every dose
+  distribution, aperture, and metric independently before any irradiation. The software is
+  provided "as is", without warranty.
