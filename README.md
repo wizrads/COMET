@@ -10,12 +10,15 @@
 COMET (Computational Optimization and Modeling for e-FLASH Therapy) is an open source
 Python treatment planning system for small animal preclinical and clinical radiotherapy
 research, from conventional dose rates to ultra high dose rate (UHDR) FLASH. Its emblem is a
-comet-shaped isodose distribution. The desktop interface combines PySide6, VTK, SimpleITK, and Matplotlib in one clinical workspace. Core tabs and
-bundled extensions cover computed tomography (CT) and structure visualization, CPU mouse
-auto segmentation, and beam eye view (BEV) collimator design. Planning tools also support
-OpenTOPAS Monte Carlo dose and 1 sigma statistical uncertainty simulation, radiochromic film
-2D gamma verification, and cumulative dose volume histogram (DVH) and dose rate volume
-histogram (DRVH) evaluation. COMET is intended for research use only.
+comet-shaped isodose distribution. The desktop interface combines PySide6, VTK, SimpleITK,
+and Matplotlib in one clinical workspace.
+Core tabs cover computed tomography (CT) and structure visualization and beam eye view
+(BEV) collimator design. Planning tools also support OpenTOPAS Monte Carlo dose and 1 sigma
+statistical uncertainty simulation, radiochromic film 2D gamma verification, and cumulative
+dose volume histogram (DVH) and dose rate volume histogram (DRVH) evaluation. A bundled
+extension adds CPU mouse auto segmentation with
+[MouseSeg](https://github.com/wizrads/MouseSeg). COMET is intended for research
+use only.
 
 <p align="center">
   <img src="docs/screenshots/home_workspace.png" alt="COMET Home workspace showing six step workflow status, loaded study summary, and quick actions" width="100%" />
@@ -113,32 +116,6 @@ density (`netOD`) calibration with global or local normalization and CSV and PDF
 
 <p align="center">
   <img src="docs/screenshots/film_gamma_analysis.png" alt="2D radiochromic film gamma analysis comparing TOPAS reference dose and registered EBT3 film" width="100%" />
-</p>
-
-### Preclinical Auto Segmentation
-
-The `Segmentation` tab (`extensions/auto_segmentation.py`, backed by
-`panels/auto_seg_engine.py`, `panels/mouseseg_inference.py`, and
-`panels/contour_postprocess.py`) runs 3D organ and target segmentation on preclinical micro
-CT scans on CPU without a GPU or PyTorch. Bundled pure CPU `onnxruntime` INT8 `MouseSeg`
-models (`models/mouseseg/`) segment 11 internal organs plus skeleton (`bladder`, `lung`,
-`heart`, `liver`, `intestine`, `kidney`, `spleen`, `stomach`, `trachea`, `bone`,
-`thigh_muscle`), `subcutaneous_tumor` (GTV), and cradle stripped `body`. Calibrated tumor
-presets (`GTV Sensitivity`, `GTV Small Lesion`, `GTV Conformal`), `Single flank lesion`
-filtering, `Pick Seed` or `Isocenter` tumor selection, and `protect_internal_oars` conflict
-resolution prevent tumor contours from overlapping protected organs.
-
-Physical millimeter volume calibrated signed distance field (`SDF`) smoothing in
-`panels/contour_postprocess.py` refines masks with thick slice anisotropy guarding,
-organ specific 3D hole filling, and small island removal without rerunning the network.
-Enabling `Prepare kV dose inputs` generates a cradle stripped CT and 4 material map (`air`,
-`lung_air`, `soft_tissue`, `bone`) that transfers directly to `Monte Carlo` via
-`Send kV to MC`. External PyTorch TorchScript, MONAI (`UNet`, `SegResNet`), custom `.onnx`,
-or `nnUNet` CLI backends remain supported alongside `<stem>.nii.gz` and
-`<stem>.labels.csv` export and workspace import via `self.workspace.import_structures(...)`.
-
-<p align="center">
-  <img src="docs/screenshots/mouse_auto_segmentation.png" alt="Preclinical mouse CPU auto segmentation with MouseSeg 12-class OARs, subcutaneous tumor, and calibrated SDF smoothing" width="100%" />
 </p>
 
 ### Collimator Portal and Aperture Export
@@ -277,6 +254,40 @@ Subclasses can also implement four optional lifecycle hooks on `BasePanel`.
 normalization updates. `is_ready()` returns `(ok, tooltip)` to show a readiness check on the tab
 header, or `None` when no badge is needed. `save_state()` and `load_state(state)` store and
 restore a YAML safe dictionary inside `.yaml` study files under `extensions:<key>`.
+
+### Bundled Extension: Preclinical Auto Segmentation
+
+The `Segmentation` tab (`extensions/auto_segmentation.py`) uses
+[MouseSeg](https://github.com/wizrads/MouseSeg)
+([arXiv:2611.35548](https://arxiv.org/abs/2611.35548)), a whole body mouse micro CT auto
+contouring model developed alongside COMET, to segment organs and targets in
+3D on CPU without a GPU or PyTorch. It is backed by `panels/auto_seg_engine.py`,
+`panels/mouseseg_inference.py`, and `panels/contour_postprocess.py`. The bundled INT8
+`onnxruntime` MouseSeg models (`models/mouseseg/`) segment 11 internal organs plus skeleton (`bladder`, `lung`,
+`heart`, `liver`, `intestine`, `kidney`, `spleen`, `stomach`, `trachea`, `bone`,
+`thigh_muscle`), `subcutaneous_tumor` (GTV), and cradle stripped `body`. Calibrated tumor
+presets (`GTV Sensitivity`, `GTV Small Lesion`, `GTV Conformal`), `Single flank lesion`
+filtering, `Pick Seed` or `Isocenter` tumor selection, and `protect_internal_oars` conflict
+resolution prevent tumor contours from overlapping protected organs.
+
+Physical millimeter volume calibrated signed distance field (`SDF`) smoothing in
+`panels/contour_postprocess.py` refines masks with thick slice anisotropy guarding,
+organ specific 3D hole filling, and small island removal without rerunning the network.
+Enabling `Prepare kV dose inputs` generates a cradle stripped CT and 4 material map (`air`,
+`lung_air`, `soft_tissue`, `bone`) that transfers directly to `Monte Carlo` via
+`Send kV to MC`. External PyTorch TorchScript, MONAI (`UNet`, `SegResNet`), custom `.onnx`,
+or `nnUNet` CLI backends remain supported alongside `<stem>.nii.gz` and
+`<stem>.labels.csv` export and workspace import via `self.workspace.import_structures(...)`.
+
+<p align="center">
+  <img src="docs/screenshots/mouse_auto_segmentation.png" alt="Preclinical mouse CPU auto segmentation with MouseSeg 12-class OARs, subcutaneous tumor, and calibrated SDF smoothing" width="100%" />
+</p>
+
+If you use the `Segmentation` tab in published work, please cite MouseSeg: Schulz JB, Haasch C,
+Kwon O, Bednarz BP. MouseSeg: Open Source 3D Mouse Organ and Tumor CT Segmentation in Under
+10 Seconds Without GPUs. arXiv:2611.35548 (2026).
+[doi:10.48550/arXiv.2611.35548](https://doi.org/10.48550/arXiv.2611.35548). A web version runs
+at [mouseseg.joeyschulz.com](https://mouseseg.joeyschulz.com).
 
 ## Repository Map and Testing
 
