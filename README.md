@@ -5,10 +5,12 @@
   </picture>
 </h1>
 
-COMET is an open source Python treatment planning system for small animal preclinical and
-clinical radiotherapy research, from conventional dose rates to ultra high dose rate (UHDR)
-FLASH. Its emblem is a comet-shaped isodose distribution. The desktop interface
-combines PySide6, VTK, SimpleITK, and Matplotlib in one clinical workspace. Core tabs and
+<p align="center"><b>C</b>omputational <b>O</b>ptimization and <b>M</b>odeling for <b>E</b>-FLASH <b>T</b>herapy</p>
+
+COMET (Computational Optimization and Modeling for e-FLASH Therapy) is an open source
+Python treatment planning system for small animal preclinical and clinical radiotherapy
+research, from conventional dose rates to ultra high dose rate (UHDR) FLASH. Its emblem is a
+comet-shaped isodose distribution. The desktop interface combines PySide6, VTK, SimpleITK, and Matplotlib in one clinical workspace. Core tabs and
 bundled extensions cover computed tomography (CT) and structure visualization, CPU mouse
 auto segmentation, and beam eye view (BEV) collimator design. Planning tools also support
 OpenTOPAS Monte Carlo dose and 1 sigma statistical uncertainty simulation, radiochromic film
