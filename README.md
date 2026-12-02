@@ -16,7 +16,8 @@ Core tabs cover computed tomography (CT) and structure visualization and beam ey
 (BEV) collimator design. Planning tools also support OpenTOPAS Monte Carlo dose and 1 sigma
 statistical uncertainty simulation, radiochromic film 2D gamma verification, and cumulative
 dose volume histogram (DVH) and dose rate volume histogram (DRVH) evaluation. A bundled
-extension adds CPU mouse auto segmentation with MouseSeg. COMET is intended for research
+extension adds CPU mouse auto segmentation with
+[MouseSeg](https://github.com/wizrads/MouseSeg). COMET is intended for research
 use only.
 
 <p align="center">
@@ -256,8 +257,10 @@ restore a YAML safe dictionary inside `.yaml` study files under `extensions:<key
 
 ### Bundled Extension: Preclinical Auto Segmentation
 
-The `Segmentation` tab (`extensions/auto_segmentation.py`) uses MouseSeg, a whole body mouse
-micro CT auto contouring model developed alongside COMET, to segment organs and targets in
+The `Segmentation` tab (`extensions/auto_segmentation.py`) uses
+[MouseSeg](https://github.com/wizrads/MouseSeg)
+([arXiv:2611.35548](https://arxiv.org/abs/2611.35548)), a whole body mouse micro CT auto
+contouring model developed alongside COMET, to segment organs and targets in
 3D on CPU without a GPU or PyTorch. It is backed by `panels/auto_seg_engine.py`,
 `panels/mouseseg_inference.py`, and `panels/contour_postprocess.py`. The bundled INT8
 `onnxruntime` MouseSeg models (`models/mouseseg/`) segment 11 internal organs plus skeleton (`bladder`, `lung`,
@@ -279,6 +282,12 @@ or `nnUNet` CLI backends remain supported alongside `<stem>.nii.gz` and
 <p align="center">
   <img src="docs/screenshots/mouse_auto_segmentation.png" alt="Preclinical mouse CPU auto segmentation with MouseSeg 12-class OARs, subcutaneous tumor, and calibrated SDF smoothing" width="100%" />
 </p>
+
+If you use the `Segmentation` tab in published work, please cite MouseSeg: Schulz JB, Haasch C,
+Kwon O, Bednarz BP. MouseSeg: Open Source 3D Mouse Organ and Tumor CT Segmentation in Under
+10 Seconds Without GPUs. arXiv:2611.35548 (2026).
+[doi:10.48550/arXiv.2611.35548](https://doi.org/10.48550/arXiv.2611.35548). A web version runs
+at [mouseseg.joeyschulz.com](https://mouseseg.joeyschulz.com).
 
 ## Repository Map and Testing
 
