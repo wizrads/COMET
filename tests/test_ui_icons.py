@@ -379,7 +379,7 @@ def test_all_collapsible_section_headers_have_real_icons(main_win):
             _assert_rgb_close(_dominant_rgb(rgba), expected_ink)
 
 
-def test_app_logo_pixmap_exterior_transparent_and_interior_bolt_white(main_win):
+def test_app_logo_pixmap_exterior_transparent_and_isodose_bands_kept(main_win):
     w, _app_inst = main_win
     icons.clear_icon_cache()
 
@@ -392,18 +392,13 @@ def test_app_logo_pixmap_exterior_transparent_and_interior_bolt_white(main_win):
     for cy, cx in ((0, 0), (0, -1), (-1, 0), (-1, -1)):
         assert rgba[cy, cx, 3] == 0, f"Corner {(cy, cx)} not transparent: {rgba[cy, cx]}"
 
-    # Center region inside the diagonal FLASH lightning bolt stays 100% opaque white
-    mid = rgba.shape[0] // 2
-    patch = rgba[mid - 6 : mid + 7, mid - 6 : mid + 7]
-    opaque_white = (
-        (patch[:, :, 0] >= 245)
-        & (patch[:, :, 1] >= 245)
-        & (patch[:, :, 2] >= 245)
-        & (patch[:, :, 3] == 255)
-    )
-    assert int(np.count_nonzero(opaque_white)) >= 25, (
-        "Interior white FLASH lightning bolt pixels were not preserved opaque"
-    )
+    # COMET emblem: the red high-dose core and blue low-dose band stay opaque
+    opaque = rgba[:, :, 3] == 255
+    r, g, b = (rgba[:, :, i].astype(int) for i in range(3))
+    red_core = opaque & (r > 200) & (g < 110) & (b < 110)
+    blue_band = opaque & (b > 200) & (r < 110)
+    assert int(np.count_nonzero(red_core)) >= 25, "Red isodose core missing from logo"
+    assert int(np.count_nonzero(blue_band)) >= 100, "Blue isodose band missing from logo"
 
     # Also verify border-seeded flood-fill when given a solid white exterior background
     synth = np.full((80, 80, 4), 255, dtype=np.uint8)
