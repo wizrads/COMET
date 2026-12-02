@@ -1,0 +1,40 @@
+COMET: Academic and Non-Commercial Research Use Only License
+
+Copyright (c) 2026 COMET Authors (Dixin Chen, Joseph B. Schulz, Angela Corvino,
+Hamza Salman, Zi Yang, Stavros Melemenidis, Lawrie B. Skinner, Billy W. Loo, and
+M. Ramish Ashraf)
+
+1. Academic and Non-Commercial Research License (CC BY-NC 4.0)
+Except as noted in Section 3 and THIRD_PARTY_NOTICES.md, all COMET source code,
+documentation, templates, figures, and accompanying files in this repository are
+made available for Academic and Non-Commercial Research Use Only under the
+Creative Commons Attribution-NonCommercial 4.0 International License
+(CC BY-NC 4.0).
+
+Full Legal Code: https://creativecommons.org/licenses/by-nc/4.0/legalcode
+Human-Readable Summary: https://creativecommons.org/licenses/by-nc/4.0/
+
+Under CC BY-NC 4.0, you are free to share (copy and redistribute) and adapt
+(remix, transform, and build upon) this material for non-commercial purposes
+provided you give appropriate credit, provide a link to the license, indicate
+if changes were made, and do not apply additional legal or technological
+restrictions. Commercial use is strictly prohibited without prior written
+permission from the copyright holders.
+
+2. Research Use Disclaimer (Not a Medical Device)
+COMET IS INTENDED STRICTLY FOR PRECLINICAL AND CLINICAL RADIOTHERAPY RESEARCH.
+IT IS NOT CLEARED OR APPROVED BY THE U.S. FOOD AND DRUG ADMINISTRATION (FDA) OR
+ANY OTHER REGULATORY BODY FOR DIAGNOSTIC USE OR FOR PLANNING, CALCULATING, OR
+DELIVERING TREATMENT TO HUMAN PATIENTS. DOSE DISTRIBUTIONS, APERTURES, AND
+METRICS PRODUCED BY COMET MUST BE INDEPENDENTLY VERIFIED BEFORE ANY IRRADIATION.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY ARISING
+FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR ITS USE.
+
+3. Third-Party Components Preserved Under Their Own Licenses
+The bundled MouseSeg model weights (models/mouseseg/) remain under the MouseSeg
+license (https://github.com/wizrads/MouseSeg). Open-source software
+dependencies and reference data retain their original licenses and attributions
+as detailed in THIRD_PARTY_NOTICES.md.

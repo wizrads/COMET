@@ -3,7 +3,7 @@
 Usage:
     python main.py [path]
     python main.py [path] --examples   # mount bundled example extension panels
-    python main.py [path] --vtk        # pure-VTK fallback (legacy script)
+    python main.py [path] --vtk        # pure-VTK fallback (needs local archive/, not in repo)
 """
 
 import os
@@ -46,7 +46,11 @@ def main():
         if len(sys.argv) < 2:
             print("Usage: python main.py <path> --vtk")
             sys.exit(1)
-        from archive.vtk_ct_view import CTViewer
+        try:
+            from archive.vtk_ct_view import CTViewer
+        except ImportError:
+            print("--vtk needs the legacy archive/vtk_ct_view.py, which is not part of this repository.")
+            sys.exit(1)
 
         CTViewer(sys.argv[1]).run()
         return
