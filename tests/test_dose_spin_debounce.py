@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from test_ui_smooth import _app, _settle  # noqa: E402  (sets QT_API + VTK base first)
+from _qt import _app, _settle  # noqa: E402  (sets QT_API + VTK base first)
 
 from PySide6.QtCore import QSettings, Qt  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402

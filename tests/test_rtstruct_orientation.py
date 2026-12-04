@@ -122,6 +122,69 @@ def test_rtstruct_masks_follow_ct_canonicalization():
         check_case(label, iop, z_sign)
 
 
+def test_dicom_nifti_orientation_and_flip_rotate_roundtrip(tmp_path):
+    """Verify save_nifti, save_dicom (fallback + metadata), NIfTI extract_orientation, and F/G/N flips/rotations."""
+    import vtk
+
+    src_dir = tmp_path / "hfp_series"
+    src_dir.mkdir()
+    _write_series(str(src_dir), [-1, 0, 0, 0, -1, 0], +1)
+
+    src_sitk = sitk.ReadImage(sitk.ImageSeriesReader.GetGDCMSeriesFileNames(str(src_dir)))
+    src_lps = sitk.DICOMOrient(src_sitk, "LPS")
+
+    def _assert_same_lps(expected_img, actual_img):
+        assert all(abs(a - b) < 1e-3 for a, b in zip(expected_img.GetDirection(), actual_img.GetDirection()))
+        assert all(abs(a - b) < 1e-3 for a, b in zip(expected_img.GetSpacing(), actual_img.GetSpacing()))
+        assert all(abs(a - b) < 1e-2 for a, b in zip(expected_img.GetOrigin(), actual_img.GetOrigin()))
+        assert np.array_equal(sitk.GetArrayFromImage(expected_img), sitk.GetArrayFromImage(actual_img))
+
+    vtk_img, F, G, N = utils.read_dicom_to_vtk(str(src_dir))
+
+    # 1. DICOM -> save_nifti -> NIfTI
+    nii_out = tmp_path / "rt.nii.gz"
+    utils.save_nifti(vtk_img, F, G, N, str(nii_out))
+    _assert_same_lps(src_lps, sitk.DICOMOrient(sitk.ReadImage(str(nii_out)), "LPS"))
+
+    # 2. DICOM -> save_dicom (fallback & metadata-preserving) -> DICOM
+    dcm_fallback = tmp_path / "dcm_fallback"
+    utils.save_dicom(vtk_img, F, G, N, str(dcm_fallback))
+    _assert_same_lps(
+        src_lps,
+        sitk.DICOMOrient(sitk.ReadImage(sitk.ImageSeriesReader.GetGDCMSeriesFileNames(str(dcm_fallback))), "LPS"),
+    )
+
+    dcm_meta = tmp_path / "dcm_meta"
+    utils.save_dicom(vtk_img, F, G, N, str(dcm_meta), dicom_series_path=str(src_dir))
+    _assert_same_lps(
+        src_lps,
+        sitk.DICOMOrient(sitk.ReadImage(sitk.ImageSeriesReader.GetGDCMSeriesFileNames(str(dcm_meta))), "LPS"),
+    )
+
+    # 3. NIfTI via vtkNIFTIImageReader + extract_orientation -> save_nifti & save_dicom
+    reader = vtk.vtkNIFTIImageReader()
+    reader.SetFileName(str(nii_out))
+    reader.Update()
+    Fn, Gn, Nn = utils.extract_orientation(reader)
+    nii_rt2 = tmp_path / "nii_rt2.nii.gz"
+    utils.save_nifti(reader.GetOutput(), Fn, Gn, Nn, str(nii_rt2))
+    _assert_same_lps(src_lps, sitk.DICOMOrient(sitk.ReadImage(str(nii_rt2)), "LPS"))
+
+    # 4. Panel flip (X: F -> -F) and 90-deg rotation (Z: F, G = G, -F) round-trip cleanly
+    src_arr = sitk.GetArrayFromImage(src_lps)
+    flip_x_path = tmp_path / "flip_x.nii.gz"
+    utils.save_nifti(vtk_img, [-v for v in F], G, N, str(flip_x_path))
+    got_flip_x = sitk.GetArrayFromImage(sitk.DICOMOrient(sitk.ReadImage(str(flip_x_path)), "LPS"))
+    assert np.array_equal(got_flip_x, np.flip(src_arr, axis=2))
+
+    rot_z_path = tmp_path / "rot_z.nii.gz"
+    Fr, Gr, Nr = list(G), [-v for v in F], list(N)
+    utils.save_nifti(vtk_img, Fr, Gr, Nr, str(rot_z_path))
+    expected_rot = sitk.GetArrayFromImage(sitk.DICOMOrient(utils._vtk_to_sitk(vtk_img, Fr, Gr, Nr), "LPS"))
+    got_rot = sitk.GetArrayFromImage(sitk.DICOMOrient(sitk.ReadImage(str(rot_z_path)), "LPS"))
+    assert np.array_equal(got_rot, expected_rot)
+
+
 if __name__ == "__main__":
     for name, (orientation, sign) in CASES.items():
         check_case(name, orientation, sign)

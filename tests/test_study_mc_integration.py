@@ -16,7 +16,8 @@ import pytest
 import SimpleITK as sitk
 import yaml
 
-from test_ui_smooth import _app, _settle  # noqa: E402  (sets QT_API + VTK base first)
+from _helpers import write_rtdose_dcm
+from _qt import _app, _settle  # noqa: E402  (sets QT_API + VTK base first)
 
 from PySide6.QtCore import QSettings  # noqa: E402
 from PySide6.QtGui import QCloseEvent  # noqa: E402
@@ -36,42 +37,7 @@ def _write_synthetic_rtdose_dcm(
     spacing_xyz: tuple[float, float, float] = (0.25, 0.40, 0.25),
     origin_xyz: tuple[float, float, float] = (-7.875, -4.6, -7.875),
 ) -> Path:
-    """Write a canonical LPS 3D DICOM RTDOSE file readable by ``_read_rtdose``."""
-    nz, ny, nx = dose_zyx_gy.shape
-    max_gy = max(float(np.max(dose_zyx_gy)), 1e-6)
-    scaling = max_gy / 60000.0
-    pix_u16 = np.clip(np.round(dose_zyx_gy / scaling), 0, 65535).astype(np.uint16)
-
-    meta = FileMetaDataset()
-    meta.MediaStorageSOPClassUID = RTDoseStorage
-    meta.MediaStorageSOPInstanceUID = generate_uid()
-    meta.TransferSyntaxUID = ExplicitVRLittleEndian
-    meta.ImplementationClassUID = generate_uid()
-
-    ds = FileDataset(str(path), Dataset(), file_meta=meta, preamble=b"\0" * 128)
-    ds.SOPClassUID = meta.MediaStorageSOPClassUID
-    ds.SOPInstanceUID = meta.MediaStorageSOPInstanceUID
-    ds.Modality = "RTDOSE"
-    ds.SamplesPerPixel = 1
-    ds.PhotometricInterpretation = "MONOCHROME2"
-    ds.Rows = int(ny)
-    ds.Columns = int(nx)
-    ds.NumberOfFrames = str(int(nz))
-    ds.BitsAllocated = 16
-    ds.BitsStored = 16
-    ds.HighBit = 15
-    ds.PixelRepresentation = 0
-    ds.DoseUnits = "GY"
-    ds.DoseType = "PHYSICAL"
-    ds.DoseSummationType = "PLAN"
-    ds.DoseGridScaling = f"{scaling:.10g}"
-    ds.ImagePositionPatient = [float(origin_xyz[0]), float(origin_xyz[1]), float(origin_xyz[2])]
-    ds.ImageOrientationPatient = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
-    ds.PixelSpacing = [float(spacing_xyz[1]), float(spacing_xyz[0])]
-    ds.GridFrameOffsetVector = [float(k * spacing_xyz[2]) for k in range(nz)]
-    ds.PixelData = pix_u16.tobytes()
-    ds.save_as(str(path), write_like_original=False)
-    return path
+    return write_rtdose_dcm(path, dose_zyx_gy, origin_lps=origin_xyz, spacing_xyz=spacing_xyz, bits=16)
 
 
 @pytest.fixture
@@ -308,11 +274,27 @@ def test_home_mc_workspace_status_and_main_window_mc_tab_readiness(isolated_tps_
     assert win.tabs.tabText(mc_idx) == "✓ Monte Carlo"
     assert home._mc_status.text() == "Parameter · beam_model_aperture.txt"
 
-    # Running process status
+    # Running process status (lightweight stub; real process termination is tested below)
+    class _StubProc:
+        def __init__(self):
+            self._done = False
+
+        def poll(self):
+            return 0 if self._done else None
+
+        def terminate(self):
+            self._done = True
+
+        def wait(self, timeout=None):
+            self._done = True
+            return 0
+
+        def kill(self):
+            self._done = True
+
     assert mc.is_running() is False
-    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
+    mc.topas_process = _StubProc()
     try:
-        mc.topas_process = proc
         assert mc.is_running() is True
         home._refresh_mc_status()
         assert home._mc_status.text() == "Simulation running…"
@@ -321,9 +303,6 @@ def test_home_mc_workspace_status_and_main_window_mc_tab_readiness(isolated_tps_
         assert mc.is_running() is False
     finally:
         mc.topas_process = None
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=2)
 
 
 def test_close_event_guards_running_topas_and_terminates_all_processes(

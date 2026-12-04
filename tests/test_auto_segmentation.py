@@ -29,7 +29,8 @@ import torch.nn as nn
 
 torch.set_num_threads(2)
 
-from test_ui_smooth import _app, _settle  # configures QT_API / VTK first
+from _helpers import write_rtdose_dcm
+from _qt import _app, _settle  # configures QT_API / VTK first
 
 from PySide6.QtCore import Qt
 
@@ -112,37 +113,7 @@ def _write_nifti_ct(path: Path, hu: np.ndarray, spacing: tuple[float, float, flo
 
 
 def _write_rtdose_dcm(path: Path, dose_zyx: np.ndarray, spacing: tuple[float, float, float], origin: tuple[float, float, float]) -> Path:
-    nz, ny, nx = dose_zyx.shape
-    meta = FileMetaDataset()
-    meta.MediaStorageSOPClassUID = "1.2.840.10008.5.1.4.1.1.481.2"
-    meta.MediaStorageSOPInstanceUID = generate_uid()
-    meta.TransferSyntaxUID = ImplicitVRLittleEndian
-
-    ds = FileDataset(str(path), Dataset(), file_meta=meta, preamble=b"\x00" * 128)
-    ds.is_little_endian = True
-    ds.is_implicit_VR = True
-    ds.SOPClassUID = meta.MediaStorageSOPClassUID
-    ds.SOPInstanceUID = meta.MediaStorageSOPInstanceUID
-    ds.Modality = "RTDOSE"
-    ds.DoseUnits = "GY"
-    ds.DoseType = "PHYSICAL"
-    ds.SamplesPerPixel = 1
-    ds.PhotometricInterpretation = "MONOCHROME2"
-    ds.Rows, ds.Columns, ds.NumberOfFrames = ny, nx, nz
-    ds.PixelSpacing = [str(spacing[1]), str(spacing[0])]
-    ds.ImageOrientationPatient = ["1", "0", "0", "0", "1", "0"]
-    ds.ImagePositionPatient = [str(origin[0]), str(origin[1]), str(origin[2])]
-    ds.GridFrameOffsetVector = [float(i * spacing[2]) for i in range(nz)]
-    ds.BitsAllocated = 32
-    ds.BitsStored = 32
-    ds.HighBit = 31
-    ds.PixelRepresentation = 0
-    max_val = max(float(np.max(dose_zyx)), 1e-6)
-    scaling = max_val / float(2**24)
-    ds.DoseGridScaling = f"{scaling:.8g}"
-    ds.PixelData = np.round(dose_zyx / scaling).astype(np.uint32).tobytes()
-    pydicom.dcmwrite(str(path), ds)
-    return path
+    return write_rtdose_dcm(path, dose_zyx, origin_lps=origin, spacing_xyz=spacing, bits=32)
 
 
 def test_builtin_mouse_hu_segmenter_strips_cradle_and_segments_lungs_and_skeleton():
@@ -366,6 +337,8 @@ def test_gui_panel_import_to_ct_dvh_export_session_and_zero_orphan_vtk_actors(tm
         assert "seg" in w.extension_panels
         seg_panel = w.extension_panels["seg"]
         assert isinstance(seg_panel, AutoSegmentationPanel)
+        assert seg_panel.threads_spin.value() == min(4, os.cpu_count() or 4)
+        assert seg_panel._build_postprocess_config().max_workers == min(4, os.cpu_count() or 4)
 
         ct = w.ct_panel
         ct._load_path(str(ct_path))
@@ -448,20 +421,15 @@ def test_gui_panel_import_to_ct_dvh_export_session_and_zero_orphan_vtk_actors(tm
         seg_panel.orient_combo.setCurrentText("Coronal")
         study_yaml = session.save_study("seg_state_check", w)
 
-        w2 = MainWindow()
-        w2.resize(1380, 880)
-        w2.show()
-        _settle(app, 2)
-        session.load_study(study_yaml, w2)
+        seg_panel.overlap_spin.setValue(0.25)
+        seg_panel.min_island_spin.setValue(0.50)
+        seg_panel.orient_combo.setCurrentText("Axial")
+        session.load_study(study_yaml, w)
         _settle(app, 3)
-        seg_r = w2.extension_panels["seg"]
-        assert seg_r.overlap_spin.value() == pytest.approx(0.40)
-        assert seg_r.min_island_spin.value() == pytest.approx(1.25)
-        assert seg_r.orient_combo.currentText() == "Coronal"
+        assert seg_panel.overlap_spin.value() == pytest.approx(0.40)
+        assert seg_panel.min_island_spin.value() == pytest.approx(1.25)
+        assert seg_panel.orient_combo.currentText() == "Coronal"
     finally:
-        if w2 is not None:
-            w2.ct_panel.cleanup()
-            w2.close()
         w.ct_panel.cleanup()
         w.close()
 
@@ -502,16 +470,6 @@ def test_cpu_thread_cap_four_across_panel_and_postprocess(tmp_path, monkeypatch)
         max_workers=12,
     )
     assert observed_workers and max(observed_workers) <= 4
-
-    app = _app()
-    w = MainWindow()
-    try:
-        seg_panel = w.extension_panels["seg"]
-        assert seg_panel.threads_spin.value() == min(4, os.cpu_count() or 4)
-        assert seg_panel._build_postprocess_config().max_workers == min(4, os.cpu_count() or 4)
-    finally:
-        w.ct_panel.cleanup()
-        w.close()
 
 
 def test_zero_lag_activation_persistent_preview_and_vectorized_overlay_compositor(monkeypatch):

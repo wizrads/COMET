@@ -10,13 +10,12 @@ import pytest
 import vtk
 from vtk.util import numpy_support
 
-REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if REPO not in sys.path:
-    sys.path.insert(0, REPO)
-if os.path.join(REPO, "tests") not in sys.path:
-    sys.path.insert(0, os.path.join(REPO, "tests"))
-
-from test_ui_smooth import _app, _settle  # noqa: E402  (sets QT_API / QVTKRWIBase)
+from _helpers import (
+    write_rtdose_dcm,
+    write_synthetic_dicom_ct,
+    write_synthetic_nifti_seg,
+)
+from _qt import _app, _settle  # noqa: E402  (sets QT_API / QVTKRWIBase)
 
 from PySide6.QtCore import Qt, QTimer  # noqa: E402
 from PySide6.QtGui import QColor, QImage  # noqa: E402
@@ -27,10 +26,19 @@ import utils  # noqa: E402
 from main_window import MainWindow  # noqa: E402
 from panels.ct.background import run_off_ui  # noqa: E402
 
-DATA = os.path.join(REPO, "data")
-CT_PATH = os.path.join(DATA, "MousePhantomCT")
-SEG_PATH = os.path.join(DATA, "testContours.nii.gz")
-DOSE_PATH = os.path.join(DATA, "dose_20260504_155516.dcm")
+
+def _make_tiny_study_files(root):
+    shape_zyx = (10, 16, 16)
+    sp, org = (0.5, 0.5, 1.0), (-4.0, -4.0, 0.0)
+    ct_dir = write_synthetic_dicom_ct(root / "synth_ct_dcm", shape_zyx, sp, org)
+    seg_arr = np.zeros(shape_zyx, dtype=np.uint8)
+    seg_arr[2:8, 3:8, 3:8] = 1
+    seg_arr[2:8, 9:14, 9:14] = 2
+    seg_path = write_synthetic_nifti_seg(root / "synth_seg.nii.gz", seg_arr, sp, org)
+    dose_arr = np.full(shape_zyx, 2.0e-4, dtype=np.float32)
+    dose_arr[2:8, 3:8, 3:8] = 5.0e-4
+    dose_path = write_rtdose_dcm(root / "synth_dose.dcm", dose_arr, origin_lps=org, spacing_xyz=sp)
+    return str(ct_dir), str(seg_path), str(dose_path)
 
 
 def _contains_vtk_object(obj):
@@ -84,22 +92,19 @@ def test_run_off_ui_pumps_timers_and_reraises():
         run_off_ui(boom)
 
 
-@pytest.mark.skipif(
-    not (os.path.isdir(CT_PATH) and os.path.isfile(SEG_PATH)),
-    reason="Local MousePhantomCT/testContours fixtures not present in data/",
-)
-def test_read_dicom_arrays_zero_vtk_and_matches_vtk_wrapper(monkeypatch):
+def test_read_dicom_arrays_zero_vtk_and_matches_vtk_wrapper(tmp_path, monkeypatch):
+    ct_path, seg_path, _ = _make_tiny_study_files(tmp_path)
     real_vtk = utils.vtk
     monkeypatch.setattr(utils, "vtk", None)
-    dic_out = utils.read_dicom_arrays(CT_PATH)
-    nii_out = utils.read_nifti_arrays(SEG_PATH)
+    dic_out = utils.read_dicom_arrays(ct_path)
+    nii_out = utils.read_nifti_arrays(seg_path)
     monkeypatch.setattr(utils, "vtk", real_vtk)
 
     assert not _contains_vtk_object(dic_out)
     assert not _contains_vtk_object(nii_out)
 
     arr, spacing, origin, F, G, N = dic_out
-    vtk_img, F2, G2, N2 = utils.read_dicom_to_vtk(CT_PATH)
+    vtk_img, F2, G2, N2 = utils.read_dicom_to_vtk(ct_path)
 
     assert (F, G, N) == (F2, G2, N2)
     assert vtk_img.GetDimensions() == (arr.shape[2], arr.shape[1], arr.shape[0])
@@ -126,11 +131,8 @@ def test_read_dicom_arrays_zero_vtk_and_matches_vtk_wrapper(monkeypatch):
     assert 4 <= left.GetNumberOfLabels() <= 9
 
 
-@pytest.mark.skipif(
-    not (os.path.isdir(CT_PATH) and os.path.isfile(SEG_PATH) and os.path.isfile(DOSE_PATH)),
-    reason="Local MousePhantomCT/testContours/RTDOSE fixtures not present in data/",
-)
 def test_reentrant_load_refused_and_failed_read_preserves_scene(tmp_path, monkeypatch):
+    ct_path, seg_path, dose_path = _make_tiny_study_files(tmp_path)
     app = _app()
     while QApplication.overrideCursor() is not None:
         QApplication.restoreOverrideCursor()
@@ -146,40 +148,44 @@ def test_reentrant_load_refused_and_failed_read_preserves_scene(tmp_path, monkey
     real_read = utils.read_dicom_arrays
     read_calls = []
     reentrant_results = []
+    release_read = threading.Event()
 
     def delayed_read(path):
         read_calls.append(path)
-        time.sleep(0.06)
+        release_read.wait(timeout=2.0)
         return real_read(path)
 
     monkeypatch.setattr(utils, "read_dicom_arrays", delayed_read)
 
     def attempt_reentrant():
-        reentrant_results.append(ct.busy)
-        reentrant_results.append(QApplication.overrideCursor() is not None)
-        reentrant_results.append(ct._load_path(CT_PATH))
-        reentrant_results.append(ct._on_load_nifti_seg_path(SEG_PATH))
-        reentrant_results.append(ct._on_load_rtdose_path(DOSE_PATH))
-        reentrant_results.append(ct._on_load_rtstruct_path("ignored.dcm"))
-        reentrant_results.append(ct._on_load_rcf_image_path("ignored.png"))
-        ct._on_load()
-        ct._on_load_nifti_seg()
-        ct._on_load_rtdose()
+        try:
+            reentrant_results.append(ct.busy)
+            reentrant_results.append(QApplication.overrideCursor() is not None)
+            reentrant_results.append(ct._load_path(ct_path))
+            reentrant_results.append(ct._on_load_nifti_seg_path(seg_path))
+            reentrant_results.append(ct._on_load_rtdose_path(dose_path))
+            reentrant_results.append(ct._on_load_rtstruct_path("ignored.dcm"))
+            reentrant_results.append(ct._on_load_rcf_image_path("ignored.png"))
+            ct._on_load()
+            ct._on_load_nifti_seg()
+            ct._on_load_rtdose()
+        finally:
+            release_read.set()
 
     QTimer.singleShot(15, attempt_reentrant)
-    ct._load_path(CT_PATH)
+    ct._load_path(ct_path)
     monkeypatch.setattr(utils, "read_dicom_arrays", real_read)
     _settle(app)
 
-    assert read_calls == [CT_PATH]
+    assert read_calls == [ct_path]
     assert reentrant_results == [True, True, None, None, None, None, None]
     assert ct.busy is False
     assert QApplication.overrideCursor() is None
     assert hook_events == [(True, "Loading CT…"), (False, None)]
 
     # Populate full scene (CT + seg + dose), then verify failed reads keep it intact.
-    ct._on_load_nifti_seg_path(SEG_PATH)
-    ct._on_load_rtdose_path(DOSE_PATH)
+    ct._on_load_nifti_seg_path(seg_path)
+    ct._on_load_rtdose_path(dose_path)
     _settle(app)
 
     prev_image = ct.image
@@ -218,7 +224,7 @@ def test_reentrant_load_refused_and_failed_read_preserves_scene(tmp_path, monkey
 
     # Loading a fresh CT clears _dose_raw and dose grid metadata for DVHPanel.
     assert ct._dose_raw is not None
-    ct._load_path(CT_PATH)
+    ct._load_path(ct_path)
     assert ct._dose_raw is None
     assert ct._dose_dims is None
     assert ct._dose_spacing is None
@@ -229,11 +235,8 @@ def test_reentrant_load_refused_and_failed_read_preserves_scene(tmp_path, monkey
     w.close()
 
 
-@pytest.mark.skipif(
-    not (os.path.isdir(CT_PATH) and os.path.isfile(SEG_PATH) and os.path.isfile(DOSE_PATH)),
-    reason="Local MousePhantomCT/testContours/RTDOSE fixtures not present in data/",
-)
 def test_session_save_and_restore_roundtrip(tmp_path, monkeypatch):
+    ct_path, seg_path, dose_path = _make_tiny_study_files(tmp_path)
     app = _app()
     monkeypatch.setattr(session, "_CONFIG_FILE", tmp_path / "config.yaml")
     session.set_studies_dir(tmp_path / "studies")
@@ -247,9 +250,9 @@ def test_session_save_and_restore_roundtrip(tmp_path, monkeypatch):
 
     w1 = MainWindow()
     ct1 = w1.ct_panel
-    ct1._load_path(CT_PATH)
-    ct1._on_load_nifti_seg_path(SEG_PATH)
-    ct1._on_load_rtdose_path(DOSE_PATH)
+    ct1._load_path(ct_path)
+    ct1._on_load_nifti_seg_path(seg_path)
+    ct1._on_load_rtdose_path(dose_path)
     _settle(app)
 
     # Toggle the first structure hidden so mixed visibility is tested.
@@ -268,9 +271,9 @@ def test_session_save_and_restore_roundtrip(tmp_path, monkeypatch):
     want_scale = ct1.dose_scale_spin.value()
     want_max_dose = ct1._max_dose
 
-    # Move Coronal view to slice 42, load RCF film at depth 42, and register it.
-    ct1.slice_coronal.setValue(42)
-    ct1._on_slice_slider("Coronal", 42)
+    # Move Coronal view to slice 6, load RCF film at depth 6, and register it.
+    ct1.slice_coronal.setValue(6)
+    ct1._on_slice_slider("Coronal", 6)
     ct1._on_load_rcf_image_path(str(film_path))
     ct1.rcf_pixel_size_spin.setValue(0.18)
     ct1.rcf_offset_x_spin.setValue(4.25)
@@ -280,7 +283,7 @@ def test_session_save_and_restore_roundtrip(tmp_path, monkeypatch):
     ct1.rcf_show_cb.setChecked(True)
     _settle(app)
 
-    assert ct1.rcf_film_coronal_index == 42
+    assert ct1.rcf_film_coronal_index == 6
     assert bool(ct1.rcf_actor.GetVisibility()) is True
 
     study_path = session.save_study("Roundtrip Study", w1)
@@ -299,8 +302,8 @@ def test_session_save_and_restore_roundtrip(tmp_path, monkeypatch):
     assert ct2.dose_scale_spin.value() == pytest.approx(want_scale, rel=1e-9)
     assert ct2._max_dose == pytest.approx(want_max_dose, rel=1e-9)
 
-    assert ct2.rcf_film_coronal_index == 42
-    assert ct2.slice_coronal.value() == 42
+    assert ct2.rcf_film_coronal_index == 6
+    assert ct2.slice_coronal.value() == 6
     assert ct2.rcf_pixel_size_spin.value() == pytest.approx(0.18)
     assert ct2.rcf_offset_x_spin.value() == pytest.approx(4.25)
     assert ct2.rcf_offset_y_spin.value() == pytest.approx(-3.5)
@@ -310,8 +313,8 @@ def test_session_save_and_restore_roundtrip(tmp_path, monkeypatch):
     assert bool(ct2.rcf_actor.GetVisibility()) is True
 
     # Stepping away from film depth hides the film; jumping back shows it again.
-    ct2.slice_coronal.setValue(10)
-    ct2._on_slice_slider("Coronal", 10)
+    ct2.slice_coronal.setValue(2)
+    ct2._on_slice_slider("Coronal", 2)
     assert bool(ct2.rcf_actor.GetVisibility()) is False
     ct2._go_to_rcf_film_depth()
     assert bool(ct2.rcf_actor.GetVisibility()) is True

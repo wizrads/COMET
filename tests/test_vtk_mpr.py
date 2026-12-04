@@ -1,38 +1,17 @@
 """Regression tests for VTK MPR views, render batching, 3D surface speed,
 viewport interaction, RCF film registration, theme hooks, and cleanup."""
 
-import os
-import sys
-
 import numpy as np
 import pytest
 import vtk
 
-REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, REPO)
-os.environ["QT_API"] = "pyside6"
-
-import vtkmodules.qt  # noqa: E402
-
-vtkmodules.qt.QVTKRWIBase = "QOpenGLWidget"
+from _qt import _app, _settle  # noqa: E402  (sets QT_API + QVTKRWIBase)
 
 from PySide6.QtGui import QColor, QImage  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
 
 import theme  # noqa: E402
 import utils  # noqa: E402
 from main_window import MainWindow  # noqa: E402
-
-
-def _app():
-    app = QApplication.instance() or QApplication([])
-    theme.apply_theme(app)
-    return app
-
-
-def _settle(app, n=4):
-    for _ in range(n):
-        app.processEvents()
 
 
 def _write_synthetic_nifti(path, dims=(24, 20, 16)):
@@ -295,3 +274,37 @@ def test_viewport_hit_coord_readout_rcf_theme_and_cleanup(ct_window):
     ct.cleanup()
     assert ct._obs_tags == {}
     assert ct.slice_planes == {}
+
+
+def test_ct_views_redraw_when_tab_shown(tmp_path):
+    """Loading a CT while the CT tab is hidden redraws at full viewport DPR size on show."""
+    app = _app()
+    w = MainWindow()
+    w.show()
+    w.ct_panel.vtk_widget.Initialize()
+    _settle(app)
+    w.tabs.setCurrentIndex(0)  # load while CT tab is hidden
+    _settle(app)
+
+    synth_ct = _write_synthetic_nifti(tmp_path / "hidden_tab_ct.nii.gz", dims=(16, 16, 8))
+    w.ct_panel._load_path(synth_ct)
+    _settle(app)
+
+    rw = w.ct_panel.render_window
+    vw = w.ct_panel.vtk_widget
+    sizes = []
+    tag = rw.AddObserver("EndEvent", lambda *_: sizes.append(tuple(rw.GetSize())))
+    try:
+        w.tabs.setCurrentIndex(w.tabs.indexOf(w.ct_panel))
+        _settle(app, 10)
+        dpr = vw.devicePixelRatioF()
+        expected = (round(vw.width() * dpr), round(vw.height() * dpr))
+    finally:
+        rw.RemoveObserver(tag)
+        w.ct_panel.cleanup()
+        w.close()
+
+    assert sizes, "CT views were not redrawn when the CT tab became visible"
+    assert sizes[-1] == expected, (
+        f"last redraw at {sizes[-1]}, but the visible view is {expected}: all renders {sizes}"
+    )

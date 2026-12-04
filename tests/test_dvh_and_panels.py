@@ -28,7 +28,14 @@ from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QMouseEvent, QWheelEvent
 from vtk.util import numpy_support
 
-from test_ui_smooth import REPO, _app, _settle  # sets QT_API / QVTKRWIBase first
+from _helpers import (
+    make_vtk_ct as _make_vtk_ct,
+    make_vtk_mask as _make_vtk_mask,
+    write_rtdose_dcm,
+    write_synthetic_nifti_ct,
+    write_synthetic_nifti_seg,
+)
+from _qt import _app, _settle  # sets QT_API / QVTKRWIBase first
 
 import theme
 import utils
@@ -49,41 +56,6 @@ from panels.figures import (
     format_dose_stat,
 )
 from panels.profile_window import ProfileWindow
-
-
-def _make_vtk_mask(dims, spacing, origin, x_sl, y_sl, z_sl):
-    vol = np.zeros((dims[2], dims[1], dims[0]), dtype=np.uint8)
-    vol[z_sl, y_sl, x_sl] = 1
-    img = vtk.vtkImageData()
-    img.SetDimensions(*dims)
-    img.SetSpacing(*spacing)
-    img.SetOrigin(*origin)
-    img.GetPointData().SetScalars(
-        numpy_support.numpy_to_vtk(
-            np.ascontiguousarray(vol).ravel(),
-            deep=True,
-            array_type=vtk.VTK_UNSIGNED_CHAR,
-        )
-    )
-    return img
-
-
-def _make_vtk_ct(dims, spacing, origin):
-    vol = np.linspace(-800, 600, dims[0] * dims[1] * dims[2], dtype=np.int16).reshape(
-        dims[2], dims[1], dims[0]
-    )
-    img = vtk.vtkImageData()
-    img.SetDimensions(*dims)
-    img.SetSpacing(*spacing)
-    img.SetOrigin(*origin)
-    img.GetPointData().SetScalars(
-        numpy_support.numpy_to_vtk(
-            np.ascontiguousarray(vol).ravel(),
-            deep=True,
-            array_type=vtk.VTK_SHORT,
-        )
-    )
-    return img
 
 
 @pytest.fixture
@@ -169,6 +141,38 @@ def test_low_dose_raw_topas_dvh_and_table_precision(win, tmp_path):
     pdf_out = tmp_path / "raw_topas_dvh.pdf"
     export_dvh_pdf(str(pdf_out), dvh._dvhs, dvh._plot_data, title="Raw TOPAS")
     assert pdf_out.exists() and pdf_out.stat().st_size > 1000
+
+    # ProfileWindow secondary HU axis toggle + TPS-004 sub-mGy stats formatting
+    profile = {
+        "view": "Axial",
+        "p0": (0.0, 0.0, 0.0),
+        "p1": (5.0, 0.0, 0.0),
+        "length_mm": 5.0,
+        "distance": np.linspace(0.0, 5.0, 11),
+        "points": [(x, 0.0, 0.0) for x in np.linspace(0.0, 5.0, 11)],
+        "dose": np.linspace(0.0001, 0.0005, 11),
+        "dose_label": "Dose (Gy)",
+        "hu": np.linspace(-500.0, 200.0, 11),
+    }
+    prof_win = ProfileWindow(win, profile)
+    try:
+        prof_win._cb_hu.setChecked(True)
+        assert "0.000" not in prof_win._stats_lbl.text()
+    finally:
+        prof_win.close()
+
+    # Loading a sub-mGy RTDOSE DICOM via _on_load_rtdose_path auto-populates DVHPanel
+    ct_path = write_synthetic_nifti_ct(tmp_path / "sub_mgy_ct.nii.gz", (16, 24, 24), spacing, origin)
+    seg_arr = np.zeros((16, 24, 24), dtype=np.uint8)
+    seg_arr[4:12, 8:16, 8:16] = 1
+    seg_path = write_synthetic_nifti_seg(tmp_path / "sub_mgy_seg.nii.gz", seg_arr, spacing, origin)
+    dose_dcm = write_rtdose_dcm(tmp_path / "sub_mgy_dose.dcm", dose_raw, origin_lps=origin, spacing_xyz=spacing)
+    ct._load_path(str(ct_path))
+    ct._on_load_nifti_seg_path(str(seg_path))
+    ct._on_load_rtdose_path(str(dose_dcm))
+    assert dvh._dvhs and len(dvh._plot_data) >= 1
+    mean_cells = [dvh.metrics_table.item(r, 2).text() for r in range(dvh.metrics_table.rowCount())]
+    assert any(txt != "0.000" and float(txt) > 0.0 for txt in mean_cells)
 
 
 def test_dvh_mask_caching_and_checkbox_toggling(win, monkeypatch):
@@ -282,88 +286,6 @@ def test_collimator_boundary_closure_and_mc_handoff(win):
     os.unlink(second_ap)
 
 
-def test_panels_survive_theme_toggle(win):
-    """DVH, Collimator, Monte Carlo, and ProfileWindow update cleanly on dark/light switch."""
-    app = _app()
-    ct = win.ct_panel
-    dvh = win.dvh_panel
-    cc = win.cc_panel
-    mc = win.mc_panel
-
-    dims = (16, 16, 10)
-    spacing = (0.5, 0.5, 1.0)
-    origin = (0.0, 0.0, 0.0)
-    ct.image = _make_vtk_ct(dims, spacing, origin)
-    ct.F, ct.G, ct.N = [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]
-    ct.structures = {
-        "PTV": {
-            "vtk_mask": _make_vtk_mask(dims, spacing, origin, slice(4, 12), slice(4, 12), slice(2, 8)),
-            "color": (1.0, 1.0, 1.0),
-        }
-    }
-    ct.ptv_name = "PTV"
-    ct._dose_raw = np.full((dims[2], dims[1], dims[0]), 0.00042, dtype=np.float32)
-    ct._dose_origin_lps = origin
-    ct._dose_spacing = spacing
-    ct._dose_dims = dims
-
-    dvh.load_from_ct()
-    dvh._recompute_drvh()
-    cc.sync_from_ct()
-
-    profile = {
-        "view": "Axial",
-        "p0": (0.0, 0.0, 0.0),
-        "p1": (5.0, 0.0, 0.0),
-        "length_mm": 5.0,
-        "distance": np.linspace(0.0, 5.0, 11),
-        "points": [(x, 0.0, 0.0) for x in np.linspace(0.0, 5.0, 11)],
-        "dose": np.linspace(0.0001, 0.0005, 11),
-        "dose_label": "Dose (Gy)",
-        "hu": np.linspace(-500.0, 200.0, 11),
-    }
-    prof_win = ProfileWindow(win, profile)
-    prof_win._cb_hu.setChecked(True)
-
-    try:
-        theme.apply_theme(app)
-        cc.preview.grab()
-        _settle(app, 2)
-
-        want_bg = mcolors.to_rgb(theme.current_colors()["bg"])
-        want_card = mcolors.to_rgb(theme.current_colors()["card"])
-        got_fig = dvh.figure.patch.get_facecolor()[:3]
-        got_ax = dvh.figure.axes[0].get_facecolor()[:3]
-        assert got_fig == pytest.approx(want_bg, abs=1e-2)
-        assert got_ax == pytest.approx(want_card, abs=1e-2)
-        assert "0.000" not in prof_win._stats_lbl.text()
-    finally:
-        prof_win.close()
-
-
-def test_real_topas_rtdose_unnormalized_dvh_not_blank(win):
-    """End-to-end check on data/dose_20260504_155516.dcm at unnormalized scale 1.0."""
-    ct_dir = os.path.join(REPO, "data", "MousePhantomCT")
-    seg_path = os.path.join(REPO, "data", "testContours.nii.gz")
-    dose_path = os.path.join(REPO, "data", "dose_20260504_155516.dcm")
-    if not (os.path.isdir(ct_dir) and os.path.exists(seg_path) and os.path.exists(dose_path)):
-        pytest.skip("shared test data not present")
-
-    ct = win.ct_panel
-    dvh = win.dvh_panel
-    ct._load_path(ct_dir)
-    ct._on_load_nifti_seg_path(seg_path)
-    ct._on_load_rtdose_path(dose_path)
-
-    assert dvh._dvhs
-    assert len(dvh._plot_data) >= 1
-    mean_cells = [
-        dvh.metrics_table.item(r, 2).text()
-        for r in range(dvh.metrics_table.rowCount())
-    ]
-    assert any(txt != "0.000" and float(txt) > 0.0 for txt in mean_cells)
-
-
 def _icon_opaque_mean_luminance(action) -> float:
     img = action.icon().pixmap(24, 24).toImage()
     lums = []
@@ -408,6 +330,10 @@ def test_clinical_typography_and_toolbar_icon_retinting(win):
     assert not tight_warnings
     dark_lum = _icon_opaque_mean_luminance(home_act)
     assert dark_lum > 150.0
+    want_bg = mcolors.to_rgb(theme.current_colors()["bg"])
+    want_card = mcolors.to_rgb(theme.current_colors()["card"])
+    assert dvh.figure.patch.get_facecolor()[:3] == pytest.approx(want_bg, abs=1e-2)
+    assert dvh.figure.axes[0].get_facecolor()[:3] == pytest.approx(want_card, abs=1e-2)
 
 
 def test_dvh_and_drvh_visual_craft_reactivity_and_interactions(win):

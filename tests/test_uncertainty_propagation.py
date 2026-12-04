@@ -34,10 +34,12 @@ from scipy import ndimage
 import vtk
 from vtkmodules.util.numpy_support import numpy_to_vtk
 
-from test_ui_smooth import _app, _settle  # configures headless Qt/VTK first
+from _helpers import make_vtk_mask as _make_vtk_mask, write_rtdose_dcm as _write_rtdose_dcm
+from _qt import _app, _settle  # configures headless Qt/VTK first
 
 from main_window import MainWindow
 from panels.gamma_window import GammaWindow
+from panels.mc_records import build_companion_uncertainty_dcm
 from panels.profile_window import MODE_DOSE_RATE, ProfileWindow
 from panels.uncertainty import (
     compute_dvh_uncertainty_bands,
@@ -47,86 +49,6 @@ from panels.uncertainty import (
     propagate_gaussian_smoothing_sigma,
 )
 import session
-
-
-# ── Synthetic Phantom & Companion RT Dose Builders ──────────────────────────
-
-
-def _write_rtdose_dcm(
-    path: Path,
-    grid_zyx: np.ndarray,
-    *,
-    origin_lps: tuple[float, float, float] = (-5.0, -5.0, 0.0),
-    spacing_xyz: tuple[float, float, float] = (0.5, 0.5, 1.0),
-) -> Path:
-    """Write a canonical LPS 32-bit DICOM RT Dose file in Gy."""
-    arr = np.maximum(np.asarray(grid_zyx, dtype=np.float64), 0.0)
-    nz, ny, nx = arr.shape
-    sx, sy, sz = spacing_xyz
-
-    meta = FileMetaDataset()
-    meta.MediaStorageSOPClassUID = RTDoseStorage
-    meta.MediaStorageSOPInstanceUID = generate_uid()
-    meta.TransferSyntaxUID = ExplicitVRLittleEndian
-
-    ds = FileDataset(str(path), {}, file_meta=meta, preamble=b"\0" * 128)
-    ds.SOPClassUID = meta.MediaStorageSOPClassUID
-    ds.SOPInstanceUID = meta.MediaStorageSOPInstanceUID
-    ds.Modality = "RTDOSE"
-    ds.DoseUnits = "GY"
-    ds.DoseType = "PHYSICAL"
-    ds.DoseSummationType = "PLAN"
-    ds.Rows = int(ny)
-    ds.Columns = int(nx)
-    ds.NumberOfFrames = int(nz)
-    ds.SamplesPerPixel = 1
-    ds.PhotometricInterpretation = "MONOCHROME2"
-    ds.BitsAllocated = 32
-    ds.BitsStored = 32
-    ds.HighBit = 31
-    ds.PixelRepresentation = 0
-    ds.ImagePositionPatient = [float(v) for v in origin_lps]
-    ds.ImageOrientationPatient = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
-    ds.PixelSpacing = [float(sy), float(sx)]
-    ds.GridFrameOffsetVector = [float(i * sz) for i in range(nz)]
-
-    peak = float(arr.max())
-    if peak > 0.0:
-        scale = peak / float((1 << 31) - 1)
-        quant = np.round(arr / scale).astype(np.uint32)
-    else:
-        scale = 1.0e-6
-        quant = np.zeros_like(arr, dtype=np.uint32)
-
-    ds.DoseGridScaling = float(scale)
-    ds.PixelData = quant.tobytes()
-    pydicom.dcmwrite(str(path), ds, write_like_original=False)
-    return path
-
-
-def _make_vtk_ct(dims, spacing, origin):
-    vol = np.full((dims[2], dims[1], dims[0]), 40.0, dtype=np.float32)
-    img = vtk.vtkImageData()
-    img.SetDimensions(*dims)
-    img.SetSpacing(*spacing)
-    img.SetOrigin(*origin)
-    img.GetPointData().SetScalars(
-        numpy_to_vtk(np.ascontiguousarray(vol).ravel(), deep=True, array_type=vtk.VTK_FLOAT)
-    )
-    return img
-
-
-def _make_vtk_mask(dims, spacing, origin, x_sl, y_sl, z_sl):
-    vol = np.zeros((dims[2], dims[1], dims[0]), dtype=np.uint8)
-    vol[z_sl, y_sl, x_sl] = 1
-    img = vtk.vtkImageData()
-    img.SetDimensions(*dims)
-    img.SetSpacing(*spacing)
-    img.SetOrigin(*origin)
-    img.GetPointData().SetScalars(
-        numpy_to_vtk(np.ascontiguousarray(vol).ravel(), deep=True, array_type=vtk.VTK_UNSIGNED_CHAR)
-    )
-    return img
 
 
 def _sample_records_dict(unc_filename: str = "plan_uncertainty.dcm") -> dict:
@@ -241,6 +163,20 @@ def test_companion_discovery_variants_and_records_json(tmp_path):
     assert mismatch["rtdose_unc_path"] is None
     assert mismatch["mc_records"] is not None
 
+    # (d) Single-slice 2D RT Dose companion shape compatibility
+    n_hist = 2500
+    sum_1slice = dose_arr[:1].astype(np.float64)
+    std_1slice = np.full_like(sum_1slice, 0.0012)
+    dose_2d = _write_rtdose_dcm(tmp_path / "slice2d.dcm", sum_1slice, two_d_if_single_slice=True)
+    bin_2d = tmp_path / "slice2d_unc.bin"
+    np.column_stack([sum_1slice.ravel(), std_1slice.ravel()]).astype(np.float64).tofile(bin_2d)
+    unc_2d = build_companion_uncertainty_dcm(dose_2d, bin_2d, n_histories=n_hist)
+    assert unc_2d is not None
+    loaded_3d = load_companion_uncertainty(str(dose_2d), (1, 8, 10))
+    assert loaded_3d["dose_unc_raw"] is not None
+    assert loaded_3d["dose_unc_raw"].shape == (1, 8, 10)
+    assert loaded_3d["dose_unc_raw"] == pytest.approx(np.sqrt(n_hist) * std_1slice, rel=1e-4, abs=1e-6)
+
 
 # ── 2. Gaussian Smoothing Variance Propagation ──────────────────────────────
 
@@ -259,15 +195,12 @@ def test_gaussian_smoothing_variance_propagation():
     assert s_smooth.shape == sigma_raw.shape
     assert float(s_smooth[10, 12]) < float(sigma_raw[10, 12])
 
-    # Verify against empirical Monte Carlo trials of scipy.ndimage.gaussian_filter
+    # Verify against empirical Monte Carlo trials of scipy.ndimage.gaussian_filter (vectorized)
     rng = np.random.default_rng(12345)
     trials = rng.normal(loc=0.0, scale=sigma_raw[None, :, :], size=(2500, 21, 25))
     dx = float(x_mm[1] - x_mm[0])
     dy = float(y_mm[1] - y_mm[0])
-    smoothed_trials = np.array([
-        ndimage.gaussian_filter(tr, sigma=(1.0 / dy, 1.0 / dx), mode="nearest")
-        for tr in trials
-    ])
+    smoothed_trials = ndimage.gaussian_filter(trials, sigma=(0.0, 1.0 / dy, 1.0 / dx), mode="nearest")
     emp_std = float(np.std(smoothed_trials[:, 10, 12], ddof=1))
     assert s_smooth[10, 12] == pytest.approx(emp_std, rel=0.04)
 

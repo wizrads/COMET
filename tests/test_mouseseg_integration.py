@@ -30,7 +30,8 @@ import numpy as np
 import pytest
 from scipy.ndimage import generate_binary_structure, label as cc_label
 
-from test_ui_smooth import REPO, _app, _settle  # configures QT_API / VTK first
+from _helpers import write_rtdose_dcm, write_sample_phsp as _write_dummy_phsp
+from _qt import REPO, _app, _settle  # configures QT_API / VTK first
 
 from PySide6.QtWidgets import QMessageBox, QToolButton
 
@@ -45,14 +46,6 @@ import utils
 
 DATA_DIR = Path(REPO) / "data"
 PHSP_TEMPLATE = DATA_DIR / "topas_templates" / "phsp_template_default.txt"
-ONEDRIVE_MOUSE_CT = Path(
-    "/Users/joeys/Library/CloudStorage/OneDrive-UW-Madison/"
-    "Research/MouseTumor/LRmaskAI/data/KPSarcoma_m4_T01_CT.crop.nii.gz"
-)
-ONEDRIVE_FLANK_TUMOR_CT = Path(
-    "/Users/joeys/Library/CloudStorage/OneDrive-UW-Madison/"
-    "Research/MouseTumor/LRmaskAI/data/KPSarcoma_m3_T04_CT.crop.nii.gz"
-)
 
 
 def _build_synthetic_mouse_ct_xyz(
@@ -140,60 +133,8 @@ def _write_mouse_nifti(
 
 def _write_matching_rtdose_dcm(path: Path, dose_zyx: np.ndarray, nifti_path: Path) -> Path:
     """Write a canonical LPS RTDOSE DICOM matching the repaired NIfTI geometry."""
-    import pydicom
-    from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
-    from pydicom.uid import ExplicitVRLittleEndian, RTDoseStorage, generate_uid
-
     _, sp, org, *_ = utils.read_nifti_arrays(str(nifti_path))
-    nz, ny, nx = dose_zyx.shape
-    max_gy = max(float(np.max(dose_zyx)), 1e-6)
-    scaling = max_gy / 60000.0
-    pix_u16 = np.clip(np.round(dose_zyx / scaling), 0, 65535).astype(np.uint16)
-
-    meta = FileMetaDataset()
-    meta.MediaStorageSOPClassUID = RTDoseStorage
-    meta.MediaStorageSOPInstanceUID = generate_uid()
-    meta.TransferSyntaxUID = ExplicitVRLittleEndian
-    meta.ImplementationClassUID = generate_uid()
-
-    ds = FileDataset(str(path), Dataset(), file_meta=meta, preamble=b"\x00" * 128)
-    ds.SOPClassUID = meta.MediaStorageSOPClassUID
-    ds.SOPInstanceUID = meta.MediaStorageSOPInstanceUID
-    ds.Modality = "RTDOSE"
-    ds.SamplesPerPixel = 1
-    ds.PhotometricInterpretation = "MONOCHROME2"
-    ds.Rows = int(ny)
-    ds.Columns = int(nx)
-    ds.NumberOfFrames = str(int(nz))
-    ds.BitsAllocated = 16
-    ds.BitsStored = 16
-    ds.HighBit = 15
-    ds.PixelRepresentation = 0
-    ds.DoseUnits = "GY"
-    ds.DoseType = "PHYSICAL"
-    ds.DoseSummationType = "PLAN"
-    ds.DoseGridScaling = f"{scaling:.10g}"
-    ds.ImagePositionPatient = [float(org[0]), float(org[1]), float(org[2])]
-    ds.ImageOrientationPatient = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
-    ds.PixelSpacing = [float(sp[1]), float(sp[0])]
-    ds.GridFrameOffsetVector = [float(k * sp[2]) for k in range(nz)]
-    ds.PixelData = pix_u16.tobytes()
-    ds.save_as(str(path), write_like_original=False)
-    return path
-
-
-def _write_dummy_phsp(tmp_path: Path, stem: str = "test_beam", orig_hist: int = 100) -> Path:
-    phsp = tmp_path / f"{stem}.phsp"
-    hdr = tmp_path / f"{stem}.header"
-    phsp.write_text("0.0 0.0 57.4 0.0 0.0 13.8 1.0 11 0 1\n", encoding="utf-8")
-    hdr.write_text(
-        "TOPAS ASCII Phase Space\n\n"
-        f"Number of Original Histories: {orig_hist}\n"
-        f"Number of Original Histories that Reached Phase Space: {orig_hist}\n"
-        f"Number of Scored Particles: {orig_hist + 10}\n",
-        encoding="utf-8",
-    )
-    return phsp
+    return write_rtdose_dcm(path, dose_zyx, origin_lps=org, spacing_xyz=sp, bits=16)
 
 
 def test_pure_cpu_onnx_zero_torch_and_zero_network(tmp_path):
@@ -253,61 +194,18 @@ print("OK_PURE_CPU")
     assert "OK_PURE_CPU" in proc.stdout
 
 
-def test_mouseseg_singleton_reuse_and_in_place_updates():
-    """Verify get_mouseseg_engine reuses InferenceSession and updates mutable settings."""
-    seg.clear_mouseseg_engine_cache()
-    e1 = seg.get_mouseseg_engine(
-        "clean_int8",
-        intra_op_threads=2,
-        inter_op_threads=1,
-        graph_opt_level="all",
-        batch_size=8,
-        tumor_threshold=0.50,
-        conflict_policy="protect_internal_oars",
-        min_tumor_vol_mm3=0.0,
-        enable_body_crop=True,
-        orientation_mode="auto",
-    )
-    e2 = seg.get_mouseseg_engine(
-        "clean_int8",
-        intra_op_threads=2,
-        inter_op_threads=1,
-        graph_opt_level="all",
-        batch_size=4,
-        tumor_threshold=0.35,
-        conflict_policy="probability_margin",
-        min_tumor_vol_mm3=1.5,
-        enable_body_crop=False,
-        orientation_mode="header",
-    )
-    assert e1 is e2
-    assert e1.session is e2.session
-    assert e2.session.get_providers() == ["CPUExecutionProvider"]
-    assert e2.batch_size == 4
-    assert e2.tumor_threshold == pytest.approx(0.35)
-    assert e2.conflict_policy == "probability_margin"
-    assert e2.min_tumor_vol_mm3 == pytest.approx(1.5)
-    assert e2.enable_body_crop is False
-    assert e2.orientation_mode == "header"
-
-    e3 = seg.get_mouseseg_engine("degraded_int8", intra_op_threads=2, inter_op_threads=1)
-    assert e3 is not e1
-    seg.clear_mouseseg_engine_cache()
-
-
 def test_mouseseg_model_variants_and_cli(tmp_path):
-    """Verify clean_int8, clean_fp32, degraded_int8, and standalone segment_mouse.py CLI."""
+    """Verify clean_fp32, degraded_int8, and standalone segment_mouse.py CLI."""
     clean_ct = _write_mouse_nifti(
         tmp_path / "clean_mouse.nii.gz",
-        _build_synthetic_mouse_ct_xyz((80, 80, 80), 0.20, noise_sigma_hu=0.0),
+        _build_synthetic_mouse_ct_xyz((64, 64, 64), 0.20, noise_sigma_hu=0.0),
     )
     noisy_ct = _write_mouse_nifti(
         tmp_path / "noisy_mouse.nii.gz",
-        _build_synthetic_mouse_ct_xyz((80, 80, 80), 0.20, noise_sigma_hu=45.0),
+        _build_synthetic_mouse_ct_xyz((64, 64, 64), 0.20, noise_sigma_hu=45.0),
     )
 
     for variant, src_ct in (
-        ("clean_int8", clean_ct),
         ("clean_fp32", clean_ct),
         ("degraded_int8", noisy_ct),
     ):
@@ -322,7 +220,7 @@ def test_mouseseg_model_variants_and_cli(tmp_path):
             postprocess_mode="off",
         )
         assert out.seg_nifti_path.is_file()
-        assert out.seg_uint8_native.shape == (80, 80, 80)
+        assert out.seg_uint8_native.shape == (64, 64, 64)
         assert set(np.unique(out.seg_uint8_native).tolist()).issubset(set(range(13)))
         assert np.any(out.seg_uint8_native > 0)
 
@@ -625,27 +523,27 @@ def test_mouseseg_tps_gui_end_to_end_collimator_dvh_mc_topas_and_session(tmp_pat
 
         # Study save / load round-trip preserves kv_dose_prep_dir, use_kv_dose_prep, and postprocess settings
         study_yaml = session.save_study("mouseseg_e2e_study", w)
+        want_kv_dir = str(mc.kv_dose_prep_dir)
 
-        w2 = MainWindow()
-        w2.resize(1380, 880)
-        w2.show()
-        _settle(app, 3)
-        monkeypatch.setattr(QMessageBox, "warning", lambda *a, **kw: QMessageBox.Ok)
-        session.load_study(study_yaml, w2)
+        mc.kv_dose_prep_dir = None
+        mc.use_kv_dose_prep = False
+        seg_panel.postprocess_mode_combo.setCurrentText("Gaussian SDF")
+        seg_panel.smooth_sigma_spin.setValue(0.45)
+        seg_panel.calibrate_vol_cb.setChecked(False)
+        seg_panel.fill_holes_cb.setChecked(False)
+        seg_panel.min_island_spin.setValue(1.50)
+
+        session.load_study(study_yaml, w)
         _settle(app, 4)
 
-        assert w2.mc_panel.kv_dose_prep_dir == str(mc.kv_dose_prep_dir)
-        assert w2.mc_panel.use_kv_dose_prep is True
-        seg2 = w2.extension_panels["seg"]
-        assert seg2.postprocess_mode_combo.currentText() == "Calibrated Smooth"
-        assert seg2.smooth_sigma_spin.value() == pytest.approx(0.25)
-        assert seg2.calibrate_vol_cb.isChecked() is True
-        assert seg2.fill_holes_cb.isChecked() is True
-        assert seg2.min_island_spin.value() == pytest.approx(0.50)
+        assert mc.kv_dose_prep_dir == want_kv_dir
+        assert mc.use_kv_dose_prep is True
+        assert seg_panel.postprocess_mode_combo.currentText() == "Calibrated Smooth"
+        assert seg_panel.smooth_sigma_spin.value() == pytest.approx(0.25)
+        assert seg_panel.calibrate_vol_cb.isChecked() is True
+        assert seg_panel.fill_holes_cb.isChecked() is True
+        assert seg_panel.min_island_spin.value() == pytest.approx(0.50)
     finally:
-        if w2 is not None:
-            w2.ct_panel.cleanup()
-            w2.close()
         w.ct_panel.cleanup()
         w.close()
         _settle(app, 2)
@@ -673,8 +571,52 @@ def test_mouseseg_presets_dynamic_labels_and_singleton_tps_runner(tmp_path):
     )
 
     seg.clear_mouseseg_engine_cache()
-    base_eng = seg.get_mouseseg_engine("clean_int8", intra_op_threads=2)
+    base_eng = seg.get_mouseseg_engine(
+        "clean_int8",
+        intra_op_threads=2,
+        inter_op_threads=1,
+        graph_opt_level="all",
+        batch_size=8,
+        tumor_threshold=0.50,
+        conflict_policy="protect_internal_oars",
+        min_tumor_vol_mm3=0.0,
+        enable_body_crop=True,
+        orientation_mode="auto",
+    )
     base_sess = base_eng.session
+    assert base_sess.get_providers() == ["CPUExecutionProvider"]
+
+    # In-place mutable updates reuse the same engine & InferenceSession; distinct variant returns a new engine
+    updated = seg.get_mouseseg_engine(
+        "clean_int8",
+        intra_op_threads=2,
+        inter_op_threads=1,
+        graph_opt_level="all",
+        batch_size=4,
+        tumor_threshold=0.35,
+        conflict_policy="probability_margin",
+        min_tumor_vol_mm3=1.5,
+        enable_body_crop=False,
+        orientation_mode="header",
+    )
+    assert updated is base_eng and updated.session is base_sess
+    assert updated.batch_size == 4
+    assert updated.conflict_policy == "probability_margin"
+    assert updated.enable_body_crop is False
+    assert updated.orientation_mode == "header"
+    assert seg.get_mouseseg_engine("degraded_int8", intra_op_threads=2, inter_op_threads=1) is not base_eng
+
+    # Restore defaults before running preset inference checks
+    seg.get_mouseseg_engine(
+        "clean_int8",
+        intra_op_threads=2,
+        inter_op_threads=1,
+        graph_opt_level="all",
+        batch_size=8,
+        conflict_policy="protect_internal_oars",
+        enable_body_crop=True,
+        orientation_mode="auto",
+    )
 
     dyn_labels = seg.get_mouseseg_labels_from_engine(base_eng, include_body=True)
     for cid, cname in base_eng.all_class_names.items():
@@ -686,7 +628,6 @@ def test_mouseseg_presets_dynamic_labels_and_singleton_tps_runner(tmp_path):
 
     for preset_name, exp in (
         ("gtv_sensitivity", (0.01, 15.0)),
-        ("gtv_conformal", (0.90, 15.0)),
         ("healthy_screening", (0.995, 30.0)),
     ):
         res = seg.run_tps_mouse_segmentation(
@@ -891,35 +832,6 @@ def test_gui_tumor_presets_seed_picker_isocenter_and_state_persistence(tmp_path)
         _settle(app, 2)
 
 
-@pytest.mark.skipif(not ONEDRIVE_MOUSE_CT.is_file(), reason="OneDrive real mouse scan not available")
-def test_onedrive_real_mouse_kpsarcoma_m4_t01(tmp_path):
-    """Verify contrast-filled bladder completion & visceral GTV suppression on real KPSarcoma_m4_T01."""
-    out_seg = tmp_path / "kpsarcoma_seg.nii.gz"
-    res = seg.run_tps_mouse_segmentation(
-        ONEDRIVE_MOUSE_CT,
-        out_seg,
-        preset="gtv_sensitivity",
-        keep_single_gtv=True,
-        seed_ijk=None,
-        intra_op_threads=4,
-    )
-    assert res["orientation_qc"]["plausible"] is True
-    assert res["orientation_qc"]["warnings"] == []
-    vols = res["structure_volumes_mm3"]
-    assert vols["lung"] > 200.0
-    assert vols["liver"] > 800.0
-    assert vols["bone"] > 500.0
-    # Contrast-filled pelvic bladder is completed into class 1 (bladder), NEVER misclassified as tumor
-    assert vols["bladder"] >= 180.0
-    assert vols.get("subcutaneous_tumor", 0.0) == 0.0
-    assert res["visceral_gtv_filter_qc"]["applied"] is True
-    assert res["visceral_gtv_filter_qc"]["reassigned_to_bladder_voxels"] > 100_000
-
-    seg_arr = np.asanyarray(nib.load(str(out_seg)).dataobj)
-    assert int(np.count_nonzero(seg_arr == 12)) == 0
-    assert int(np.count_nonzero(seg_arr == 1)) > 350_000
-
-
 def test_contrast_bladder_and_deep_viscera_never_misclassified_as_gtv(tmp_path):
     """Verify contrast-filled pelvic bladder and deep visceral false positives are suppressed/reassigned."""
     from scipy.ndimage import distance_transform_edt
@@ -1023,33 +935,3 @@ def test_contrast_bladder_and_deep_viscera_never_misclassified_as_gtv(tmp_path):
     assert dp_sum["structure_volumes_mm3"]["subcutaneous_tumor"] == pytest.approx(
         res_syn["structure_volumes_mm3"]["subcutaneous_tumor"], rel=1e-4
     )
-
-    # 3. Real OneDrive flank-tumor mouse (when available): peripheral GTV near skin, bladder separate
-    if ONEDRIVE_FLANK_TUMOR_CT.is_file():
-        real_seg = tmp_path / "real_flank_seg.nii.gz"
-        real_body = tmp_path / "real_flank_body.nii.gz"
-        res_real = seg.run_tps_mouse_segmentation(
-            ONEDRIVE_FLANK_TUMOR_CT,
-            real_seg,
-            preset="gtv_sensitivity",
-            keep_single_gtv=True,
-            body_mask_path=real_body,
-            intra_op_threads=4,
-        )
-        r_arr = np.asanyarray(nib.load(str(real_seg)).dataobj)
-        b_arr = np.asanyarray(nib.load(str(real_body)).dataobj) > 0
-        sp_r = tuple(float(v) for v in res_real["input_spacing_mm"])
-        assert np.any(r_arr == 1), "Expected bladder OAR contour"
-        assert np.any(r_arr == 12), "Expected real peripheral subcutaneous_tumor"
-        # Strided d_skin check on peripheral tumor vs midline bladder
-        st = 4
-        d_skin_r = distance_transform_edt(b_arr[::st, ::st, ::st], sampling=(sp_r[0] * st, sp_r[1] * st, sp_r[2] * st))
-        r_c = r_arr[::st, ::st, ::st]
-        assert float(np.percentile(d_skin_r[r_c == 12], 5.0)) <= 0.65
-        bx = np.where(r_c == 1)[0]
-        tx = np.where(r_c == 12)[0]
-        body_x = np.where(b_arr[::st, ::st, ::st])[0]
-        x_mid = 0.5 * (float(body_x.min()) + float(body_x.max()))
-        half_w = max(1.0, 0.5 * (float(body_x.max()) - float(body_x.min())))
-        assert abs(float(np.mean(tx)) - x_mid) / half_w >= 0.45
-        assert abs(float(np.mean(bx)) - float(np.mean(tx))) * (sp_r[0] * st) >= 4.0

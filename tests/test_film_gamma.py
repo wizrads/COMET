@@ -13,7 +13,8 @@ from scipy.interpolate import RegularGridInterpolator
 from scipy.special import erfc
 import SimpleITK as sitk
 
-from test_ui_smooth import _app, _settle  # noqa: E402  (sets QT_API + VTK base first)
+from _helpers import FORBIDDEN_UI_SUBSTRINGS  # noqa: E402
+from _qt import _app, _settle  # noqa: E402  (sets QT_API + VTK base first)
 
 from PySide6.QtGui import QImage  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
@@ -41,13 +42,6 @@ from panels.gamma_window import (  # noqa: E402
     GammaWindow,
     _robust_ref_dose,
     extract_coronal_reference_dose,
-)
-import session  # noqa: E402
-from test_tps_terminology import FORBIDDEN_UI_SUBSTRINGS as _BASE_FORBIDDEN_UI_SUBSTRINGS  # noqa: E402
-
-FORBIDDEN_UI_SUBSTRINGS = (
-    *_BASE_FORBIDDEN_UI_SUBSTRINGS,
-    *(() if "→" in _BASE_FORBIDDEN_UI_SUBSTRINGS else ("→",)),
 )
 
 
@@ -595,6 +589,7 @@ def test_preclinical_noisy_mc_air_spike_body_mask_smoothing_and_spinbox_widths(f
     assert float(np.nanmax(gw.last_result.dose_ref)) < 4.0
     assert 1.8 <= gw.vmax_dose <= 4.0
     assert gw.pass_rate > 85.0, f"Expected > 85% conditioned MC pass rate, got {gw.pass_rate:.2f}%"
+    assert gw.mean_gamma < 0.65
     # Initial crosshair landed inside central irradiated field (within 3.5 mm of phantom center)
     assert abs(gw.crosshair_xy[0] - clean_ref["center_x"]) < 3.5
     assert abs(gw.crosshair_xy[1] - clean_ref["center_y"]) < 3.5
@@ -616,93 +611,3 @@ def test_preclinical_noisy_mc_air_spike_body_mask_smoothing_and_spinbox_widths(f
         assert ax_2d.get_images()[0].get_clim()[1] == pytest.approx(gw.vmax_dose)
     assert abs(gw.crosshair_xy[0] - clean_ref["center_x"]) < 3.5
     assert abs(gw.crosshair_xy[1] - clean_ref["center_y"]) < 3.5
-
-
-_MOUSE_STUDY = Path(__file__).resolve().parent.parent / "studies" / "MousePhantomCT_test1.yaml"
-_MOUSE_CT = Path(__file__).resolve().parent.parent / "data" / "MousePhantomCT"
-_MOUSE_DOSE = Path(__file__).resolve().parent.parent / "data" / "dose_20260504_155516.dcm"
-_MOUSE_SEG = Path(__file__).resolve().parent.parent / "data" / "testContours.nii.gz"
-_SCRATCH_FILM = Path(
-    "/Users/joeys/.gemini/antigravity-cli/brain/"
-    "0934ba1d-1832-4b5b-b0fd-28875ab06f0d/scratch/mouse_rcf_film_example.png"
-)
-
-
-@pytest.mark.skipif(
-    not (_MOUSE_STUDY.is_file() and _MOUSE_CT.exists() and _MOUSE_DOSE.is_file() and _MOUSE_SEG.is_file()),
-    reason="Local MousePhantomCT TOPAS study data not present in data/",
-)
-def test_mouse_phantom_study_real_noisy_topas_dose_regression(tmp_path):
-    """End-to-end regression on studies/MousePhantomCT_test1.yaml + 300 DPI EBT3 film."""
-    app = _app()
-    win = MainWindow()
-    win.resize(1360, 860)
-    win.show()
-    _settle(app, 4)
-    ct = win.ct_panel
-
-    try:
-        session.load_study(str(_MOUSE_STUDY), win)
-        _settle(app, 8)
-
-        ct.slice_coronal.blockSignals(True)
-        ct.slice_coronal.setValue(256)
-        ct.slice_coronal.blockSignals(False)
-        if hasattr(ct, "_sync_ovl_slice"):
-            ct._sync_ovl_slice("Coronal", 256)
-        ct._on_slice_slider("Coronal", 256)
-        _settle(app, 3)
-
-        if _SCRATCH_FILM.is_file():
-            film_path = str(_SCRATCH_FILM)
-            px_mm = 0.0847
-        else:
-            ref = extract_coronal_reference_dose(ct)
-            from panels.gamma_window import condition_coronal_reference_dose, extract_coronal_body_mask
-
-            bmask, _ = extract_coronal_body_mask(ct, ref)
-            cond = condition_coronal_reference_dose(
-                ref["dose_ref"], ref["x_ref_mm"], ref["y_ref_mm"], body_mask=bmask, smooth_mm=1.8
-            )
-            px_mm = 0.15
-            film_path = _synthesize_rational_ebt3_film_from_dose_map(
-                ref["x_ref_mm"],
-                ref["y_ref_mm"],
-                cond,
-                ref["center_x"],
-                ref["center_y"],
-                tmp_path / "mouse_study_ebt3.png",
-                pixel_size=px_mm,
-                width=321,
-                height=521,
-            )
-
-        ct._on_load_rcf_image_path(film_path)
-        ct.rcf_pixel_size_spin.setValue(px_mm)
-        ct.rcf_offset_x_spin.setValue(0.0)
-        ct.rcf_offset_y_spin.setValue(0.0)
-        ct.rcf_rotation_spin.setValue(0.0)
-        ct._set_rcf_film_depth()
-        _settle(app, 4)
-
-        gw: GammaWindow = ct._on_open_rcf_gamma()
-        _settle(app, 4)
-
-        assert gw.body_mask_cb.isChecked() is True
-        assert gw.last_result.body_structure_name == "testContours_L1"
-        assert gw.smooth_mm_spin.value() >= 1.0
-        assert 2.0 <= gw.vmax_dose <= 4.0, (
-            f"Expected 2-4 Gy display colorbar max on 2.0 Gy Rx mouse study, got {gw.vmax_dose:.2f} Gy"
-        )
-        assert gw.evaluated_points > 2000
-        assert gw.pass_rate > 85.0, (
-            f"Expected > 85% gamma pass rate on MousePhantomCT_test1, got {gw.pass_rate:.2f}%"
-        )
-        assert gw.mean_gamma < 0.65
-    finally:
-        if getattr(ct, "_gamma_window", None) is not None:
-            ct._gamma_window.close()
-        ct.cleanup()
-        win.close()
-        theme.apply_theme(app)
-        _settle(app, 2)

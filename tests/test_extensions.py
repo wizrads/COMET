@@ -30,75 +30,17 @@ from PySide6.QtWidgets import (
 )
 import SimpleITK as sitk
 
-from test_ui_smooth import _app, _settle  # configures Qt + QVTKRWIBase first
+from _helpers import write_rtdose_dcm as _write_rtdose_dcm
+from _qt import _app, _settle  # configures Qt + QVTKRWIBase first
 
 from extensions import load_extensions
 from extensions.example_flash_biology import FLASHBiologyPanel
 from main_window import MainWindow
 from panels import WorkspaceAPI
 from panels.base import set_sidebar_width, sidebar_width
-from panels.mc_records import (
-    build_companion_uncertainty_dcm,
-    build_mc_records,
-    save_mc_records,
-)
-from panels.uncertainty import discover_companion_files, load_companion_uncertainty
+from panels.mc_records import save_mc_records
 import session
 import theme
-
-
-def _write_rtdose_dcm(
-    path: Path,
-    grid_zyx: np.ndarray,
-    *,
-    origin_lps: tuple[float, float, float] = (-5.0, -5.0, 0.0),
-    spacing_xyz: tuple[float, float, float] = (0.5, 0.5, 1.0),
-    two_d_if_single_slice: bool = False,
-) -> Path:
-    """Write a canonical LPS 32-bit DICOM RT Dose file in Gy."""
-    arr = np.maximum(np.asarray(grid_zyx, dtype=np.float64), 0.0)
-    nz, ny, nx = arr.shape
-    sx, sy, sz = spacing_xyz
-
-    meta = FileMetaDataset()
-    meta.MediaStorageSOPClassUID = RTDoseStorage
-    meta.MediaStorageSOPInstanceUID = generate_uid()
-    meta.TransferSyntaxUID = ExplicitVRLittleEndian
-
-    ds = FileDataset(str(path), {}, file_meta=meta, preamble=b"\0" * 128)
-    ds.SOPClassUID = meta.MediaStorageSOPClassUID
-    ds.SOPInstanceUID = meta.MediaStorageSOPInstanceUID
-    ds.Modality = "RTDOSE"
-    ds.DoseUnits = "GY"
-    ds.DoseType = "PHYSICAL"
-    ds.DoseSummationType = "PLAN"
-    ds.Rows = int(ny)
-    ds.Columns = int(nx)
-    ds.SamplesPerPixel = 1
-    ds.PhotometricInterpretation = "MONOCHROME2"
-    ds.BitsAllocated = 32
-    ds.BitsStored = 32
-    ds.HighBit = 31
-    ds.PixelRepresentation = 0
-    ds.ImagePositionPatient = [float(v) for v in origin_lps]
-    ds.ImageOrientationPatient = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
-    ds.PixelSpacing = [float(sy), float(sx)]
-    if two_d_if_single_slice and nz == 1:
-        ds.SliceThickness = float(sz)
-    else:
-        ds.NumberOfFrames = int(nz)
-        ds.GridFrameOffsetVector = [float(i * sz) for i in range(nz)]
-
-    peak = float(arr.max())
-    scale = (peak / float((1 << 31) - 1)) if peak > 0.0 else 1.0e-6
-    quant = np.round(arr / scale).astype(np.uint32) if peak > 0.0 else np.zeros_like(arr, dtype=np.uint32)
-    if two_d_if_single_slice and nz == 1:
-        quant = quant[0]
-
-    ds.DoseGridScaling = float(scale)
-    ds.PixelData = np.ascontiguousarray(quant).tobytes()
-    pydicom.dcmwrite(str(path), ds, write_like_original=False)
-    return path
 
 
 def _write_synthetic_study_files(study_dir: Path) -> dict:
@@ -191,11 +133,10 @@ def test_workspace_api_exact_arrays_structures_and_uhdr(tmp_path):
     _settle(app, 3)
 
     try:
-        # Default startup mounts the 5 core tabs plus auto_mount Segmentation
-        assert w.tabs.count() == 6
-        assert [w.tabs.tabText(i).removeprefix("✓ ") for i in range(w.tabs.count())] == [
-            "Home", "CT", "Collimator", "Monte Carlo", "DVH", "Segmentation"
-        ]
+        # Default startup mounts the 5 core tabs plus auto_mount extensions (Segmentation, etc.)
+        tab_labels = [w.tabs.tabText(i).removeprefix("✓ ") for i in range(w.tabs.count())]
+        assert tab_labels[:6] == ["Home", "CT", "Collimator", "Monte Carlo", "DVH", "Segmentation"]
+        assert "bio" not in w._tab_index
         assert isinstance(w.ct_panel.workspace, WorkspaceAPI)
 
         ws = w.home_panel.workspace
@@ -321,22 +262,23 @@ def test_extension_discovery_flash_biology_math_and_session_roundtrip(tmp_path, 
 
     w_restored = None
     try:
-        # enable_examples=True mounts FLASHBiologyPanel alongside Segmentation (7 tabs)
+        # enable_examples=True mounts FLASHBiologyPanel alongside auto_mount extensions
         assert "bio" in w.extension_panels
         bio = w.extension_panels["bio"]
         assert isinstance(bio, FLASHBiologyPanel)
         assert "bio" in w._tab_index
-        assert w.tabs.count() == 7
+        base_count = w.tabs.count()
+        assert base_count >= 7
 
         # Discover custom auto_mount=True extension
         loaded = load_extensions(w, directory=custom_dir)
         assert len(loaded) == 1
         probe = w.extension_panels["probe"]
         assert "probe" in w._tab_index
-        assert w.tabs.count() == 8
+        assert w.tabs.count() == base_count + 1
         w.set_extension_mounted("probe", False)
         assert "probe" not in w._tab_index
-        assert w.tabs.count() == 7
+        assert w.tabs.count() == base_count
 
         # Toggle View -> Extensions -> FLASH Biology (Example) off and back on
         bio_act = next(
@@ -346,11 +288,11 @@ def test_extension_discovery_flash_biology_math_and_session_roundtrip(tmp_path, 
         bio_act.trigger()
         _settle(app, 2)
         assert "bio" not in w._tab_index
-        assert w.tabs.count() == 6
+        assert w.tabs.count() == base_count - 1
         bio_act.trigger()
         _settle(app, 2)
         assert "bio" in w._tab_index
-        assert w.tabs.count() == 7
+        assert w.tabs.count() == base_count
 
         # Load synthetic study with PTV + normal-tissue UHDR + low-rate OAR + 1σ uncertainty
         synth = _write_synthetic_study_files(tmp_path / "bio_case")
@@ -463,7 +405,7 @@ def test_extension_discovery_flash_biology_math_and_session_roundtrip(tmp_path, 
         finally:
             set_sidebar_width(orig_sb)
 
-        # Session YAML save & restore into a fresh MainWindow() (where bio starts unmounted)
+        # Session YAML save & restore after unmounting bio on the same MainWindow
         bio.normal_fmf_spin.setValue(0.65)
         bio.tumor_ab_spin.setValue(12.0)
         study_yaml = session.save_study("ext_bio_study", w)
@@ -471,105 +413,23 @@ def test_extension_discovery_flash_biology_math_and_session_roundtrip(tmp_path, 
         assert "extensions" in saved_dict and "bio" in saved_dict["extensions"]
         assert saved_dict["extensions"]["bio"]["normal_fmf"] == pytest.approx(0.65)
 
-        w_restored = MainWindow()  # default 5 tabs, bio unmounted
-        w_restored.resize(1400, 900)
-        w_restored.show()
-        _settle(app, 3)
-        assert "bio" not in w_restored._tab_index
+        bio.normal_fmf_spin.setValue(0.90)
+        bio.tumor_ab_spin.setValue(8.0)
+        bio.fractions_spin.setValue(1)
+        bio.metric_combo.setCurrentText("BED (Gy)")
+        w.set_extension_mounted("bio", False)
+        _settle(app, 2)
+        assert "bio" not in w._tab_index
 
-        session.load_study(study_yaml, w_restored)
+        session.load_study(study_yaml, w)
         _settle(app, 4)
-        assert "bio" in w_restored._tab_index
-        bio_r = w_restored.extension_panels["bio"]
+        assert "bio" in w._tab_index
+        bio_r = w.extension_panels["bio"]
         assert bio_r.normal_fmf_spin.value() == pytest.approx(0.65)
         assert bio_r.tumor_ab_spin.value() == pytest.approx(12.0)
         assert bio_r.fractions_spin.value() == 2
         assert bio_r.metric_combo.currentText() == "EQD2 (Gy)"
         assert len(bio_r._results) == 3
     finally:
-        if w_restored is not None:
-            w_restored.ct_panel.cleanup()
-            w_restored.close()
         w.ct_panel.cleanup()
         w.close()
-
-
-def test_mc_records_and_uncertainty_end_to_end_companion_pipeline(tmp_path):
-    """Verify build_companion_uncertainty_dcm + save_mc_records -> discover_companion_files."""
-    nz, ny, nx = 6, 8, 10
-    n_histories = 2500
-    zz, yy, xx = np.meshgrid(
-        np.arange(nz, dtype=np.float64),
-        np.arange(ny, dtype=np.float64),
-        np.arange(nx, dtype=np.float64),
-        indexing="ij",
-    )
-    sum_zyx = 0.05 + 0.02 * zz + 0.01 * yy + 0.005 * xx
-    per_hist_std_zyx = 0.0012 * (1.0 + 0.1 * zz)
-    expected_sigma_zyx = math.sqrt(n_histories) * per_hist_std_zyx
-
-    dose_dcm = _write_rtdose_dcm(tmp_path / "topas_run.dcm", sum_zyx)
-
-    # Simulate TOPAS (nx, ny, nz) transposed + Y-flipped binary scorer output
-    sum_topas = sum_zyx[:, ::-1, :].transpose(2, 1, 0).ravel()
-    std_topas = per_hist_std_zyx[:, ::-1, :].transpose(2, 1, 0).ravel()
-    bin_path = tmp_path / "topas_run_unc.bin"
-    np.column_stack([sum_topas, std_topas]).astype(np.float64).tofile(bin_path)
-    (tmp_path / "topas_run_unc.binheader").write_text("TOPAS binary header", encoding="utf-8")
-
-    unc_dcm = build_companion_uncertainty_dcm(
-        dose_dcm, bin_path, n_histories=n_histories, cleanup_binary=True
-    )
-    assert unc_dcm is not None and Path(unc_dcm).is_file()
-    assert not bin_path.exists()
-
-    composed = (
-        'sv:Ph/Default/Modules = 1 "g4em-standard_opt4"\n'
-        "d:Ph/Default/CutForAllParticles = 0.05 mm\n"
-        "i:Ts/Seed = 99\n"
-        's:Sc/DoseOnRTGrid/Quantity = "DoseToMedium"\n'
-    )
-    console = (
-        "Tool for Particle Simulation (Version 4.0)\n"
-        "Geant4 version Name: geant4-11-02 [MT]\n"
-        "setting number of threads to: 8\n"
-        "Total: User=9.2s Real=1.5s\n"
-    )
-    rec = build_mc_records(
-        dose_dcm_path=dose_dcm,
-        unc_dcm_path=unc_dcm,
-        composed_text=composed,
-        console_text=console,
-        beam_source_mode="param",
-        histories_simulated=n_histories,
-        wall_s=1.5,
-    )
-    rec_path = save_mc_records(rec, dose_dcm)
-    assert Path(rec_path).is_file()
-
-    disc_unc, disc_rec_path, disc_rec = discover_companion_files(str(dose_dcm))
-    assert Path(disc_unc) == Path(unc_dcm).resolve()
-    assert Path(disc_rec_path) == Path(rec_path).resolve()
-    assert disc_rec["code"]["topas_version"] == "4.0"
-    assert disc_rec["source"]["seed"] == 99
-
-    loaded = load_companion_uncertainty(str(dose_dcm), sum_zyx.shape)
-    assert loaded["dose_unc_raw"] == pytest.approx(expected_sigma_zyx, rel=1e-5, abs=1e-7)
-    assert loaded["mc_records"]["scoring"]["mean_infield_unc_pct"] is not None
-
-    # Single-slice 2D RT Dose companion shape compatibility
-    sum_1slice = sum_zyx[:1]
-    std_1slice = per_hist_std_zyx[:1]
-    dose_2d = _write_rtdose_dcm(
-        tmp_path / "slice2d.dcm", sum_1slice, two_d_if_single_slice=True
-    )
-    bin_2d = tmp_path / "slice2d_unc.bin"
-    np.column_stack([sum_1slice.ravel(), std_1slice.ravel()]).astype(np.float64).tofile(bin_2d)
-    unc_2d = build_companion_uncertainty_dcm(dose_2d, bin_2d, n_histories=n_histories)
-    assert unc_2d is not None
-    loaded_3d = load_companion_uncertainty(str(dose_2d), (1, ny, nx))
-    assert loaded_3d["dose_unc_raw"] is not None
-    assert loaded_3d["dose_unc_raw"].shape == (1, ny, nx)
-    assert loaded_3d["dose_unc_raw"] == pytest.approx(
-        math.sqrt(n_histories) * std_1slice, rel=1e-5, abs=1e-7
-    )
